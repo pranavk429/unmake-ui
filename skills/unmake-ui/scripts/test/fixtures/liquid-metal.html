@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Liquid Metal WebGL2 Fixture — unmake-ui</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #090b10;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      #metal-badge {
+        position: relative;
+        width: 320px;
+        height: 200px;
+        border-radius: 32px;
+        overflow: hidden;
+        cursor: pointer;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+      }
+      #metal-canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="metal-badge" data-uui-target data-interactive="true">
+      <canvas id="metal-canvas" width="320" height="200"></canvas>
+    </div>
+
+    <script>
+      const canvas = document.getElementById('metal-canvas');
+      const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, preserveDrawingBuffer: true });
+
+      const vertSrc = `#version 300 es
+precision highp float;
+in vec2 aPos;
+out vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+
+      const fragSrc = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform vec2 uResolution;
+uniform float uTime;
+uniform vec2 uPointer;
+uniform vec2 uPointerVel;
+uniform float uSpeed;
+uniform float uMetalness;
+uniform float uIridescence;
+uniform float uRippleScale;
+uniform vec3 uTint;
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.8, -0.6, 0.6, 0.8);
+  for (int i = 0; i < 4; i++) {
+    v += a * noise(p);
+    p = rot * p * 2.02 + vec2(1.7, 9.2);
+    a *= 0.5;
+  }
+  return v;
+}
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float heightField(vec2 p, float d) {
+  float t = uTime * uSpeed * 0.65;
+  float dome = sqrt(clamp(-d / 0.22, 0.0, 1.0));
+  vec2 q = p * uRippleScale;
+  vec2 warp = vec2(fbm(q + vec2(t, -t * 0.6)), fbm(q + vec2(-t * 0.7, t * 0.8) + 3.4));
+  float fluid = fbm(q + 1.35 * warp + vec2(t * 0.4, 0.0));
+  vec2 ptr = (uPointer - 0.5) * vec2(uResolution.x / uResolution.y, 1.0);
+  float distPtr = length(p - ptr);
+  float velMag = clamp(length(uPointerVel) * 3.0, 0.0, 1.8);
+  float ptrWave = sin(distPtr * 26.0 - uTime * 6.0) * exp(-distPtr * 5.0) * (0.06 + 0.1 * velMag);
+  return dome * 0.55 + fluid * 0.26 + ptrWave;
+}
+
+vec3 studioEnv(vec3 R) {
+  float y = R.y;
+  float band1 = smoothstep(0.08, 0.16, y) * (1.0 - smoothstep(0.42, 0.58, y));
+  float darkHorizon = 1.0 - smoothstep(-0.18, 0.06, abs(y + 0.05));
+  float keyStripe = exp(-pow((R.x * 0.65 + R.y * 0.75 - 0.48) * 7.5, 2.0));
+  float rimStripe = exp(-pow((R.x * -0.8 + R.y * 0.6 + 0.55) * 9.0, 2.0));
+  float floorBounce = smoothstep(-0.75, -0.15, y) * 0.28;
+  vec3 col = vec3(0.04, 0.045, 0.055);
+  col += vec3(0.72, 0.76, 0.82) * band1;
+  col += vec3(1.15, 1.15, 1.2) * keyStripe;
+  col += vec3(0.85, 0.92, 1.0) * rimStripe * 0.7;
+  col += vec3(0.22, 0.26, 0.34) * floorBounce;
+  col *= (1.0 - 0.82 * darkHorizon);
+  return col;
+}
+
+void main() {
+  vec2 aspect = vec2(uResolution.x / uResolution.y, 1.0);
+  vec2 p = (vUv - 0.5) * aspect;
+  float d = sdRoundBox(p, aspect * 0.46, 0.14);
+  if (d > 0.008) {
+    fragColor = vec4(0.035, 0.043, 0.063, 1.0);
+    return;
+  }
+  float alpha = smoothstep(0.008, -0.004, d);
+  float eps = 0.003;
+  float hx = heightField(p + vec2(eps, 0.0), d) - heightField(p - vec2(eps, 0.0), d);
+  float hy = heightField(p + vec2(0.0, eps), d) - heightField(p - vec2(0.0, eps), d);
+  vec3 N = normalize(vec3(-hx / (2.0 * eps) * 0.65, -hy / (2.0 * eps) * 0.65, 1.0));
+  vec3 V = vec3(0.0, 0.0, 1.0);
+  vec3 R = reflect(-V, N);
+  vec3 env = studioEnv(R);
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  float phase = 6.28318 * (1.8 * (1.0 - ndv) + 0.35 * (R.x + R.y));
+  vec3 irid = 0.5 + 0.5 * cos(phase + vec3(0.0, 2.094, 4.188));
+  vec3 metal = mix(env, env * (0.55 + 0.95 * irid), uIridescence) * uTint;
+  float fresnel = pow(1.0 - ndv, 3.5);
+  metal += vec3(0.35) * fresnel * uMetalness;
+  metal = metal / (1.0 + 0.35 * metal);
+  vec3 bg = vec3(0.035, 0.043, 0.063);
+  fragColor = vec4(mix(bg, metal, alpha), 1.0);
+}`;
+
+      function compile(type, src) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          throw new Error(gl.getShaderInfoLog(sh));
+        }
+        return sh;
+      }
+
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vertSrc));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fragSrc));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const locPos = gl.getAttribLocation(prog, 'aPos');
+      gl.enableVertexAttribArray(locPos);
+      gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+
+      const locs = {
+        uResolution: gl.getUniformLocation(prog, 'uResolution'),
+        uTime: gl.getUniformLocation(prog, 'uTime'),
+        uPointer: gl.getUniformLocation(prog, 'uPointer'),
+        uPointerVel: gl.getUniformLocation(prog, 'uPointerVel'),
+        uSpeed: gl.getUniformLocation(prog, 'uSpeed'),
+        uMetalness: gl.getUniformLocation(prog, 'uMetalness'),
+        uIridescence: gl.getUniformLocation(prog, 'uIridescence'),
+        uRippleScale: gl.getUniformLocation(prog, 'uRippleScale'),
+        uTint: gl.getUniformLocation(prog, 'uTint'),
+      };
+
+      const state = {
+        t: 0,
+        pointer: [0.5, 0.5],
+        vel: [0, 0],
+        speed: 1.0,
+        metalness: 1.0,
+        iridescence: 0.45,
+        rippleScale: 4.5,
+        tint: [0.95, 0.97, 1.0],
+        paused: true,
+      };
+
+      function draw() {
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.clearColor(0.035, 0.043, 0.063, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform2f(locs.uResolution, canvas.width, canvas.height);
+        gl.uniform1f(locs.uTime, state.t);
+        gl.uniform2f(locs.uPointer, state.pointer[0], state.pointer[1]);
+        gl.uniform2f(locs.uPointerVel, state.vel[0], state.vel[1]);
+        gl.uniform1f(locs.uSpeed, state.speed);
+        gl.uniform1f(locs.uMetalness, state.metalness);
+        gl.uniform1f(locs.uIridescence, state.iridescence);
+        gl.uniform1f(locs.uRippleScale, state.rippleScale);
+        gl.uniform3f(locs.uTint, state.tint[0], state.tint[1], state.tint[2]);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+
+      const badge = document.getElementById('metal-badge');
+      badge.addEventListener('pointermove', (e) => {
+        const r = badge.getBoundingClientRect();
+        const nx = (e.clientX - r.left) / r.width;
+        const ny = 1.0 - (e.clientY - r.top) / r.height;
+        state.vel = [nx - state.pointer[0], ny - state.pointer[1]];
+        state.pointer = [nx, ny];
+        state.t += 0.05;
+        draw();
+      });
+
+      badge.addEventListener('pointerdown', () => {
+        state.vel = [0.25, -0.25];
+        state.t += 0.12;
+        draw();
+      });
+
+      window.renderAt = (t = 0, params = {}) => {
+        state.t = Number(t) || 0;
+        if (Array.isArray(params.pointer)) state.pointer = params.pointer;
+        else state.pointer = [0.5, 0.5];
+        state.vel = Array.isArray(params.vel) ? params.vel : [0, 0];
+        draw();
+      };
+
+      draw();
+    </script>
+  </body>
+</html>

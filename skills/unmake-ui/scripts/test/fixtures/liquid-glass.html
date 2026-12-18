@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Liquid Glass Fixture — unmake-ui</title>
+    <style>
+      :root {
+        --glass-radius: 28px;
+        --glass-tint: rgba(235, 246, 255, 0.16);
+        --glass-rim: rgba(255, 255, 255, 0.65);
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background:
+          repeating-linear-gradient(
+            135deg,
+            #0f172a 0px,
+            #0f172a 24px,
+            #1d4ed8 24px,
+            #1d4ed8 48px,
+            #f97316 48px,
+            #f97316 72px,
+            #e2e8f0 72px,
+            #e2e8f0 96px
+          );
+        overflow: hidden;
+      }
+      .stage {
+        position: relative;
+        width: 520px;
+        height: 320px;
+        display: grid;
+        place-items: center;
+        perspective: 900px;
+      }
+      #glass-card {
+        position: relative;
+        width: 320px;
+        height: 180px;
+        border-radius: var(--glass-radius);
+        padding: 24px;
+        color: #ffffff;
+        cursor: grab;
+        user-select: none;
+        background: linear-gradient(145deg, rgba(255, 255, 255, 0.24), var(--glass-tint));
+        backdrop-filter: url(#liquid-glass-filter) saturate(1.25);
+        -webkit-backdrop-filter: url(#liquid-glass-filter) saturate(1.25);
+        border: 1.5px solid var(--glass-rim);
+        box-shadow:
+          0 22px 48px rgba(2, 6, 23, 0.45),
+          inset 0 1.5px 1px rgba(255, 255, 255, 0.78),
+          inset 0 -1.5px 2px rgba(120, 200, 255, 0.38),
+          inset 2px 0 4px rgba(255, 80, 120, 0.22),
+          inset -2px 0 4px rgba(80, 180, 255, 0.22);
+        transition: box-shadow 180ms ease;
+        transform-style: preserve-3d;
+        --mx: 50%;
+        --my: 50%;
+      }
+      #glass-card::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        border-radius: inherit;
+        pointer-events: none;
+        background: radial-gradient(circle at var(--mx) var(--my), rgba(255, 255, 255, 0.48), transparent 56%);
+        mix-blend-mode: overlay;
+      }
+      #glass-card:hover {
+        box-shadow:
+          0 28px 56px rgba(2, 6, 23, 0.55),
+          inset 0 2px 2px rgba(255, 255, 255, 0.9),
+          inset 0 -2px 4px rgba(120, 200, 255, 0.48);
+      }
+      #glass-card.pressed {
+        filter: brightness(1.06);
+      }
+      .eyebrow {
+        font-size: 11px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        opacity: 0.82;
+        margin: 0 0 8px;
+      }
+      .title {
+        font-size: 24px;
+        font-weight: 700;
+        margin: 0 0 12px;
+        text-shadow: 0 1px 8px rgba(0, 0, 0, 0.35);
+      }
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 12px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.45);
+        background: rgba(15, 23, 42, 0.28);
+        color: #fff;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <defs>
+        <filter id="liquid-glass-filter" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
+          <feImage id="lg-normal-map" result="normalMap" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" />
+          <feDisplacementMap in="SourceGraphic" in2="normalMap" scale="28" xChannelSelector="R" yChannelSelector="G" result="refracted" />
+          <feColorMatrix in="refracted" type="saturate" values="1.25" result="vivid" />
+        </filter>
+      </defs>
+    </svg>
+
+    <div class="stage">
+      <div id="glass-card" data-uui-target data-interactive="true">
+        <p class="eyebrow">Optical SDF Bevel</p>
+        <h2 class="title">Liquid Glass</h2>
+        <button id="mode-btn" class="pill" type="button" aria-pressed="false">Refraction: High</button>
+      </div>
+    </div>
+
+    <script>
+      function buildNormalMap(width, height, radius, bevel) {
+        const c = document.createElement('canvas');
+        c.width = width;
+        c.height = height;
+        const ctx = c.getContext('2d');
+        const img = ctx.createImageData(width, height);
+        const d = img.data;
+        const hx = width / 2;
+        const hy = height / 2;
+        const r = Math.min(radius, hx, hy);
+        const sd = (x, y) => {
+          const qx = Math.abs(x - hx) - (hx - r);
+          const qy = Math.abs(y - hy) - (hy - r);
+          return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+        };
+        for (let y = 0; y < height; y++) {
+          for (let x = 0; x < width; x++) {
+            const dist = sd(x + 0.5, y + 0.5);
+            let dx = 0;
+            let dy = 0;
+            if (dist < 0) {
+              const edge = Math.min(1, -dist / bevel);
+              const slope = Math.pow(1 - edge, 1.5);
+              const gx = sd(x + 1.5, y + 0.5) - sd(x - 0.5, y + 0.5);
+              const gy = sd(x + 0.5, y + 1.5) - sd(x + 0.5, y - 0.5);
+              const len = Math.hypot(gx, gy) || 1;
+              dx = -(gx / len) * slope;
+              dy = -(gy / len) * slope;
+            }
+            const i = (y * width + x) * 4;
+            d[i] = Math.round(128 + dx * 127);
+            d[i + 1] = Math.round(128 + dy * 127);
+            d[i + 2] = 128;
+            d[i + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        return c.toDataURL('image/png');
+      }
+
+      const feImg = document.getElementById('lg-normal-map');
+      feImg.setAttribute('href', buildNormalMap(320, 180, 28, 26));
+
+      const card = document.getElementById('glass-card');
+      const btn = document.getElementById('mode-btn');
+      let drag = null;
+      let offset = { x: 0, y: 0 };
+      let tilt = { rx: 0, ry: 0 };
+      let high = true;
+
+      function applyTransform(scale = 1) {
+        card.style.transform = `translate3d(${offset.x}px, ${offset.y}px, 0) rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg) scale(${scale})`;
+      }
+
+      card.addEventListener('pointermove', (e) => {
+        const r = card.getBoundingClientRect();
+        const nx = (e.clientX - r.left) / r.width - 0.5;
+        const ny = (e.clientY - r.top) / r.height - 0.5;
+        card.style.setProperty('--mx', `${Math.round((nx + 0.5) * 100)}%`);
+        card.style.setProperty('--my', `${Math.round((ny + 0.5) * 100)}%`);
+        tilt = { rx: Number((-ny * 14).toFixed(2)), ry: Number((nx * 14).toFixed(2)) };
+        if (drag) {
+          offset = { x: Math.round(e.clientX - drag.x), y: Math.round(e.clientY - drag.y) };
+        }
+        applyTransform(drag ? 0.985 : 1);
+      });
+
+      card.addEventListener('pointerdown', (e) => {
+        if (e.target === btn) return;
+        drag = { x: e.clientX - offset.x, y: e.clientY - offset.y };
+        card.classList.add('pressed');
+        applyTransform(0.97);
+      });
+
+      window.addEventListener('pointerup', () => {
+        drag = null;
+        card.classList.remove('pressed');
+        applyTransform(1);
+      });
+
+      btn.addEventListener('click', () => {
+        high = !high;
+        btn.setAttribute('aria-pressed', String(!high));
+        btn.textContent = high ? 'Refraction: High' : 'Refraction: Subtle';
+        const disp = document.querySelector('#liquid-glass-filter feDisplacementMap');
+        disp.setAttribute('scale', high ? '28' : '12');
+      });
+
+      window.renderAt = (t = 0) => {
+        offset = { x: Math.round(Math.sin(t * 2.5) * 18), y: Math.round(Math.cos(t * 2.0) * 10) };
+        tilt = { rx: Number((Math.cos(t * 2.5) * 6).toFixed(2)), ry: Number((Math.sin(t * 2.5) * 8).toFixed(2)) };
+        card.style.setProperty('--mx', `${Math.round(50 + Math.sin(t * 2.5) * 28)}%`);
+        card.style.setProperty('--my', `${Math.round(50 + Math.cos(t * 2.0) * 24)}%`);
+        applyTransform(1);
+      };
+    </script>
+  </body>
+</html>

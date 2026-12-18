@@ -1,0 +1,21 @@
+{
+  "name": "unmake-ui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent skill for reverse-engineering UI components from live website URLs or video/GIF recordings into plug-and-play code with optical, shader, and physics verification.",
+  "author": "Pranav (@pranavk429)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pranavk429/unmake-ui.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "setup": "npm install --prefix skills/unmake-ui/scripts",
+    "doctor": "node skills/unmake-ui/scripts/doctor.mjs",
+    "test": "node skills/unmake-ui/scripts/test/run-tests.mjs"
+  }
+}

@@ -1,0 +1,166 @@
+# Liquid Metal, Chrome & Holographic Foil Reference
+
+Never fake Liquid Metal with a flat CSS `linear-gradient(#eee, #777, #fff)`. Real liquid metal looks metallic because of **high-contrast dark-to-bright studio reflection bands** sampled via **analytical 3D surface normals** over a **curved SDF heightfield**, modulated by **domain-warped fluid ripples**, **thin-film iridescence** (when chromatic), and **viscous pointer-velocity ripples**.
+
+## 1. Anatomy of Real Liquid Metal
+
+1. **Shape / Icon / Text SDF Heightfield**:
+   - Compute `d = sdShape(p)` (rounded rect, pill, ring, star, icon SDF, or MSDF texture).
+   - Map interior distance into a smooth curved dome height `H_base = sqrt(clamp(-d / bevelWidth, 0.0, 1.0))` (or `1.0 - pow(1.0 - clamp(-d / bevelWidth, 0.0, 1.0), 2.0)`).
+2. **Domain-Warped Fluid Ripples**:
+   - Warp coordinates with animated 2-octave FBM or trigonometric curl flow (`q = p + warpAmp * vec2(fbm(p + t), fbm(p - t + 4.1))`), then add ripple height `H_ripple = rippleAmp * fbm(q * freq)` + viscous pointer rings `H_pointer`.
+3. **Analytical Surface Normals**:
+   - Compute total height `H(p) = H_base(p) + H_ripple(p) + H_pointer(p)`.
+   - Estimate partial derivatives via central finite differences (`dHx = (H(p+ex) - H(p-ex)) / (2e)`, `dHy = ...`) and build `N = normalize(vec3(-dHx * bumpScale, -dHy * bumpScale, 1.0))`.
+4. **High-Contrast Studio Environment Reflection Bands**:
+   - Compute reflection vector `R = reflect(-V, N)` (`V = vec3(0, 0, 1)`).
+   - Map `R` to a procedural studio softbox environment containing:
+     - Deep charcoal/black horizon band (essential! Chrome reads as metal because of dark shadows next to razor-sharp white highlights).
+     - Broad soft overhead key band (`smoothstep(0.15, 0.55, R.y)`).
+     - Sharp angled rim strip (`pow(max(0.0, 1.0 - abs(dot(R.xy, dir) - offset) * sharpness), 6.0)`).
+     - Cool-to-warm studio bounce gradient below horizon.
+5. **Thin-Film Iridescence (Holographic Foil / Pearlescent Chrome)**:
+   - Phase difference `phi = 6.28318 * (filmThickness * (1.0 - abs(dot(N, V))) + ripplePhase)`.
+   - Spectral interference `irid = 0.5 + 0.5 * cos(phi + vec3(0.0, 2.094, 4.188))`.
+   - Blend via `mix(chromeColor, chromeColor * (0.65 + 0.7 * irid), iridescenceStrength)`.
+6. **Viscous Pointer-Velocity Ripples**:
+   - Track pointer position `(mx, my)` and smoothed velocity `(vx, vy)` on JS/CPU (exponential damping `v *= exp(-dt * viscosity)`), push recent impulse rings or pass a decaying velocity vector + ripple ring uniform to the shader so fast sweeps leave trailing mercury waves.
+
+## 2. WebGL2 Fragment Shader Blueprint (GLSL ES 3.00)
+
+```glsl
+#version 300 es
+precision highp float;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform vec2 uResolution;
+uniform float uTime;
+uniform vec2 uPointer;       // normalized [0..1]
+uniform vec2 uPointerVel;    // damped pointer velocity
+uniform float uSpeed;        // default 1.0
+uniform float uMetalness;    // default 1.0
+uniform float uIridescence;  // 0.0 = pure chrome, 0.6 = holographic liquid metal
+uniform float uRippleScale;  // spatial frequency (default 4.5)
+uniform vec3 uTint;          // metallic tint (default vec3(0.95, 0.97, 1.0))
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.8, -0.6, 0.6, 0.8);
+  for (int i = 0; i < 4; i++) {
+    v += a * noise(p);
+    p = rot * p * 2.02 + vec2(1.7, 9.2);
+    a *= 0.5;
+  }
+  return v;
+}
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float heightField(vec2 p, float d) {
+  float t = uTime * uSpeed * 0.55;
+  float dome = sqrt(clamp(-d / 0.22, 0.0, 1.0));
+
+  // Domain-warped fluid ripples
+  vec2 q = p * uRippleScale;
+  vec2 warp = vec2(fbm(q + vec2(t, -t * 0.6)), fbm(q + vec2(-t * 0.7, t * 0.8) + 3.4));
+  float fluid = fbm(q + 1.35 * warp + vec2(t * 0.35, 0.0));
+
+  // Viscous pointer impulse ripple
+  vec2 ptr = (uPointer - 0.5) * vec2(uResolution.x / uResolution.y, 1.0);
+  float distPtr = length(p - ptr);
+  float velMag = clamp(length(uPointerVel) * 2.5, 0.0, 1.5);
+  float ptrWave = sin(distPtr * 28.0 - uTime * 7.0) * exp(-distPtr * 6.5) * (0.04 + 0.08 * velMag);
+
+  return dome * 0.55 + fluid * 0.24 + ptrWave;
+}
+
+vec3 studioEnv(vec3 R) {
+  // High-contrast studio reflection bands: dark horizon + razor key + cool floor bounce
+  float y = R.y;
+  float band1 = smoothstep(0.08, 0.16, y) * (1.0 - smoothstep(0.42, 0.58, y));
+  float darkHorizon = 1.0 - smoothstep(-0.18, 0.06, abs(y + 0.05));
+  float keyStripe = exp(-pow((R.x * 0.65 + R.y * 0.75 - 0.48) * 7.5, 2.0));
+  float rimStripe = exp(-pow((R.x * -0.8 + R.y * 0.6 + 0.55) * 9.0, 2.0));
+  float floorBounce = smoothstep(-0.75, -0.15, y) * 0.28;
+
+  vec3 col = vec3(0.04, 0.045, 0.055);
+  col += vec3(0.72, 0.76, 0.82) * band1;
+  col += vec3(1.15, 1.15, 1.2) * keyStripe;
+  col += vec3(0.85, 0.92, 1.0) * rimStripe * 0.7;
+  col += vec3(0.22, 0.26, 0.34) * floorBounce;
+  col *= (1.0 - 0.82 * darkHorizon);
+  return col;
+}
+
+void main() {
+  vec2 aspect = vec2(uResolution.x / uResolution.y, 1.0);
+  vec2 p = (vUv - 0.5) * aspect;
+  float d = sdRoundBox(p, aspect * 0.44, 0.14);
+
+  if (d > 0.008) {
+    fragColor = vec4(0.0);
+    return;
+  }
+
+  float alpha = smoothstep(0.008, -0.004, d);
+  float eps = 0.003;
+  float hx = heightField(p + vec2(eps, 0.0), d) - heightField(p - vec2(eps, 0.0), d);
+  float hy = heightField(p + vec2(0.0, eps), d) - heightField(p - vec2(0.0, eps), d);
+  vec3 N = normalize(vec3(-hx / (2.0 * eps) * 0.65, -hy / (2.0 * eps) * 0.65, 1.0));
+
+  vec3 V = vec3(0.0, 0.0, 1.0);
+  vec3 R = reflect(-V, N);
+  vec3 env = studioEnv(R);
+
+  // Thin-film iridescence
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  float phase = 6.28318 * (1.8 * (1.0 - ndv) + 0.35 * (R.x + R.y));
+  vec3 irid = 0.5 + 0.5 * cos(phase + vec3(0.0, 2.094, 4.188));
+  vec3 metal = mix(env, env * (0.55 + 0.95 * irid), uIridescence) * uTint;
+
+  // Metallic Fresnel edge lift + subtle ACES-like tone compression
+  float fresnel = pow(1.0 - ndv, 3.5);
+  metal += vec3(0.35) * fresnel * uMetalness;
+  metal = metal / (1.0 + 0.35 * metal);
+
+  fragColor = vec4(metal, alpha);
+}
+```
+
+## 3. SwiftUI `.metal` & React Native Skia (SkSL) Equivalents
+
+- **SwiftUI `.metal` (`colorEffect`)**: Replace `vec2`/`vec3`/`vec4` with `float2`/`float3`/`float4`, `fract` -> `fract`, `mix` -> `mix`, and return `half4(half3(metal), half(alpha))` from `[[ stitchable ]] half4 liquidMetal(float2 position, half4 color, float2 size, float time, float2 pointer, float iridescence)`.
+- **React Native Skia (`Skia.RuntimeEffect.Make`)**: Uses SkSL (`uniform float2 iResolution; uniform float iTime; half4 main(float2 fragCoord)`). Keep the exact same `sdRoundBox`, `fbm`, `heightField`, `studioEnv`, and `irid` functions; replace `vec*` with `float*` and return `half4(metal, alpha)`.
+
+## 4. Mapping Measured Metrics to Parameters
+
+| Measured signal (`inspect.mjs material` / `shaders`) | Parameter mapping |
+|---|---|
+| `metal.dominant_fft_peaks[0].pitch_px` | `uRippleScale ≈ width / (pitch_px * 1.6)` |
+| `metal.flow_speed_hz` | `uSpeed ≈ clamp(abs(flow_speed_hz) * 1.4, 0.25, 3.0)` |
+| `metal.contrast_p95_p5` & `dark_band_fraction` | Tune `darkHorizon` strength (`0.6..0.9`) and `keyStripe` sharpness |
+| `metal.iridescence_score` | `< 0.12` -> `uIridescence = 0.0` (chrome); `>= 0.18` -> `0.35..0.85` (holographic) |
+| Captured GLSL uniforms (`inspect.mjs shaders`) | Preserve captured uniform structure and rebuild cleanly in modular GLSL |

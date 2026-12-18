@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+      - name: Install Python dependencies
+        run: pip install -r skills/unmake-ui/scripts/requirements.txt
+      - name: Install Node script dependencies
+        run: npm run setup
+      - name: Install Playwright Chromium
+        run: npx --prefix skills/unmake-ui/scripts playwright-core install --with-deps chromium
+      - name: Run doctor and end-to-end test suite
+        run: |
+          npm run doctor
+          npm test
