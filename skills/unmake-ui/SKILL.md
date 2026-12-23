@@ -7,28 +7,34 @@ description: >
   React Native + Skia/Reanimated, and Flutter FragmentProgram). Use whenever the user shares a UI
   recording (.mp4, .mov, .webm, .gif) or a website URL and asks to recreate, extract, or clone a
   component, shader, interaction, micro-animation, Liquid Glass lens/card/dock, Liquid Metal /
-  chrome / holographic foil button or badge, spring transition, 3D tilt, gooey/FLIP morph, tab bar,
-  drawer, or toggle. Runs locally with zero external API keys via Playwright/CDP and FFmpeg/NumPy/SciPy.
+  chrome / holographic foil button or badge, fluid/aurora shader, 3D holo card, spring transition,
+  3D tilt, gooey/FLIP morph, tab bar, drawer, or toggle. Runs locally with zero external API keys and
+  zero ML weights via Playwright/CDP, Chromium WebGL2 inverse solving, and FFmpeg/NumPy/SciPy.
   Do NOT use to bypass logins, paywalls, or CAPTCHAs, or to refactor local codebases you already own.
 metadata:
   author: Pranav (@pranavk429)
   repository: https://github.com/pranavk429/unmake-ui
-  version: "1.0.0"
+  version: "2.0.0"
   license: MIT
 ---
 
-# unmake-ui
+# unmake-ui (v2.0 — Local Inverse-Graphics Compiler)
 
-Reverse-engineer any UI component from a **live public URL** or a **video/GIF recording** into clean, customizable, plug-and-play code verified against real optical, shader, and physics measurements.
+Reverse-engineer any UI component from a **live public URL** or a **video/GIF recording** into clean, customizable, plug-and-play code using a **deterministic local IR + GPU inverse solver + multi-target compiler** (zero external API keys, zero ML weights).
 
 ## Core Principles
 
-- **Measure before coding.** Never eyeball spring stiffness, refraction strength, RGB dispersion, ripple frequency, or styles from a glance. Run the local extractor first, inspect numeric specs, then implement.
+- **Measure & inverse-solve before writing code.** Never eyeball spring stiffness, squircle curvature, refraction strength, RGB dispersion, studio bands, or ripple frequency. Run the extractor and local GPU `autotune.mjs` first so continuous floats are solved locally at zero LLM token cost.
+- **Compile from `.uui/component.ir.json` — don't hand-write boilerplate.** Use `emit.mjs` to generate bug-free WebGL2/SVG/DOM/mobile scaffolding + `preview.html` (`window.renderAt(t, params)` pre-wired), then customize only the semantic DOM layout, props, or bespoke shader logic.
+- **Fast convergence guardrails (critical for speed).**
+  - **Max 3 verify-and-fix iterations.** Never spin in a 10+ turn micro-tweaking loop.
+  - **Never write throwaway snap/test scripts** (`tools/snap.mjs`, `/tmp/*.mjs`, manual `http.server` daemons). Use `verify.mjs --serve ./output` and `autotune.mjs --serve ./output --tune ...` directly.
+  - **Keep components concise (`<=450` lines).** Clean, readable, plug-and-play code beats bloated monoliths.
+  - **For bespoke custom shaders / 3D raymarchers:** expose tunable floats in `window.renderAt(t, params)` and run `node "$SCRIPTS/autotune.mjs" --serve ./output --tune key:lo:hi,...` (~3s on GPU) instead of hand-guessing offsets/scales/lighting! For photorealistic 3D renders/smoke in video clips, cap at 3 focused passes (silhouette/centering → lighting/palette → motion) and report `READY WITH SUBSTITUTIONS` honestly.
 - **Rebuild the real mechanism — never fake optical materials.**
-  - **Liquid Glass** requires real curved-bevel SDF refraction / lensing, RGB chromatic dispersion, Fresnel specular rim highlights, inner depth, and/or SVG `feDisplacementMap` normal-map DOM refraction. Never fake it with plain `backdrop-filter: blur()`.
-  - **Liquid Metal / Chrome / Holographic Foil** requires SDF heightfields, analytical surface normals, high-contrast studio reflection bands, domain-warped fluid ripples, thin-film iridescence, and viscous pointer-velocity ripples. Never fake it with a flat CSS silver gradient.
-- **Keep context compact (strong- and weak-vision safe).** Scripts write full artifacts to `.uui/` on disk. Query compact `<=80`-line slices through `inspect.mjs` instead of dumping raw HTML, JS bundles, or full JSON logs into context.
-- **Plug-and-play output.** Every component is self-contained, exposes clean customizable props (`refraction`, `dispersion`, `metalness`, `speed`, `tint`, content), avoids global CSS leaks and external hotlinks, and ships a standalone interactive preview exposing `window.renderAt(t, params)` for deterministic verification.
+  - **Liquid Glass**: real squircle/rounded-box SDF refraction, RGB dispersion, Fresnel rim, `smin` metaballs, or real SVG `feDisplacementMap` normal-map DOM refraction. Never plain `backdrop-filter: blur()`.
+  - **Liquid Metal / Chrome / Foil**: SDF heightfield, analytical normals, high-contrast studio reflection bands, domain-warped FBM ripples, thin-film iridescence, and viscous pointer ripples. Never flat CSS gradients.
+- **Keep context compact (strong- and weak-vision safe).** Query `<=80`-line slices through `inspect.mjs` (`ir`, `graph`, `style`, `shaders`, `diff`) instead of dumping raw HTML/JS/JSON.
 
 ## Setup
 
@@ -41,65 +47,72 @@ node "$SCRIPTS/doctor.mjs"
 
 Run all commands from the target workspace root so artifacts land in `.uui/`.
 
-## Step 1 — Choose Input Pipeline & Extract
+## Step 1 — Extract Forensics & Auto-Draft `.uui/component.ir.json`
 
 | Input | Command | Artifacts |
 |---|---|---|
-| **Live URL** | `node "$SCRIPTS/capture-url.mjs" "<url>" --selector "<css>"` | `.uui/url/` |
-| **Video / GIF** | `python3 "$SCRIPTS/analyze-video.py" "<path/to/clip.mp4\|gif>"` | `.uui/video/` |
+| **Live URL** | `node "$SCRIPTS/capture-url.mjs" "<url>" --selector "<css>"` | `.uui/url/` + `.uui/component.ir.json` |
+| **Video / GIF** | `python3 "$SCRIPTS/analyze-video.py" "<path/to/clip.mp4\|gif>"` | `.uui/video/` + `.uui/component.ir.json` |
 
-For video/GIF clips with a clear clean-background frame and lens frame, pass `--warp-frames <src>,<dst>` (or `--roi x,y,w,h` / `--color r,g,b`) to tighten lens-warp and trajectory fits.
+For video/GIF clips with a clear clean-background frame and lens frame, pass `--warp-frames <src>,<dst>` (or `--roi x,y,w,h` / `--color r,g,b`). Default target framework is **React + TypeScript + Tailwind** unless specified.
 
-Ask one brief question only if the target framework is unspecified; default to **React + TypeScript + Tailwind**.
+## Step 2 — Run Zero-Token GPU Inverse Solver
 
-## Step 2 — Inspect Compact Slices
-
-Pull only what you need (`<=80` lines per call):
+Refine optical/shader floats directly against the reference pixels on the local Chromium WebGL2 GPU (~1–3s, 0 LLM tokens):
 
 ```bash
-node "$SCRIPTS/inspect.mjs" summary
-node "$SCRIPTS/inspect.mjs" material
+node "$SCRIPTS/autotune.mjs"
 ```
 
-Then query the relevant slices:
-- **URL mode:** `style`, `shaders`, `svg-filters`, `handlers`, `motion`
-- **Video/GIF mode:** `motion`, `curves`, `warp`
+## Step 3 — Inspect Compact Slices (`<=80` lines each)
 
-When working with visual access, also view `.uui/url/component.png` + `.uui/url/context.png` (or `.uui/video/overview.png`). When vision is weak or unavailable, rely on the numeric outputs in `material`, `style`, `curves`, `warp`, and `shaders`.
-
-## Step 3 — Load Only Matching Specialist References
-
-Read only the references matching the measured component:
-- Liquid Glass (SDF refraction, RGB dispersion, Fresnel rim, metaball `smin`, SVG `feDisplacementMap`, SwiftUI `.metal`): [references/liquid-glass.md](references/liquid-glass.md)
-- Liquid Metal / Chrome / Holographic Foil (SDF heightfield, analytical normals, studio bands, domain-warped ripples, iridescence, pointer physics): [references/liquid-metal.md](references/liquid-metal.md)
-- Springs, cubic-bezier, FLIP/gooey, 3D tilt, magnetism, scroll-scrub, reduced-motion: [references/motion-and-physics.md](references/motion-and-physics.md)
-- Target framework props/knobs contract (React, HTML, Framer, Vue, Svelte, SwiftUI, React Native, Flutter): [references/export-formats.md](references/export-formats.md)
-- Deterministic `renderAt(t)` verification & readiness verdicts: [references/verification.md](references/verification.md)
-
-## Step 4 — Implement Plug-and-Play Component + Preview
-
-1. Create the standalone component file in the user's requested target format with typed, documented customization props and zero global CSS leakage.
-2. Keep pure physics, SDF math, normal-map generators, and GLSL/Metal/SkSL shader strings clean and readable.
-3. Implement a minimal standalone HTML/dev preview page that mounts the component with `[data-uui-target]` and exposes `window.renderAt(t, params)` (deterministic state at time `t` seconds without wall-clock jitter).
-4. Respect `prefers-reduced-motion: reduce` and keyboard/pointer accessibility.
-
-## Step 5 — Verify in Chromium & Iterate
-
-Start the local preview server and run `verify.mjs`:
+Always inspect the unified IR first:
 
 ```bash
-node "$SCRIPTS/verify.mjs" http://localhost:3000 --selector "[data-uui-target]"
+node "$SCRIPTS/inspect.mjs" ir
+node "$SCRIPTS/inspect.mjs" summary
+```
+
+Then pull only what matches the task:
+- **URL mode:** `graph` (Render-Pass DAG + Uniform Causality Table), `style`, `shaders` (de-bloated `.clean.glsl`), `svg-filters`, `handlers`, `motion`
+- **Video/GIF mode:** `material`, `motion` (phases + optical flow), `curves`, `warp`
+
+Load only matching references:
+- Liquid Glass: [references/liquid-glass.md](references/liquid-glass.md)
+- Liquid Metal / Chrome / Foil: [references/liquid-metal.md](references/liquid-metal.md)
+- Fluid, Aurora, 3D Holo & IR Archetypes: [references/shader-archetypes.md](references/shader-archetypes.md)
+- Springs, Bezier, FLIP, Tilt & Reduced-Motion: [references/motion-and-physics.md](references/motion-and-physics.md)
+- 8-Target Export Contract: [references/export-formats.md](references/export-formats.md)
+- Verification & Verdicts: [references/verification.md](references/verification.md)
+
+## Step 4 — Refine IR & Compile Plug-and-Play Component + Preview
+
+1. Edit `.uui/component.ir.json` if needed (component `name`, `domSlots` text/colors, `archetype`, or custom captured shader pass).
+2. Compile cleanly into the requested target (`react | html | framer | vue | svelte | swiftui | rn-skia | flutter`):
+
+```bash
+node "$SCRIPTS/emit.mjs" --ir .uui/component.ir.json --target react --out ./output
+```
+
+3. Customize the emitted component's DOM layout, typography, icons, or bespoke interactive controls to match `inspect.mjs style` / `handlers` / `overview.png` while preserving `[data-uui-target]`, `window.renderAt(t, params)`, zero external hotlinks, and `prefers-reduced-motion: reduce`.
+
+## Step 5 — Verify in Chromium & Fix Ranked Diagnostics (Max 3 Iterations)
+
+Run `verify.mjs` directly with its built-in zero-leak `--serve` flag (no manual `http.server` needed!):
+
+```bash
+node "$SCRIPTS/verify.mjs" --serve ./output --selector "[data-uui-target]"
 node "$SCRIPTS/inspect.mjs" diff
 ```
 
 - Pass `--ref-video .uui/video` for video/GIF frame-by-frame diffing or `--ref-url .uui/url` for live URL diffing.
-- Inspect `.uui/verify/contact-sheet.png` and `inspect.mjs diff`. Fix geometry/silhouette first, then optical refraction/reflection bands, then rim highlights/dispersion, then timing/springs.
-- Re-run `verify.mjs` until `0` console errors, `0` page errors, `0` failed requests, `0` external hotlinks, and visual/live checks pass.
-- For **mobile targets** (SwiftUI + `.metal`, React Native + Skia, Flutter `FragmentProgram`), verify the shared shader math and spring curves in a local WebGL/HTML preview first, then translate the verified shader and physics parameters cleanly and note clearly that on-device mobile pixel verification was not executed in Chromium.
+- If you wrote a custom shader (e.g. raymarcher / bespoke effect) and need to dial in centering, scale, exposure, or optical floats, run `node "$SCRIPTS/autotune.mjs" --serve ./output --tune offsetX:-0.25:0.25,scale:0.7:1.3,exposure:0.6:1.6` (~3s, 0 LLM tokens) instead of manual trial-and-error!
+- Follow the ranked `Actionable Next Fixes` and zone breakdown (`silhouetteIoU`, `bg/interior/bevel/rim MAE`, `rimBias`, `contrastDelta`, `chromaRimDelta`) in `inspect.mjs diff`. Fix geometry/silhouette first, then optical bands/lighting, then rim/dispersion, then timing. Stop after at most 3 verify iterations and deliver an honest verdict.
+- For **mobile targets** (`swiftui`, `rn-skia`, `flutter`), verify the generated `preview.html` in Chromium first, then report clearly that on-device mobile pixel verification was not executed in Chromium.
 
-## Step 6 — Deliver & Report Verdict
+## Step 6 — Deliver & Report Honest Verdict
 
 Report:
 - Generated component path(s), target format, and exposed customization props.
-- Key measured specs (material mechanism, refraction/dispersion or reflection/ripple params, spring stiffness/damping or cubic-bezier).
-- Verification numbers (`meanMAE`, `meanMismatchPercent`, live interaction & reduced-motion checks) and one honest verdict: `READY`, `READY WITH SUBSTITUTIONS`, `NOT READY`, or `UNVERIFIED`.
+- Key measured & autotuned specs (archetype, geometry/squircle, refraction/dispersion or studio bands/iridescence, spring/bezier curves).
+- Fresh `verify.mjs` numbers (`meanMAE`, `meanMismatchPercent`, zone breakdown, live audit) and one honest verdict: `READY`, `READY WITH SUBSTITUTIONS`, `NOT READY`, or `UNVERIFIED`.

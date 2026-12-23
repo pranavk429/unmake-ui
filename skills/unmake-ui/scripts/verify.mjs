@@ -1,24 +1,29 @@
 #!/usr/bin/env node
-// Deterministic Frame-by-Frame (window.renderAt(t, params)) + Live Interaction Verifier
-// for unmake-ui (by Pranav / @pranavk429).
+// Deterministic Frame-by-Frame (window.renderAt(t, params)), Semantic Zone-Diagnostic
+// Attribution & Live Interaction Verifier for unmake-ui v2.0 (by Pranav / @pranavk429).
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { launchBrowser } from './lib/browser.mjs';
 import { fail, isPrivateHost, parseHttpUrl, parseSize, readJson, round, sleep, writeJson } from './lib/common.mjs';
-import { compareImagePair, contactSheet } from './lib/image.mjs';
+import { buildNextFixes, compareImagePair, contactSheet } from './lib/image.mjs';
+import { serveDirectory } from './lib/static-server.mjs';
 
 const HELP = `Usage: node verify.mjs <build-url> [options]
 
 Verifies a rebuilt UI component preview in Chromium:
   1. Deterministic frame diffing via window.renderAt(t, params) against reference frames
      from .uui/video/ (video/GIF mode) OR .uui/url/component.png (URL mode).
-  2. Live interaction audit: hover, press, 5-point pointer-sweep, drag, prefers-reduced-motion,
+  2. Semantic zone-decomposed diagnostics (bg/interior/bevel/rim MAE, silhouette IoU,
+     rim bias, chromatic fringe delta, contrast delta, and ranked nextFixes[]).
+  3. Live interaction audit: hover, press, 5-point pointer-sweep, drag, prefers-reduced-motion,
      0 console errors, 0 failed requests, and 0 unexpected external hotlinks.
 
 Options:
+  --serve <dir>           Built-in ephemeral static server for <dir> (avoids manual http.server!)
+  --entry <file>          Entry HTML file when using --serve (default: preview.html)
   --selector <css>        Target component selector (auto-detects [data-uui-target] / root if omitted)
   --ref-url <dir>         Reference URL artifacts dir (default: .uui/url if present)
   --ref-video <dir>       Reference video artifacts dir (default: .uui/video if present)
@@ -35,6 +40,8 @@ Options:
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
+    serve: { type: 'string' },
+    entry: { type: 'string', default: 'preview.html' },
     selector: { type: 'string' },
     'ref-url': { type: 'string' },
     'ref-video': { type: 'string' },
@@ -49,12 +56,16 @@ const { values, positionals } = parseArgs({
   },
 });
 
-if (values.help || positionals.length === 0) {
+if (values.help || (!values.serve && positionals.length === 0)) {
   console.log(HELP);
   process.exit(values.help ? 0 : 1);
 }
 
-const buildUrl = parseHttpUrl(positionals[0], 'Build URL');
+let tempServer = null;
+if (values.serve) {
+  tempServer = await serveDirectory(values.serve, values.entry);
+}
+const buildUrl = parseHttpUrl(tempServer ? tempServer.url : positionals[0], 'Build URL');
 const viewport = parseSize(values.viewport, '--viewport');
 const maxFrames = Math.min(24, Math.max(1, Number(values['max-frames']) || 6));
 const outDir = values.out;
@@ -67,8 +78,7 @@ if (values.params) {
   }
 }
 
-// Resolve reference comparison targets.
-const refPairs = []; // { label, t, refImagePath }
+const refPairs = [];
 const autoRefAllowed = !values['ref-video'] && !values['ref-url'] && !values['ref-image'] && !values.times;
 const refVideoDir = values['ref-video'] || (autoRefAllowed && existsSync('.uui/video/scene.json') ? '.uui/video' : null);
 const refUrlDir = values['ref-url'] || (autoRefAllowed && !refVideoDir && existsSync('.uui/url/component.png') ? '.uui/url' : null);
@@ -81,26 +91,18 @@ if (values['ref-image']) {
   const extracted = (scene.frames || []).filter((f) => f.file && existsSync(join(refVideoDir, f.file)));
   const stride = Math.max(1, Math.floor(extracted.length / maxFrames));
   const picked = [];
-  for (let i = 0; i < extracted.length && picked.length < maxFrames; i += stride) {
-    picked.push(extracted[i]);
-  }
+  for (let i = 0; i < extracted.length && picked.length < maxFrames; i += stride) picked.push(extracted[i]);
   if (extracted.length > 0 && picked[picked.length - 1] !== extracted[extracted.length - 1] && picked.length < maxFrames) {
     picked.push(extracted[extracted.length - 1]);
   }
   for (const row of picked) {
-    refPairs.push({
-      label: `f=${row.id} t=${round(row.t, 3)}s`,
-      t: row.t,
-      refImagePath: resolve(join(refVideoDir, row.file)),
-    });
+    refPairs.push({ label: `f=${row.id} t=${round(row.t, 3)}s`, t: row.t, refImagePath: resolve(join(refVideoDir, row.file)) });
   }
 } else if (refUrlDir && existsSync(join(refUrlDir, 'component.png'))) {
   refPairs.push({ label: 'rest (t=0s)', t: 0, refImagePath: resolve(join(refUrlDir, 'component.png')) });
 }
 
-const explicitTimes = values.times
-  ? values.times.split(',').map((s) => Number(s.trim())).filter(Number.isFinite)
-  : [];
+const explicitTimes = values.times ? values.times.split(',').map((s) => Number(s.trim())).filter(Number.isFinite) : [];
 
 await mkdir(join(outDir, 'frames'), { recursive: true });
 await mkdir(join(outDir, 'diffs'), { recursive: true });
@@ -110,7 +112,6 @@ const consoleErrors = [];
 const pageErrors = [];
 const failedRequests = [];
 const externalRequests = [];
-
 const frameResults = [];
 const triptychItems = [];
 let renderAtSupported = false;
@@ -172,7 +173,6 @@ try {
     return { buf, box: { x, y, width: w, height: h } };
   };
 
-  // 1. Deterministic frame-by-frame comparison or timestamp sweep.
   const shotHashes = new Set();
   if (refPairs.length > 0) {
     for (let i = 0; i < refPairs.length; i += 1) {
@@ -192,10 +192,7 @@ try {
       const { buf } = await screenshotTarget(buildPng);
       shotHashes.add(createHash('sha1').update(buf).digest('hex'));
 
-      const metrics = await compareImagePair(pair.refImagePath, buildPng, {
-        diffOut: diffPng,
-        triptychOut: triPng,
-      });
+      const metrics = await compareImagePair(pair.refImagePath, buildPng, { diffOut: diffPng, triptychOut: triPng });
       triptychItems.push({ label: pair.label, buffer: metrics.triptychBuffer });
       frameResults.push({
         index: i + 1,
@@ -209,6 +206,7 @@ try {
         rmse: metrics.rmse,
         channelMae: metrics.channelMae,
         sizeMismatch: metrics.sizeMismatch,
+        diagnostics: metrics.diagnostics,
       });
     }
   } else {
@@ -230,12 +228,7 @@ try {
       const { buf } = await screenshotTarget(buildPng);
       shotHashes.add(createHash('sha1').update(buf).digest('hex'));
       triptychItems.push({ label: `t=${t}s`, buffer: buf });
-      frameResults.push({
-        index: i + 1,
-        label: `t=${t}s`,
-        t,
-        buildFile: `frames/frame-${String(i + 1).padStart(2, '0')}.png`,
-      });
+      frameResults.push({ index: i + 1, label: `t=${t}s`, t, buildFile: `frames/frame-${String(i + 1).padStart(2, '0')}.png` });
     }
   }
   framesVary = shotHashes.size > 1;
@@ -244,7 +237,6 @@ try {
     await contactSheet(triptychItems, join(outDir, 'contact-sheet.png'), { columns: 1, cellWidth: 960 });
   }
 
-  // 2. Live interaction audit (hover, press, pointer-sweep, drag) + prefers-reduced-motion.
   if (!values['no-live']) {
     const box = await page.locator(selectorUsed).first().boundingBox();
     const cx = box.x + box.width / 2;
@@ -281,7 +273,6 @@ try {
       sweepHashes.add(await hashClip());
     }
 
-    // Drag check.
     await page.mouse.move(cx, cy);
     await page.mouse.down();
     await page.mouse.move(Math.min(viewport.width - 10, cx + 45), Math.min(viewport.height - 10, cy + 25), { steps: 6 });
@@ -289,13 +280,10 @@ try {
     const dragHash = await hashClip();
     await page.mouse.up();
 
-    // Reduced-motion check in clean context.
     const rmCtx = await browser.newContext({ viewport, deviceScaleFactor: 1, reducedMotion: 'reduce' });
     const rmPage = await rmCtx.newPage();
     let rmErrors = 0;
-    rmPage.on('pageerror', () => {
-      rmErrors += 1;
-    });
+    rmPage.on('pageerror', () => { rmErrors += 1; });
     await rmPage.goto(buildUrl.href, { waitUntil: 'load', timeout: 30000 });
     await sleep(250);
     const rmMatches = await rmPage.evaluate(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -316,6 +304,7 @@ try {
   console.log('done');
 } finally {
   await browser.close();
+  if (tempServer) await tempServer.close();
 }
 
 const compared = frameResults.filter((f) => typeof f.mae === 'number');
@@ -324,6 +313,33 @@ const maxMae = compared.length ? round(Math.max(...compared.map((f) => f.mae)), 
 const meanMismatchPercent = compared.length
   ? round(compared.reduce((a, f) => a + f.mismatchPercent, 0) / compared.length, 2)
   : null;
+
+// Aggregate zone diagnostics across compared frames.
+let diagnosticsSummary = null;
+let nextFixes = [];
+if (compared.length > 0 && compared[0].diagnostics) {
+  const avg = (fn) => round(compared.reduce((a, f) => a + fn(f.diagnostics), 0) / compared.length, 2);
+  diagnosticsSummary = {
+    silhouetteIoU: round(compared.reduce((a, f) => a + f.diagnostics.silhouetteIoU, 0) / compared.length, 3),
+    boxShift: { dx: avg((d) => d.boxShift.dx), dy: avg((d) => d.boxShift.dy) },
+    zones: {
+      backgroundMae: avg((d) => d.zones.backgroundMae),
+      interiorMae: avg((d) => d.zones.interiorMae),
+      bevelMae: avg((d) => d.zones.bevelMae),
+      rimMae: avg((d) => d.zones.rimMae),
+    },
+    rimLumaBias: {
+      topLeft: avg((d) => d.rimLumaBias.topLeft),
+      topRight: avg((d) => d.rimLumaBias.topRight),
+      bottomLeft: avg((d) => d.rimLumaBias.bottomLeft),
+      bottomRight: avg((d) => d.rimLumaBias.bottomRight),
+    },
+    lumaBias: avg((d) => d.lumaBias),
+    contrastDelta: avg((d) => d.contrastDelta),
+    chromaticFringeDelta: avg((d) => d.chromaticFringeDelta),
+  };
+  nextFixes = buildNextFixes(diagnosticsSummary, meanMae);
+}
 
 let verdict = 'UNVERIFIED';
 const blockers = [];
@@ -352,6 +368,8 @@ const report = {
   meanMae,
   maxMae,
   meanMismatchPercent,
+  diagnostics: diagnosticsSummary,
+  nextFixes,
   consoleErrors,
   pageErrors,
   failedRequests,
@@ -368,6 +386,13 @@ console.log(`Verification report saved to ${outDir}/report.json`);
 console.log(`- Verdict: ${verdict} | renderAt(t): ${renderAtSupported} | framesVary: ${framesVary}`);
 if (compared.length > 0) {
   console.log(`- Frame diff (${compared.length} frames): meanMAE=${meanMae}/255, maxMAE=${maxMae}/255, meanMismatch=${meanMismatchPercent}%`);
+  if (diagnosticsSummary) {
+    const z = diagnosticsSummary.zones;
+    console.log(`- Zones: IoU=${diagnosticsSummary.silhouetteIoU} | bg=${z.backgroundMae}, interior=${z.interiorMae}, bevel=${z.bevelMae}, rim=${z.rimMae} | contrastDelta=${diagnosticsSummary.contrastDelta}`);
+  }
+  if (nextFixes.length > 0) {
+    console.log(`- Top fix: ${nextFixes[0]}`);
+  }
 }
 console.log(`- Runtime health: consoleErrors=${consoleErrors.length}, pageErrors=${pageErrors.length}, failedReq=${failedRequests.length}, externalReq=${report.externalRequests.length}`);
 if (liveAudit) {

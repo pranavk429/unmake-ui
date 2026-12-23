@@ -1,9 +1,9 @@
 {
   "name": "unmake-ui-scripts",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Local Playwright/CDP capture, video/GIF forensics, verification, and compact inspection scripts for unmake-ui.",
+  "description": "Local Playwright/CDP GPU render-graph capture, video/GIF 4-layer forensics, zero-token WebGL2 inverse solver, deterministic 8-target compiler, and zone-diagnostic verification for unmake-ui v2.0.",
   "author": "Pranav (@pranavk429)",
   "license": "MIT",
   "engines": {
@@ -12,6 +12,8 @@
   "scripts": {
     "doctor": "node doctor.mjs",
     "capture-url": "node capture-url.mjs",
+    "autotune": "node autotune.mjs",
+    "emit": "node emit.mjs",
     "verify": "node verify.mjs",
     "inspect": "node inspect.mjs",
     "test": "node test/run-tests.mjs"

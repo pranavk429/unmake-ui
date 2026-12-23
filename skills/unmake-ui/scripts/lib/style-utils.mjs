@@ -1,4 +1,5 @@
-// Component Blueprint, Optical Material & SVG Filter Extraction Utilities for unmake-ui.
+// Component Blueprint, Optical Material, CSS @keyframes/@property & SVG Filter Extraction Utilities
+// for unmake-ui v2.0 (by Pranav / @pranavk429).
 
 export function rgbToHex(color) {
   if (!color || color === 'transparent' || color === 'rgba(0, 0, 0, 0)') return null;
@@ -26,8 +27,8 @@ export function parsePx(value) {
 
 /**
  * Browser-side extractor serialized via page.evaluate().
- * Captures the target component's geometry, computed styles, optical filters,
- * child tree, CSS variables, fonts, and full SVG <filter> chains.
+ * Captures target component geometry, computed styles, optical filters,
+ * child tree, CSS variables, @keyframes, @property rules, fonts, and full SVG <filter> chains.
  */
 export function browserExtractComponentBlueprint({ selector = null, maxElements = 80 } = {}) {
   const round1 = (v) => Math.round(v * 10) / 10;
@@ -94,6 +95,7 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
       mixBlendMode: keep(s.mixBlendMode, 'normal'),
       clipPath: keep(s.clipPath, 'none'),
       transform: keep(s.transform, 'none'),
+      transformStyle: keep(s.transformStyle, 'flat'),
       perspective: keep(s.perspective, 'none'),
       opacity: s.opacity !== '1' ? s.opacity : undefined,
       fontFamily: s.fontFamily,
@@ -145,8 +147,16 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
     };
   });
 
-  // Extract :root and component-level CSS custom properties.
+  // Extract CSS variables, @keyframes, and @property rules from accessible stylesheets.
   const cssVariables = {};
+  const cssKeyframes = [];
+  const cssProperties = [];
+  const referencedAnimNames = new Set(
+    elements
+      .map((e) => (e.styles?.animation || '').split(/\s+/)[0])
+      .filter((n) => n && n !== 'none'),
+  );
+
   for (const sheet of [...document.styleSheets]) {
     let rules;
     try {
@@ -155,6 +165,29 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
       continue;
     }
     for (const rule of [...rules]) {
+      if (rule.type === CSSRule.KEYFRAMES_RULE) {
+        if (cssKeyframes.length < 16 && (referencedAnimNames.size === 0 || referencedAnimNames.has(rule.name))) {
+          cssKeyframes.push({
+            name: rule.name,
+            stops: [...rule.cssRules].slice(0, 8).map((kf) => ({
+              keyText: kf.keyText,
+              cssText: kf.style.cssText.slice(0, 240),
+            })),
+          });
+        }
+        continue;
+      }
+      if (typeof CSSPropertyRule !== 'undefined' && rule instanceof CSSPropertyRule) {
+        if (cssProperties.length < 20) {
+          cssProperties.push({
+            name: rule.name,
+            syntax: rule.syntax,
+            initialValue: rule.initialValue,
+            inherits: rule.inherits,
+          });
+        }
+        continue;
+      }
       if (!rule.style) continue;
       for (const prop of [...rule.style]) {
         if (prop.startsWith('--') && Object.keys(cssVariables).length < 60) {
@@ -168,7 +201,7 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
     cssVariables[m[1]] = m[2].trim();
   }
 
-  // Extract all SVG <filter> chains in the document (referenced by url(#id) in filter/backdrop-filter).
+  // Extract all SVG <filter> chains in the document.
   const svgFilters = [...document.querySelectorAll('filter')].map((f) => {
     const primitives = [...f.children].map((child) => {
       const attrs = {};
@@ -221,6 +254,8 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
     },
     elements,
     cssVariables,
+    cssKeyframes,
+    cssProperties,
     fonts,
     svgFilters,
   };
@@ -285,6 +320,8 @@ export function extractComponentTokens(blueprint) {
     typography: typography.slice(0, 12),
     fontsLoaded: blueprint.fonts || [],
     cssVariables: blueprint.cssVariables || {},
+    cssKeyframes: blueprint.cssKeyframes || [],
+    cssProperties: blueprint.cssProperties || [],
   };
 }
 
@@ -311,18 +348,28 @@ export function classifyUrlMaterial({ blueprint, forensics, probe }) {
   const elements = blueprint?.elements || [];
   const hasBackdropFilter = elements.some((e) => Boolean(e.styles?.backdropFilter));
   const hasUrlFilter = elements.some((e) => /url\(#/i.test(e.styles?.filter || '') || /url\(#/i.test(e.styles?.backdropFilter || ''));
+  const has3dPreserve = elements.some((e) => e.styles?.transformStyle === 'preserve-3d' || Boolean(e.styles?.perspective));
 
   const shaderGlassScore =
     (/refract|ior|dispersion|chromatic|snell/.test(allShadersText) ? 2 : 0) +
     (/fresnel/.test(allShadersText) ? 1 : 0) +
-    (/smin|sdround|sdf/.test(allShadersText) ? 1 : 0);
+    (/smin|sdround|sdf|squircle/.test(allShadersText) ? 1 : 0);
 
   const shaderMetalScore =
     (/metal|chrome|silver|iridesc|thin.?film|studio.?band|reflect/.test(allShadersText) ? 2 : 0) +
     (/fbm|domain|warp|ripple|height|normal/.test(allShadersText) ? 2 : 0) +
     (/smoothstep|stripe|band|env/.test(allShadersText) ? 1 : 0);
 
-  const hasWebGL = (forensics?.shaders?.length || 0) > 0 || (forensics?.webglContexts?.length || 0) > 0;
+  const shaderFluidScore =
+    (/advect|vortic|curl|divergence|pressure|navier|splat/.test(allShadersText) ? 3 : 0);
+
+  const shaderAuroraScore =
+    (/aurora|mesh.?grad|nebula|volumetric|metaball/.test(allShadersText) ? 2 : 0);
+
+  const hasWebGL =
+    (forensics?.shaders?.length || 0) > 0 ||
+    (forensics?.webglContexts?.length || 0) > 0 ||
+    (forensics?.webgpuShaders?.length || 0) > 0;
   const hasGlassSignals = hasDisplacement || hasUrlFilter || (hasBackdropFilter && shaderGlassScore > 0) || shaderGlassScore >= 2;
   const hasMetalSignals = hasWebGL && shaderMetalScore >= 3;
 
@@ -331,17 +378,25 @@ export function classifyUrlMaterial({ blueprint, forensics, probe }) {
     materialHint = 'liquid-glass';
   } else if (hasMetalSignals) {
     materialHint = /iridesc|thin.?film|rainbow|holo/.test(allShadersText) ? 'liquid-metal-iridescent' : 'liquid-metal';
+  } else if (hasWebGL && shaderFluidScore >= 3) {
+    materialHint = 'fluid-sim';
+  } else if (hasWebGL && shaderAuroraScore >= 2) {
+    materialHint = 'aurora-mesh';
   } else if (hasWebGL) {
     materialHint = 'shader-surface';
   } else if (hasBackdropFilter) {
     materialHint = 'frosted-glass';
+  } else if (has3dPreserve && (probe?.pointerSweep?.some((p) => p.transformVaries) || false)) {
+    materialHint = 'holo-card-3d';
   }
 
   return {
     materialHint,
     hasWebGL,
+    hasWebGPU: (forensics?.webgpuShaders?.length || 0) > 0,
     shaderCount: forensics?.shaders?.length || 0,
     uniformCount: forensics?.uniforms?.length || 0,
+    renderPassCount: forensics?.renderGraph?.passes?.length || 0,
     hasBackdropFilter,
     hasSvgDisplacement: hasDisplacement,
     displacementScales,
@@ -354,6 +409,7 @@ export function classifyUrlMaterial({ blueprint, forensics, probe }) {
     recommendedReferences: [
       ...(materialHint === 'liquid-glass' || hasDisplacement ? ['references/liquid-glass.md'] : []),
       ...(materialHint.startsWith('liquid-metal') ? ['references/liquid-metal.md'] : []),
+      ...(materialHint === 'fluid-sim' || materialHint === 'aurora-mesh' || materialHint === 'holo-card-3d' ? ['references/shader-archetypes.md'] : []),
       'references/motion-and-physics.md',
       'references/export-formats.md',
       'references/verification.md',
