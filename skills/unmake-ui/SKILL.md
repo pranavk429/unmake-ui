@@ -2,16 +2,15 @@
 name: unmake-ui
 description: >
   Reverse-engineer UI components, interactions, animations, and visual effects from a live public URL
-  or a screen recording / video / GIF (.mp4, .mov, .webm, .gif) into clean, customizable, verified
-  component code (React + TypeScript + CSS/Tailwind and plain HTML/CSS/JS production-verified in
-  Chromium, plus experimental source-generated scaffolds for Framer, Vue, Svelte, SwiftUI + Metal,
-  React Native + Skia, and Flutter). Use whenever the user shares a URL or UI recording and asks to
-  recreate, clone, extract, inspect, match, or integrate a component into their project—including
-  buttons, toggles, tabs, menus, cards, springs, cubic-bezier transitions, SVG displacement filters,
-  CSS backdrops, WebGL shaders, Liquid Glass, Liquid Metal / chrome / foil, fluid/aurora effects, or
-  follow-up customization of an extracted component. Runs locally with Playwright/CDP, Chromium WebGL2,
-  and FFmpeg/NumPy/SciPy without external API keys or ML weights. Do NOT use to bypass logins,
-  paywalls, or CAPTCHAs, or for routine refactoring of local codebases you already own.
+  or a screen recording / video / GIF into clean, customizable component code (React + TypeScript +
+  CSS and plain HTML/CSS/JS production-verified in Chromium, plus experimental source-generated
+  scaffolds for Vue, Svelte, Framer, SwiftUI + Metal, React Native + Skia, and Flutter). Use whenever
+  the user shares a URL or UI recording and asks to recreate, clone, extract, inspect, match, or
+  integrate a component—buttons, toggles, tabs, menus, cards, springs, bezier transitions, SVG
+  filters, CSS backdrops, WebGL shaders, Liquid Glass, Liquid Metal/chrome/foil, or follow-up
+  customization. Runs locally with Playwright/CDP, Chromium WebGL2, and FFmpeg/NumPy/SciPy; no
+  external API keys or ML weights. Do NOT use to bypass logins, paywalls, or CAPTCHAs, or for routine
+  refactoring of local codebases you already own.
 metadata:
   author: Pranav (@pranavk429)
   repository: https://github.com/pranavk429/unmake-ui
@@ -113,8 +112,12 @@ node "$SCRIPTS/verify.mjs" --serve ./output --ref-video .uui/video
 node "$SCRIPTS/inspect.mjs" diff
 ```
 
-- Always pass an explicit `--ref-url`, `--ref-video`, or `--ref-image` when reusing a workspace so you never compare against stale artifacts. Without a reference, `verify.mjs` reports `UNVERIFIED` (preview health only).
-- For bounded automated fixes (geometry/alignment/token/shader refinement with best-snapshot rollback), you can run `node "$SCRIPTS/improve.mjs"`.
+- Always pass an explicit `--ref-url`, `--ref-video`, or `--ref-image` when reusing a workspace so you never compare against stale artifacts. Without a reference, `verify.mjs` reports `UNVERIFIED` (preview health only). `--skip-typecheck` marks compilation `SKIPPED` and caps React `.tsx` results at `UNVERIFIED` (plain HTML compilation is `NOT_APPLICABLE`); see [references/verification.md](references/verification.md).
+- For bounded automated fixes (geometry/alignment/token/shader refinement), run `improve.mjs` with explicit arguments matching Step 3—it validates references upfront, verifies existing builds before touching them, stages candidates in isolated temp dirs, preserves user edits, rejects stale reports, and promotes/rolls back atomically:
+  ```bash
+  node "$SCRIPTS/improve.mjs" --out ./output --target react --ref-url .uui/url
+  # or: --ref-video .uui/video
+  ```
 - For bespoke custom shaders, expose tunable floats through `window.renderAt(t, params)` and run `node "$SCRIPTS/autotune.mjs" --serve ./output --tune key:lo:hi,...` instead of hand-guessing numbers.
 - Follow the ranked fixes in `inspect.mjs diff` (silhouette/sizing first, then layout/surface/bands, then rim/detail, then timing). Cap verification loops at **3 iterations** and report the real verdict honestly (`READY`, `READY WITH SUBSTITUTIONS`, `NOT READY`, or `UNVERIFIED`).
 

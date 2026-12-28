@@ -1,61 +1,53 @@
 # unmake-ui
 
-**See it. Unmake it. Make it yours.**
+**Give your coding agent a website link or short recording. Get editable React or HTML code, a live preview, and a side-by-side comparison so you can check the result before using it.**
 
-Reverse-engineer UI components, interactions, motion, and visual effects from a **live public website URL** or a **video/GIF recording** into clean, editable, locally verified code — with zero external API keys and zero ML model weights.
+`unmake-ui` is a local agent skill for reconstructing UI components, interactions, motion, and visual effects from a live public URL or a video/GIF recording into clean, editable code. It runs locally with Playwright/Chromium, `esbuild`, and (for video/GIF) Python + FFmpeg—with zero external API keys and zero ML weights.
 
 ---
 
-## Original vs. Recreated (Real Measured Outputs)
+## See It Before You Use It
 
-Every comparison strip below was produced directly by `unmake-ui v3.0` on a clean first pass — emitting strict TypeScript React components (`Component.tsx` + `Component.css`), bundling and mounting the **exact delivered component** inside Chromium, and diffing against the original reference.
+Every comparison strip below was produced by `unmake-ui` v3.0 on an unassisted first pass—emitting strict TypeScript React components (`Component.tsx` + `Component.css`), bundling and mounting the **exact delivered component** in Chromium, and diffing it against the original reference. Full results for every case are in [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md).
 
-### 1. Video Recording → Animated React Component (`Spring Pill GIF`)
+### Video recording → animated React component (`Spring Pill GIF`)
 
 **Prompt:** `"$unmake-ui Recreate this spring animation from spring-motion.gif."`
-**Result:** **`READY`** · `0.37 / 255` mean MAE · `0.18%` mismatched pixels · strict TypeScript pass · `0` runtime errors · `prefers-reduced-motion` verified
+**Measured:** **`READY`** · `0.37 / 255` mean MAE · `10.74 / 255` foreground MAE · `0.18%` mismatched pixels · strict TypeScript pass · `0` runtime errors · `prefers-reduced-motion` pass
 
 ![Spring Pill GIF — Reference vs Recreated vs Diff](docs/assets/demo-spring.png)
 
-### 2. Live URL Control Over Distracting WebGL Background → Accessible Tabs (`3-Tab Bar`)
+### Live URL control over a distracting WebGL background → accessible tabs (`3-Tab Bar`)
 
 **Prompt:** `"$unmake-ui Recreate the 3-tab navigation control on this page."`
-**Result:** **`READY`** · `2.03 / 255` mean MAE · `1.67%` mismatched pixels · `ArrowRight`/`Home` keyboard audit passed · unrelated full-screen WebGL canvas isolated and ignored
+**Measured:** **`READY`** · `2.03 / 255` mean MAE · `1.68%` mismatched pixels · `ArrowRight`/`Home` keyboard audit passed · unrelated full-screen WebGL canvas isolated and ignored
 
 ![3-Tab Bar — Reference vs Recreated vs Diff](docs/assets/demo-tabs.png)
 
-### 3. Live URL Shader Effect → Preserved WebGL2 Component (`Liquid Metal Badge`)
+### Live URL shader effect → preserved WebGL2 component (`Liquid Metal Badge`)
 
 **Prompt:** `"$unmake-ui Recreate the metallic interactive badge on this page."`
-**Result:** **`READY`** · `7.41 / 255` mean MAE · `1.47%` mismatched pixels · captured shader constants preserved (never overwritten by stock autotuning) · strict TypeScript pass
+**Measured:** **`READY`** · `0.05 / 255` mean MAE · `0.00%` mismatched pixels · captured shader constants preserved · strict TypeScript pass
 
 ![WebGL2 Liquid Metal Badge — Reference vs Recreated vs Diff](docs/assets/demo-metal.png)
 
 ---
 
-## Why unmake-ui v3?
-
-When you hand a coding agent a URL or screen recording, guessing CSS values, spring physics, or shader uniforms wastes turns and drifts from the original. **unmake-ui** gives your coding agent deterministic local measurements, a universal component intermediate representation (IR v3.0), real component compilers, and a strict Chromium verifier:
-
-- **Universal reconstruction, not just shader templates**: Routes components cleanly across **Interactive/Semantic DOM** (tabs, toggles, buttons, accordions, cards, menus, SVG gauges), **Programmatic Motion & Video Trajectories** (springs, cubic-beziers, multi-object keyframe interpolation), **Scoped SVG Displacement Filters**, **WebGL2 / Captured Shaders**, and custom hybrid components.
-- **Preview equals delivered code**: For React, `preview.html` bundles and mounts the exact `Component.tsx` and `Component.css` delivered to you via local `esbuild` (zero external CDN requests) and auto-rebuilds whenever the component is edited. For HTML, `preview.html` imports `./Component.js` directly.
-- **Interactive local workbench**: Inspect Desktop/Mobile viewports, replay and scrub animation timelines, tweak live props (colors, text, speed, springiness), compare side-by-side or with an interactive split slider, and copy source code.
-- **Honest verification**: Strict `tsc --noEmit`, runtime/network hygiene, dimension-mismatch blocking, foreground-cropped region MAE, real `prefers-reduced-motion` pause checks, clock-frozen pointer sweeps, ARIA keyboard checks, and zero false positives on missing references.
-- **Local-first & private**: Runs locally via Playwright/Chromium, `esbuild`, `sharp`, `pixelmatch`, and (for video/GIF) Python + FFmpeg. No paid API keys. No ML model downloads. Captured artifacts stay in `.uui/`.
-
----
-
 ## Installation
 
-### 1. Install the Agent Skill (one command)
+### Install the agent skill (one command)
 
 ```bash
 npx skills add pranavk429/unmake-ui
 ```
 
-> Cloning the repository alone does not register the skill with your coding agent; use `npx skills add` or copy `skills/unmake-ui` into your agent's skills directory (for example, `~/.agents/skills/unmake-ui`).
+`npx skills add` installs the skill from the repository's published default branch once v3 is released there. To test this working tree locally before then, copy `skills/unmake-ui` into your coding agent's skills directory (for example, `~/.agents/skills/unmake-ui`):
 
-### 2. Install Local Tooling
+```bash
+cp -R skills/unmake-ui ~/.agents/skills/unmake-ui
+```
+
+### Install local tooling
 
 **URL-only quick start (Node.js >= 20.9.0):**
 
@@ -92,105 +84,142 @@ npm test
 
 - **Website URL:** `"$unmake-ui Recreate the interactive segmented control on https://example.com"`
 - **Video / GIF:** `"$unmake-ui Recreate this spring animation from ./demo-toggle.mp4"`
-- **Existing Project:** `"$unmake-ui Recreate this pricing card and add it to my Next.js landing page"`
-- **Follow-Up Customization:** `"Make it purple, soften the springiness, change the labels, and make it responsive on mobile"`
+- **Existing project integration:** `"$unmake-ui Recreate this pricing card and add it to my Next.js landing page"`
+- **Follow-up customization:** `"Make it purple, soften the springiness, change the labels, and make it responsive on mobile"`
 
 ---
 
-## Supported Targets & Honest Verification Matrix
+## Original Versus Recreation: End-to-End Walkthrough
+
+Here is one complete path for the `3-Tab Bar` example—from a URL to a checked component in an independent React app:
+
+1. **Input:** The user shares a URL and the target selector (`--selector "#target"`), or a 1–5 second clip for `analyze-video.py`. If the site is sensitive or unfamiliar, the agent uses `--passive`.
+2. **Measure and emit:** `capture-url.mjs` writes measurements to `.uui/`; `emit.mjs` compiles the IR into `./output/Period.tsx`, `Period.css`, `Example.tsx`, `preview-entry.tsx`, and `preview.html`.
+3. **Live preview:** Open `preview.html` through the skill's local server (`verify.mjs --serve ./output ...`). The workbench shows Desktop/Mobile, a Customize sidebar, Compare, and live Code/Usage tabs—all built from the delivered source with no CDN calls.
+4. **Interaction check:** `verify.mjs` compares the delivered component against the reference, checks measured geometry and pixels, clicks tabs and drives keyboard navigation (`ArrowLeft`/`ArrowRight`/`Home`/`End`), checks `prefers-reduced-motion`, and reports a verdict. A visual match, a tested interaction, and a clean app import are reported separately.
+5. **Customization:** Change `items` or `accentColor` (for example to `#ff00aa`) in the workbench. The preview updates, the Usage snippet reflects the current settings, and **Copy Usage** / **Download Customized** exports them. Customization props are wired into the delivered component, not applied as preview-only overlays.
+6. **Independent React app import:** Run `emit.mjs ... --package`, unzip `component.zip`, and copy `Period.tsx` + `Period.css` into a React project. In the benchmark checks, the exported tabs ran in a separate React app: two copies kept independent selection state and callbacks, and the exported dropdown opened, closed, and reopened with its three options.
+
+For ordinary controls (`Primary Button`, `Tooltip Pill`, `Pricing Card`), expect a visual match within the substitution band; for complex shaders or unseen states, expect the honest limitations below and review the comparison strip before shipping.
+
+---
+
+## Preview and Customization
+
+`preview.html` is a local workbench served from the output folder:
+
+- **Desktop / Mobile viewports**, animation playback and a **timeline scrubber**.
+- **Customize sidebar** with **Reset**; untouched controls inherit the component's source defaults.
+- **Code tab** with source and **Usage** tabs; the copyable Usage snippet reflects the current Customize settings, plus **Copy Usage** and **Download Customized**.
+- **Compare tab** with side-by-side and interactive split-slider views against the reference.
+- **`?bare=1`** renders only the bare stage for exact verification screenshots.
+- **Zero external CDN calls**: React previews are bundled locally with `esbuild`; HTML previews import the delivered ESM module directly.
+
+**Honest rebuild behavior:** If you edit the extracted React ZIP (`Period.tsx`, `Period.css`, or imported helpers), the skill's preview/verification server (`static-server.mjs` via `verify.mjs --serve`) automatically rebuilds `preview.bundle.js` and the Code tab updates. A **plain static file server** does not rebuild—it serves the prebuilt `preview.bundle.js` until you run the skill's server or rebuild manually. `verify.mjs` flags a stale or unbuildable bundle as a failing preview-consistency check.
+
+---
+
+## Export and Integration
+
+`emit.mjs --package` writes a fresh, atomically replaced `component.zip` (never merging old files from previous exports):
+
+- **React (`--target react`):** `Component.tsx`, `Component.css`, `Example.tsx`, `preview-entry.tsx`, `preview.bundle.js`, `preview.bundle.css`, `preview.html`, `README.md`.
+- **HTML (`--target html`):** `Component.js` (ESM), `Component.css`, `preview.html`, `README.md`.
+
+To integrate, drop the component source and stylesheet into your project (for example, `src/components/Period.tsx` + `Period.css`) and import the default or named export. Multiple simultaneous instances keep **independent state** and **unique DOM/filter IDs** (`React.useId()` in React, scoped IDs in HTML), and `destroy()` cleans up listeners/RAF/WebGL contexts for HTML mounts. Runtime dependencies are minimal: emitted React components use React only; emitted HTML is self-contained vanilla ESM. The local `esbuild`/TypeScript tooling is used for previewing and verification, not shipped inside your app.
+
+---
+
+## Supported Capabilities
+
+### Honest verification matrix
 
 | Target | `--target` | Status | What Is Verified |
 |---|---|---|---|
-| **React + TypeScript** | `react` (default) | **Production-Ready & Verified** | Strict `tsc --noEmit --strict`, local `esbuild` bundle of delivered `Component.tsx`, Chromium render, pixel/foreground MAE, ARIA keyboard, `prefers-reduced-motion`, zero external requests |
-| **Plain HTML / CSS / ESM** | `html` | **Production-Ready & Verified** | Direct ESM `<script type="module">` mount of delivered `Component.js` in Chromium, runtime/console/XSS/visual checks |
-| **Vue 3 SFC** | `vue` | **Experimental** | Source-generated across DOM, Motion, SVG Glass, and full-manifest WebGL2; not runtime-verified in a Vue host |
-| **Svelte 5** | `svelte` | **Experimental** | Source-generated across DOM, Motion, SVG Glass, and full-manifest WebGL2; not runtime-verified in a Svelte host |
-| **Framer Code Component** | `framer` | **Experimental** | Source-generated with strategy-tailored `addPropertyControls`; not runtime-verified inside Framer Studio |
-| **SwiftUI + `.metal`** | `swiftui` | **Experimental** | Source-generated with `struct UuiParams` Metal transpiler & `Float(...)` casts; not compiled/verified on Apple devices |
-| **React Native + Skia** | `rn-skia` | **Experimental** | Source-generated with SkSL transpiler & Reanimated clock; not compiled/verified on mobile devices |
-| **Flutter + Impeller** | `flutter` | **Experimental** | Source-generated with GLSL 460 + full `floatOffset` bindings; not compiled/verified with Flutter SDK |
+| **React + TypeScript** | `react` (default) | **Production-verified** | Strict `tsc --noEmit --strict`, local `esbuild` bundle of delivered `Component.tsx`, Chromium render, pixel/foreground MAE, preview consistency, ARIA/keyboard, reference-compared behaviors, `prefers-reduced-motion`, zero external requests |
+| **Plain HTML / CSS / ESM** | `html` | **Production-verified** | Direct ESM mount of delivered `Component.js` in Chromium; runtime/console/XSS/visual/behavior checks (TypeScript compilation `NOT_APPLICABLE`) |
+| **Vue 3 SFC** | `vue` | **Experimental — source-generated only** | Not runtime-verified in a Vue host |
+| **Svelte 5** | `svelte` | **Experimental — source-generated only** | Not runtime-verified in a Svelte host |
+| **Framer Code Component** | `framer` | **Experimental — source-generated only** | Not runtime-verified inside Framer Studio |
+| **SwiftUI + `.metal`** | `swiftui` | **Experimental — source-generated only** | Not compiled or runtime-verified on Apple devices |
+| **React Native + Skia** | `rn-skia` | **Experimental — source-generated only** | Not compiled or runtime-verified on mobile devices |
+| **Flutter + Impeller** | `flutter` | **Experimental — source-generated only** | Not compiled or runtime-verified with Flutter SDK |
+
+“Production-verified” means the pipeline compiles, mounts, and audits the delivered code for the tested cases; it is not a guarantee for every component.
+
+### Supported UI, motion, and effect types
+
+- **Interactive / Semantic DOM:** buttons, toggles/switches, tabs, segmented controls, accordions, checkboxes + labels, radio groups, dropdown menus, steppers/counters, forms, cards, tooltips, navbars, SVG gauges, and pointer tilt/magnetic effects.
+- **Programmatic Motion:** springs (`stiffness`/`damping`), cubic-beziers, multi-object trajectories, scale/opacity keyframes, and rotational spinners with `prefers-reduced-motion` pause behavior.
+- **Scoped SVG Glass:** `feDisplacementMap` filters with unique per-instance IDs.
+- **WebGL2 / Captured Shaders:** `liquid-glass`, `liquid-metal`, `fluid-sim`, `aurora-mesh`, `holo-card-3d`, and preserved captured GLSL with a Uniform Schema Manifest.
+- **CSS effects:** `backdrop-filter` cards, `::before`/`::after` pseudo-elements, `@layer`/`@keyframes`, gradients, and scoped styles.
 
 ---
 
-## How It Works
+## Honest Benchmarks
 
-```text
-Live URL or Video/GIF
-   │
-   ├─► capture-url.mjs    (target-scoped DOM, ::before/::after, @layer/@keyframes, SVG filters,
-   │                       WebGL/WebGPU render-pass DAG, state diffs, SSRF guard, --passive mode)
-   ├─► analyze-video.py   (memory-safe streaming decode, Otsu/MAD segmentation, multi-object
-   │                       Hungarian tracking, per-phase spring/bezier fitting, optical inversion)
-   │
-   ▼
-.uui/component.ir.json    (Universal Component IR v3.0 — strategy, provenance, structure, trajectories, optics)
-   │
-   ├─► inspect.mjs        (compact <=80-line queries: ir, summary, structure, style, shaders, motion, diff)
-   ├─► autotune.mjs       (optional local WebGL2 inverse solver for built-in shader archetypes;
-   │                       preserves captured shaders & strictly rejects regressions)
-   ├─► emit.mjs           (4 first-class paths: DOM, Motion/Trajectories, SVG Glass, WebGL2/Captured;
-   │                       bundles delivered Component.tsx into interactive preview.html workbench)
-   └─► verify.mjs /       (strict tsc, Chromium ?bare=1 diff, foreground MAE, sizeMismatch gate,
-       improve.mjs         ARIA keyboard, 350ms reduced-motion freeze, rollback-safe improvement loop)
-```
+Full methodology, environment, and every passing/failing case are in [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md) and [benchmarks/results.json](benchmarks/results.json), reproducible with `npm run benchmark`.
 
----
+The fresh controlled benchmark has **34 cases: 24 local web examples, 6 generated clips, and 4 negative/security gates**. Every positive case ran the full unassisted first-pass pipeline and was verified in Chromium. These are controlled local fixtures—**not arbitrary external websites**, and the percentages below are not a promise of plug-and-play success on the open web.
 
-## Benchmarks (34 Real Cases)
+| Metric | Measured Result |
+|---|---|
+| **Total cases** | 34 (30 positive + 4 negative/security) |
+| **First-pass `READY`** | 14 / 30 (46.7%) |
+| **First-pass `READY WITH SUBSTITUTIONS`** | 12 / 30 (40.0%) |
+| **Combined passing (`READY` + `READY WITH SUBSTITUTIONS`)** | 26 / 30 (86.7%) |
+| **First-pass `NOT READY`** | 4 / 30 (13.3%) |
+| **Strict TypeScript compile (`tsc --noEmit --strict`)** | 30 / 30 |
+| **Zero runtime / console / external errors** | 30 / 30 |
+| **`prefers-reduced-motion` pass** | 30 / 30 |
+| **Keyboard control audit** | 8 / 8 tested |
+| **HTML ESM subset (zero runtime errors)** | 6 / 6 |
+| **Negative & security gates** | 4 / 4 |
 
-Full methodology, environment details, and every single passing and failing case are published in **[benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md)** and **[benchmarks/results.json](benchmarks/results.json)** (reproducible via `npm run benchmark`).
+**Real failed first-pass cases (4 / 30):**
 
-Measured on **strictly unassisted first-pass** execution (no manual coding-agent refinement yet) against real strict-TS-compiled React components in Chromium:
+- **Range Slider** — MAE `22.53`, mismatch `10.94%`: native `<input type="range">` shadow-DOM chrome differs across Chromium defaults.
+- **SVG Displacement Liquid Glass Card** — MAE `34.45`, mismatch `51.31%`: SVG displacement over a busy custom texture needs agent tuning.
+- **Glass Lens Warp MP4** — MAE `30.58`, mismatch `52.61%`: optical refraction inferred from video needs agent shader/backdrop refinement.
+- **Liquid Metal Ripples MP4** — MAE `98.83`, mismatch `89.93%`: video-inferred ripples exceed first-pass thresholds and need agent refinement.
 
-| Category | Cases | `READY` | `READY w/ Sub` | `NOT READY` | Strict TS | Zero Runtime Errors | Avg MAE |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Everyday UI** | 12 | 5 | 6 | 1 | 12 / 12 | 12 / 12 | 8.23 |
-| **Motion & Interaction** | 8 | 4 | 3 | 1 | 8 / 8 | 8 / 8 | 5.78 |
-| **Advanced Visual Effects** | 6 | 2 | 1 | 3 | 6 / 6 | 6 / 6 | 30.05 |
-| **Held-Out / Unfamiliar Complex** | 4 | 1 | 3 | 0 | 4 / 4 | 4 / 4 | 9.05 |
-| **Negative & Security Gates** | 4 | 4 / 4 passed | — | 0 | — | — | — |
-| **Total Positive (30)** | **30** | **12 (40.0%)** | **13 (43.3%)** | **5 (16.7%)** | **30 / 30 (100%)** | **30 / 30 (100%)** | **12.05** |
+**Category breakdown:** Everyday UI `6 READY / 5 substitutions / 1 not ready`; Motion & Interaction `5 / 3 / 0`; Advanced Visual Effects `2 / 1 / 3`; Held-Out / Complex `1 / 3 / 0`; Negative & Security `4 / 4 gates passed`. Mean / median global MAE `11.37 / 5.99`, foreground MAE `12.07 / 7.77`.
 
-- **Combined first-pass pass rate (`READY` + `READY WITH SUBSTITUTIONS`)**: **25 / 30 (83.3%)**
-- **Keyboard control audit**: **9 / 9** tested interactive controls passed
-- **`prefers-reduced-motion` freeze audit**: **30 / 30** passed
-- **HTML ESM cross-target subset**: **6 / 6** mounted with zero runtime errors
-- **Negative & security gates**: **4 / 4** passed (missing ref fails, missing selector fails, XSS payloads execute 0 scripts across React + HTML, stationary fake build fails animated video gate)
+**Unseen evaluation:** On a separate independent 30-case unseen evaluation suite (20 unfamiliar web components and 10 realistic desktop/mobile/cropped/VFR/spinner recordings, completely separate from the repo fixtures), unassisted first-pass execution achieved **23 / 30 (76.7%)** combined passing (**5 `READY`**, **18 `READY WITH SUBSTITUTIONS`**, **7 `NOT READY`**), **30 / 30** strict TypeScript compilation, **0** runtime errors, and **0 / 10** video size mismatches—while an independent Chromium DOM probe still caught subtle behavioral edge cases on 4 of 17 passing web components (such as JS-only min/max stepper clamping and CSS-animated sub-badges) that benefit from coding-agent refinement. See [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md) for the full breakdown.
 
 ---
 
-## Honest Limitations
+## Known Limitations
 
-- **First-pass gaps that still benefit from coding-agent refinement (5 / 30 benchmark cases)**:
-  - Native `<input type="range">` browser shadow-DOM chrome (`Range Slider`) differs across Chromium defaults and needs custom track/thumb styling.
-  - Rotational arc/stroke animations in video (`Looping Spinner GIF`) cannot be expressed purely by translational bounding-box tracks and need SVG stroke-dasharray / CSS rotation synthesis by the coding agent.
-  - Complex optical shaders inferred purely from video pixels (`Glass Lens Warp MP4`, `Liquid Metal Ripples MP4`) and SVG displacement cards over busy custom textures (`SVG Displacement Liquid Glass Card`) require agent shader/backdrop tuning beyond first-pass emission.
-- **Hidden states & business logic**: A video or passive capture cannot reveal unseen hover/error states, backend API calls, or proprietary logic; `unmake-ui` explicitly reports measured vs. inferred vs. default fields in IR provenance.
-- **Multi-pass WebGL / WebGPU & external fonts**: Complex multi-pass FBO pipelines and WebGPU WGSL shaders are captured and surfaced for the agent, but single-pass WebGL2 emission approximates the final pass only. Licensed remote web fonts are not hotlinked; local fallbacks are substituted and disclosed.
-- **Experimental targets**: `vue`, `svelte`, `framer`, `swiftui`, `rn-skia`, and `flutter` outputs are source-generated and structurally tested, but not compiled or visually verified on native/framework runtimes.
+- **Hidden states and business logic:** A video or passive capture cannot reveal unseen hover/error states, backend API calls, validation rules, or proprietary logic. IR provenance reports measured vs. inferred vs. default fields.
+- **Range slider shadow DOM:** Native range track/thumb chrome varies by browser and needs custom styling.
+- **Video-inferred complex optical shaders:** Dense refraction, dispersion, and flowing ripples inferred from pixels can exceed first-pass thresholds; use coding-agent refinement, `--roi`, and `--warp-frames` hints.
+- **Multi-pass WebGL / WebGPU and external fonts:** Multi-pass FBO pipelines and WebGPU WGSL shaders are captured and surfaced, but single-pass WebGL2 emission approximates the final pass. Remote licensed web fonts are not hotlinked; local fallbacks are substituted and disclosed.
+- **Plain static servers do not rebuild React previews:** Editing an extracted React ZIP updates automatically under the skill's preview/verify server, but plain static servers serve the prebuilt `preview.bundle.js` until rebuilt.
+- **Experimental targets:** `vue`, `svelte`, `framer`, `swiftui`, `rn-skia`, and `flutter` outputs are source-generated and structurally tested, but not compiled or visually verified in their native/framework runtimes.
+- **Browser scope:** Verified in local Chromium; other browsers and arbitrary external websites are not covered by the controlled benchmark.
 
 ---
 
-## Security & Responsible Extraction
+## Troubleshooting, Security, and Contributions
+
+### Troubleshooting
+
+- **`doctor.mjs` reports missing Chromium:** Run `npx --prefix "$SCRIPTS" playwright-core install chromium` or install Google Chrome/Edge/Brave.
+- **`Refusing private/local URL` error:** Add `--allow-local` only when inspecting `http://localhost:...` or `http://127.0.0.1:...`.
+- **Long or high-resolution video clips:** Trim to the specific 1–5 second interaction. `analyze-video.py` keeps analysis bounded with `--max-analysis-frames` (default 240) and `--analysis-max-dim` (default 960), while saving reference frames at native resolution or the exact `--roi` crop. Pass `--color`, `--roi`, or `--warp-frames` only when tracking needs a hint.
+- **Stale verification artifacts:** Always pass explicit `--ref-url`, `--ref-video`, or `--ref-image` when reusing a workspace. `--skip-typecheck` caps React `.tsx` at `UNVERIFIED`; pass `--strict` in CI to require `READY`.
+- **Exact tested commands:** `npm run validate:skill`, `npm run doctor`, `npm test`, `npm run benchmark`.
+
+### Security & responsible extraction
 
 - External sites and recordings are treated as untrusted input.
 - `capture-url.mjs` blocks private/loopback/link-local/metadata IPs by default (pass `--allow-local` only for your own local dev servers) and supports `--passive` / `--no-interact` for read-only extraction.
-- All emitted HTML, CSS, and inline script JSON are strictly escaped/sanitized; shader file loading and the local static server enforce `realpath` containment.
+- Emitted HTML/CSS/script JSON are escaped/sanitized; shader file loading and the local static server enforce `realpath` containment.
+- `.uui/` captures stay local and may contain captured page text, URLs, and textures—keep them out of public commits.
 - Do not use `unmake-ui` to bypass logins, paywalls, or CAPTCHAs, or to redistribute copyrighted third-party assets without permission. See [SECURITY.md](SECURITY.md).
 
----
+### Contributing & license
 
-## Troubleshooting
-
-- **`doctor.mjs` reports missing Chromium**: Run `npx --prefix "$SCRIPTS" playwright-core install chromium` or install Google Chrome/Edge/Brave.
-- **`Refusing private/local URL` error**: Add `--allow-local` when inspecting `http://localhost:...` or `http://127.0.0.1:...`.
-- **Long or high-res video clips**: Trim clips to the specific 1–5 second interaction; `analyze-video.py` caps analysis to 240 frames / 960px max dimension by default (`--max-analysis-frames`, `--analysis-max-dim`) to keep RAM usage bounded.
-- **Stale verification artifacts**: Always pass explicit `--ref-url` or `--ref-video` when reusing a workspace.
-
----
-
-## Contributing & License
-
-Contributions, bug reports with minimal authorized fixtures, and new benchmark cases are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
-
-Licensed under the [MIT License](LICENSE) — Pranav ([@pranavk429](https://github.com/pranavk429)).
+Contributions, bug reports with minimal authorized fixtures, and new benchmark cases are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under the [MIT License](LICENSE) — Pranav ([@pranavk429](https://github.com/pranavk429)).

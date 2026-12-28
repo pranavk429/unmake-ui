@@ -31,6 +31,8 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
           cache-dependency-path: skills/unmake-ui/scripts/requirements.txt
+      - name: Validate skill metadata
+        run: npm run validate:skill
       - name: Install FFmpeg
         run: |
           sudo apt-get update
@@ -43,7 +45,16 @@ jobs:
         run: npm audit --prefix skills/unmake-ui/scripts --audit-level=high
       - name: Install Playwright Chromium
         run: npx --prefix skills/unmake-ui/scripts playwright-core install --with-deps chromium
-      - name: Run doctor and end-to-end test suite
+      - name: Run doctor and all regression suites
         run: |
           npm run doctor
           npm test
+      - name: Clean temporary installation smoke test
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          TMP_SKILL="$TMP_DIR/unmake-ui"
+          cp -R skills/unmake-ui "$TMP_SKILL"
+          npm ci --prefix "$TMP_SKILL/scripts"
+          node "$TMP_SKILL/scripts/doctor.mjs" --url-only

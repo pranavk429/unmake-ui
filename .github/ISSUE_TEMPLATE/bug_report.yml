@@ -32,6 +32,8 @@ body:
         - Live URL (capture-url / emit / verify)
         - Video or GIF (analyze-video / autotune / emit / verify)
         - Static server / preview workbench
+        - Packaging / ZIP / independent app import
+        - Automatic improvement (improve.mjs)
         - Other / unsure
     validations:
       required: true
@@ -93,7 +95,7 @@ body:
     id: verification
     attributes:
       label: Verification report
-      description: Paste the relevant `verify.mjs` / `inspect.mjs diff` report (zone metrics, nextFixes, READY/WARNINGS) if applicable. Redact sensitive content.
+      description: Paste the relevant `verify.mjs` report / `inspect.mjs diff` output (verdict, explicit check states PASS/FAIL/SKIPPED/NOT_APPLICABLE/UNVERIFIED, zone metrics, nextFixes) if applicable. Redact sensitive content.
       render: json
     validations:
       required: false

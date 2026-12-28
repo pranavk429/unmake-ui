@@ -59,8 +59,8 @@ body:
   - type: textarea
     id: verification
     attributes:
-      label: Verification report
-      description: Paste any relevant current `verify.mjs` / `inspect.mjs diff` report or measured baseline (redact sensitive content).
+      label: Verification report or baseline
+      description: Paste any relevant current `verify.mjs` report, `inspect.mjs diff` output, or measured baseline (include verdict and check states; redact sensitive content).
       render: json
     validations:
       required: false

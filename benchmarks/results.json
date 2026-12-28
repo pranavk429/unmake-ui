@@ -1,8 +1,8 @@
 {
   "version": "3.0",
-  "startedAt": "2026-12-28T01:52:07.798Z",
-  "finishedAt": "2026-12-28T02:01:08.744Z",
-  "totalElapsedMs": 540900,
+  "startedAt": "2026-12-28T07:28:27.908Z",
+  "finishedAt": "2026-12-28T07:36:50.116Z",
+  "totalElapsedMs": 502162,
   "environment": {
     "node": "24.14.1",
     "platform": "darwin arm64 (27.2.0)",
@@ -14,45 +14,45 @@
     "totalCases": 34,
     "positiveCases": 30,
     "negativeCases": 4,
-    "ready": 12,
-    "readyWithSubstitutions": 13,
-    "passedTotal": 25,
-    "notReady": 5,
+    "ready": 14,
+    "readyWithSubstitutions": 12,
+    "passedTotal": 26,
+    "notReady": 4,
     "compilePassed": 30,
     "zeroRuntimeErrors": 30,
     "reducedMotionPassed": 30,
-    "keyboardTested": 9,
-    "keyboardPassed": 9,
+    "keyboardTested": 8,
+    "keyboardPassed": 8,
     "htmlSubsetTested": 6,
     "htmlSubsetZeroErrors": 6,
     "negativeGatesPassed": 4,
-    "meanMae": 12.05,
-    "medianMae": 8.25,
-    "meanForegroundMae": 13.01,
-    "medianForegroundMae": 8.41
+    "meanMae": 11.37,
+    "medianMae": 5.99,
+    "meanForegroundMae": 12.07,
+    "medianForegroundMae": 7.77
   },
   "byCategory": [
     {
       "category": "Everyday UI",
       "total": 12,
-      "ready": 5,
-      "substitutions": 6,
+      "ready": 6,
+      "substitutions": 5,
       "notReady": 1,
       "compilePassed": 12,
       "zeroRuntimeErrors": 12,
-      "meanMae": 8.23,
-      "meanForegroundMae": 8.49
+      "meanMae": 7.43,
+      "meanForegroundMae": 7.7
     },
     {
       "category": "Motion & Interaction",
       "total": 8,
-      "ready": 4,
+      "ready": 5,
       "substitutions": 3,
-      "notReady": 1,
+      "notReady": 0,
       "compilePassed": 8,
       "zeroRuntimeErrors": 8,
-      "meanMae": 5.78,
-      "meanForegroundMae": 8.87
+      "meanMae": 4.9,
+      "meanForegroundMae": 7.1
     },
     {
       "category": "Advanced Visual Effects",
@@ -62,8 +62,8 @@
       "notReady": 3,
       "compilePassed": 6,
       "zeroRuntimeErrors": 6,
-      "meanMae": 30.05,
-      "meanForegroundMae": 30.2
+      "meanMae": 28.77,
+      "meanForegroundMae": 28.77
     },
     {
       "category": "Held-Out / Complex",
@@ -73,8 +73,8 @@
       "notReady": 0,
       "compilePassed": 4,
       "zeroRuntimeErrors": 4,
-      "meanMae": 9.05,
-      "meanForegroundMae": 9.05
+      "meanMae": 10.04,
+      "meanForegroundMae": 10.04
     },
     {
       "category": "Negative & Security",
@@ -89,7 +89,7 @@
       "name": "Primary Button",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 23233,
+      "elapsedMs": 20591,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -113,7 +113,9 @@
         "runtimeErrors": 0
       },
       "remainingDifferences": [
-        "Visual diff within substitutions band (meanMAE=2.51/255 [target <=8], fgMAE=2.51/255 [target <=12], meanMismatch=5.66% [target <=5%])"
+        "Visual diff within substitutions band (meanMAE=2.51/255 [target <=8], fgMAE=2.51/255 [target <=12], meanMismatch=5.66% [target <=5%])",
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -121,15 +123,15 @@
       "name": "Animated Toggle Switch",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 16070,
+      "elapsedMs": 15211,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 8.28,
-      "meanForegroundMae": 8.28,
+      "meanMae": 8.29,
+      "meanForegroundMae": 8.29,
       "meanMismatchPercent": 3.77,
       "sizeMismatch": false,
       "framesVary": false,
@@ -139,9 +141,9 @@
       "verdict": "READY WITH SUBSTITUTIONS",
       "htmlTarget": null,
       "remainingDifferences": [
-        "Visual diff within substitutions band (meanMAE=8.28/255 [target <=8], fgMAE=8.28/255 [target <=12], meanMismatch=3.77% [target <=5%])",
-        "Rim MAE (14.5) dominates interior (0.26); topRight is darker by -9.4 luma — adjust rimIntensity/fresnelPower/keyAngle.",
-        "Contrast delta (p95-p5) is -26.86: increase contrast / deepen darkHorizon."
+        "Visual diff within substitutions band (meanMAE=8.29/255 [target <=8], fgMAE=8.29/255 [target <=12], meanMismatch=3.77% [target <=5%])",
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, functionalBehavior, accessibility, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -149,16 +151,16 @@
       "name": "Checkbox Group",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 15495,
+      "elapsedMs": 15424,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 12.9,
-      "meanForegroundMae": 12.9,
-      "meanMismatchPercent": 5.87,
+      "meanMae": 13.61,
+      "meanForegroundMae": 13.61,
+      "meanMismatchPercent": 6.18,
       "sizeMismatch": false,
       "framesVary": false,
       "keyboardTested": false,
@@ -167,9 +169,9 @@
       "verdict": "READY WITH SUBSTITUTIONS",
       "htmlTarget": null,
       "remainingDifferences": [
-        "Visual diff within substitutions band (meanMAE=12.9/255 [target <=8], fgMAE=12.9/255 [target <=12], meanMismatch=5.87% [target <=5%])",
-        "Rim MAE (28.41) dominates interior (10.57); topLeft is darker by -20.5 luma — adjust rimIntensity/fresnelPower/keyAngle.",
-        "Contrast delta (p95-p5) is -33.11: increase contrast / deepen darkHorizon."
+        "Visual diff within substitutions band (meanMAE=13.61/255 [target <=8], fgMAE=13.61/255 [target <=12], meanMismatch=6.18% [target <=5%])",
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, functionalBehavior, accessibility, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -177,34 +179,31 @@
       "name": "Radio Group",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 16883,
+      "elapsedMs": 15434,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 8.77,
-      "meanForegroundMae": 8.77,
-      "meanMismatchPercent": 3.96,
+      "meanMae": 1.9,
+      "meanForegroundMae": 1.9,
+      "meanMismatchPercent": 1.41,
       "sizeMismatch": false,
       "framesVary": false,
       "keyboardTested": true,
       "keyboardPassed": true,
       "reducedMotionSupported": true,
-      "verdict": "READY WITH SUBSTITUTIONS",
+      "verdict": "READY",
       "htmlTarget": null,
-      "remainingDifferences": [
-        "Visual diff within substitutions band (meanMAE=8.77/255 [target <=8], fgMAE=8.77/255 [target <=12], meanMismatch=3.96% [target <=5%])",
-        "Contrast delta (p95-p5) is -35.79: increase contrast / deepen darkHorizon."
-      ]
+      "remainingDifferences": []
     },
     {
       "id": "everyday-segmented-control",
       "name": "Segmented Control",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 16801,
+      "elapsedMs": 15541,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -216,8 +215,8 @@
       "meanMismatchPercent": 1.85,
       "sizeMismatch": false,
       "framesVary": false,
-      "keyboardTested": true,
-      "keyboardPassed": true,
+      "keyboardTested": false,
+      "keyboardPassed": null,
       "reducedMotionSupported": true,
       "verdict": "READY",
       "htmlTarget": null,
@@ -228,7 +227,7 @@
       "name": "3-Tab Bar (Background WebGL Distraction)",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 25798,
+      "elapsedMs": 23748,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -237,7 +236,7 @@
       "runtimeErrors": 0,
       "meanMae": 2.03,
       "meanForegroundMae": 2.03,
-      "meanMismatchPercent": 1.67,
+      "meanMismatchPercent": 1.68,
       "sizeMismatch": false,
       "framesVary": false,
       "keyboardTested": true,
@@ -247,8 +246,8 @@
       "htmlTarget": {
         "verdict": "READY",
         "previewHealth": "PASS",
-        "meanMae": 1.99,
-        "meanForegroundMae": 1.99,
+        "meanMae": 2.03,
+        "meanForegroundMae": 2.03,
         "runtimeErrors": 0
       },
       "remainingDifferences": []
@@ -258,15 +257,15 @@
       "name": "Dropdown Trigger Menu",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 20538,
+      "elapsedMs": 15327,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 3.25,
-      "meanForegroundMae": 3.25,
+      "meanMae": 1.93,
+      "meanForegroundMae": 1.93,
       "meanMismatchPercent": 1.18,
       "sizeMismatch": false,
       "framesVary": false,
@@ -282,7 +281,7 @@
       "name": "Navigation Bar",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 15166,
+      "elapsedMs": 14467,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -306,16 +305,16 @@
       "name": "Accordion FAQ",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 16933,
+      "elapsedMs": 17134,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 4.89,
-      "meanForegroundMae": 4.89,
-      "meanMismatchPercent": 3.49,
+      "meanMae": 2.79,
+      "meanForegroundMae": 2.79,
+      "meanMismatchPercent": 2.04,
       "sizeMismatch": false,
       "framesVary": false,
       "keyboardTested": true,
@@ -330,7 +329,7 @@
       "name": "Tooltip Pill",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 15346,
+      "elapsedMs": 14756,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -349,8 +348,8 @@
       "htmlTarget": null,
       "remainingDifferences": [
         "Visual diff within substitutions band (meanMAE=15.26/255 [target <=8], fgMAE=18.46/255 [target <=12], meanMismatch=6.34% [target <=5%])",
-        "Rim MAE (15.06) dominates interior (0); bottomLeft is brighter by 26.6 luma — adjust rimIntensity/fresnelPower/keyAngle.",
-        "Contrast delta (p95-p5) is -56.81: increase contrast / deepen darkHorizon."
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -358,7 +357,7 @@
       "name": "Pricing Card",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 15575,
+      "elapsedMs": 14725,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -377,8 +376,8 @@
       "htmlTarget": null,
       "remainingDifferences": [
         "Visual diff within substitutions band (meanMAE=9.44/255 [target <=8], fgMAE=9.44/255 [target <=12], meanMismatch=4.91% [target <=5%])",
-        "Silhouette IoU is 0.742 (shift dx=1.6px, dy=2.9px): align bounding dimensions, corner radius, and squircleN first.",
-        "Rim MAE (27.2) dominates interior (0); topLeft is darker by -9.1 luma — adjust rimIntensity/fresnelPower/keyAngle."
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -386,7 +385,7 @@
       "name": "Range Slider",
       "category": "Everyday UI",
       "inputKind": "url",
-      "elapsedMs": 14945,
+      "elapsedMs": 13886,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -413,7 +412,7 @@
       "name": "Spring Pill GIF",
       "category": "Motion & Interaction",
       "inputKind": "video",
-      "elapsedMs": 22005,
+      "elapsedMs": 18234,
       "archetype": "kinetic-dom",
       "strategy": "dom-motion",
       "renderMode": "dom",
@@ -443,7 +442,7 @@
       "name": "Cubic-Bezier Card Slide MP4",
       "category": "Motion & Interaction",
       "inputKind": "video",
-      "elapsedMs": 11429,
+      "elapsedMs": 9600,
       "archetype": "kinetic-dom",
       "strategy": "dom-motion",
       "renderMode": "dom",
@@ -451,8 +450,8 @@
       "compilePassed": true,
       "runtimeErrors": 0,
       "meanMae": 0.26,
-      "meanForegroundMae": 1.61,
-      "meanMismatchPercent": 0.06,
+      "meanForegroundMae": 1.6,
+      "meanMismatchPercent": 0.05,
       "sizeMismatch": false,
       "framesVary": true,
       "keyboardTested": false,
@@ -467,7 +466,7 @@
       "name": "Multi-Object Staggered Pills MP4",
       "category": "Motion & Interaction",
       "inputKind": "video",
-      "elapsedMs": 11341,
+      "elapsedMs": 9830,
       "archetype": "kinetic-dom",
       "strategy": "dom-motion",
       "renderMode": "dom",
@@ -475,7 +474,7 @@
       "compilePassed": true,
       "runtimeErrors": 0,
       "meanMae": 0.5,
-      "meanForegroundMae": 2.43,
+      "meanForegroundMae": 2.44,
       "meanMismatchPercent": 0.33,
       "sizeMismatch": false,
       "framesVary": true,
@@ -491,35 +490,31 @@
       "name": "Looping Spinner GIF",
       "category": "Motion & Interaction",
       "inputKind": "video",
-      "elapsedMs": 11641,
+      "elapsedMs": 9900,
       "archetype": "kinetic-dom",
       "strategy": "dom-motion",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 10.28,
-      "meanForegroundMae": 21.38,
-      "meanMismatchPercent": 30.61,
+      "meanMae": 3.28,
+      "meanForegroundMae": 7.26,
+      "meanMismatchPercent": 2.64,
       "sizeMismatch": false,
       "framesVary": true,
       "keyboardTested": false,
       "keyboardPassed": null,
       "reducedMotionSupported": true,
-      "verdict": "NOT READY",
+      "verdict": "READY",
       "htmlTarget": null,
-      "remainingDifferences": [
-        "visual diff exceeds threshold (meanMAE=10.28/255 [max 18], fgMAE=21.38/255 [max 26], meanMismatch=30.61% [max 15%])",
-        "Silhouette IoU is 0.12 (shift dx=0.07px, dy=0.43px): align bounding dimensions, corner radius, and squircleN first.",
-        "Rim MAE (22.78) dominates interior (0); topRight is darker by -3.02 luma — adjust rimIntensity/fresnelPower/keyAngle."
-      ]
+      "remainingDifferences": []
     },
     {
       "id": "motion-hover-tilt-card",
       "name": "3D Hover-Tilt Card",
       "category": "Motion & Interaction",
       "inputKind": "url",
-      "elapsedMs": 14762,
+      "elapsedMs": 15265,
       "archetype": "holo-card-3d",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -543,7 +538,7 @@
       "name": "Magnetic CTA Button",
       "category": "Motion & Interaction",
       "inputKind": "url",
-      "elapsedMs": 14936,
+      "elapsedMs": 15202,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -561,7 +556,9 @@
       "verdict": "READY WITH SUBSTITUTIONS",
       "htmlTarget": null,
       "remainingDifferences": [
-        "Visual diff within substitutions band (meanMAE=3.42/255 [target <=8], fgMAE=3.42/255 [target <=12], meanMismatch=5.77% [target <=5%])"
+        "Visual diff within substitutions band (meanMAE=3.42/255 [target <=8], fgMAE=3.42/255 [target <=12], meanMismatch=5.77% [target <=5%])",
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, functionalBehavior, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -569,7 +566,7 @@
       "name": "Animated Underline Tabs",
       "category": "Motion & Interaction",
       "inputKind": "url",
-      "elapsedMs": 16699,
+      "elapsedMs": 16167,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -588,8 +585,8 @@
       "htmlTarget": null,
       "remainingDifferences": [
         "Visual diff within substitutions band (meanMAE=13.15/255 [target <=8], fgMAE=13.15/255 [target <=12], meanMismatch=7.57% [target <=5%])",
-        "Silhouette IoU is 0.473 (shift dx=-9px, dy=-0.1px): align bounding dimensions, corner radius, and squircleN first.",
-        "Rim MAE (28.4) dominates interior (0); topLeft is darker by -10.5 luma — adjust rimIntensity/fresnelPower/keyAngle."
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, functionalBehavior, accessibility, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -597,16 +594,16 @@
       "name": "Expanding Drawer/Panel",
       "category": "Motion & Interaction",
       "inputKind": "url",
-      "elapsedMs": 16032,
+      "elapsedMs": 14666,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 12.97,
-      "meanForegroundMae": 12.97,
-      "meanMismatchPercent": 7.59,
+      "meanMae": 12.94,
+      "meanForegroundMae": 12.94,
+      "meanMismatchPercent": 7.57,
       "sizeMismatch": false,
       "framesVary": false,
       "keyboardTested": true,
@@ -615,9 +612,9 @@
       "verdict": "READY WITH SUBSTITUTIONS",
       "htmlTarget": null,
       "remainingDifferences": [
-        "Visual diff within substitutions band (meanMAE=12.97/255 [target <=8], fgMAE=12.97/255 [target <=12], meanMismatch=7.59% [target <=5%])",
-        "Rim MAE (35.22) dominates interior (1.28); bottomLeft is darker by -13 luma — adjust rimIntensity/fresnelPower/keyAngle.",
-        "Contrast delta (p95-p5) is -80.43: increase contrast / deepen darkHorizon."
+        "Visual diff within substitutions band (meanMAE=12.94/255 [target <=8], fgMAE=12.94/255 [target <=12], meanMismatch=7.57% [target <=5%])",
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, functionalBehavior, accessibility, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -625,7 +622,7 @@
       "name": "SVG Displacement Liquid Glass Card",
       "category": "Advanced Visual Effects",
       "inputKind": "url",
-      "elapsedMs": 24065,
+      "elapsedMs": 24649,
       "archetype": "svg-glass",
       "strategy": "svg-filter",
       "renderMode": "svg-displacement",
@@ -644,8 +641,8 @@
       "htmlTarget": {
         "verdict": "NOT READY",
         "previewHealth": "PASS",
-        "meanMae": 35.9,
-        "meanForegroundMae": 35.9,
+        "meanMae": 34.45,
+        "meanForegroundMae": 34.45,
         "runtimeErrors": 0
       },
       "remainingDifferences": [
@@ -659,7 +656,7 @@
       "name": "Frosted CSS Backdrop Card",
       "category": "Advanced Visual Effects",
       "inputKind": "url",
-      "elapsedMs": 14784,
+      "elapsedMs": 14159,
       "archetype": "css-backdrop",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -678,7 +675,8 @@
       "htmlTarget": null,
       "remainingDifferences": [
         "Visual diff within substitutions band (meanMAE=8.5/255 [target <=8], fgMAE=8.5/255 [target <=12], meanMismatch=6.37% [target <=5%])",
-        "Contrast delta (p95-p5) is -30.08: increase contrast / deepen darkHorizon."
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -686,16 +684,16 @@
       "name": "WebGL2 Liquid Metal Badge",
       "category": "Advanced Visual Effects",
       "inputKind": "url",
-      "elapsedMs": 23013,
+      "elapsedMs": 21375,
       "archetype": "liquid-metal",
       "strategy": "webgl-shader",
       "renderMode": "webgl2",
       "autotuneReason": "captured-shader-preserved",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 7.41,
-      "meanForegroundMae": 8.31,
-      "meanMismatchPercent": 1.47,
+      "meanMae": 0.05,
+      "meanForegroundMae": 0.05,
+      "meanMismatchPercent": 0,
       "sizeMismatch": false,
       "framesVary": false,
       "keyboardTested": false,
@@ -705,8 +703,8 @@
       "htmlTarget": {
         "verdict": "READY",
         "previewHealth": "PASS",
-        "meanMae": 7.41,
-        "meanForegroundMae": 8.31,
+        "meanMae": 0.05,
+        "meanForegroundMae": 0.05,
         "runtimeErrors": 0
       },
       "remainingDifferences": []
@@ -716,16 +714,16 @@
       "name": "Glass Lens Warp MP4",
       "category": "Advanced Visual Effects",
       "inputKind": "video",
-      "elapsedMs": 15609,
+      "elapsedMs": 13901,
       "archetype": "liquid-glass",
       "strategy": "webgl-shader",
       "renderMode": "webgl2",
       "autotuneReason": "improved-6-params",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 30.38,
-      "meanForegroundMae": 30.38,
-      "meanMismatchPercent": 52.08,
+      "meanMae": 30.58,
+      "meanForegroundMae": 30.58,
+      "meanMismatchPercent": 52.61,
       "sizeMismatch": false,
       "framesVary": true,
       "keyboardTested": false,
@@ -734,9 +732,9 @@
       "verdict": "NOT READY",
       "htmlTarget": null,
       "remainingDifferences": [
-        "visual diff exceeds threshold (meanMAE=30.38/255 [max 18], fgMAE=30.38/255 [max 26], meanMismatch=52.08% [max 15%])",
+        "visual diff exceeds threshold (meanMAE=30.58/255 [max 18], fgMAE=30.58/255 [max 26], meanMismatch=52.61% [max 15%])",
         "animated video reference produced stationary build frames (framesVary=true, maxBuildMAE=0.13, maxBuildMismatch=0%)",
-        "Silhouette IoU is 0.399 (shift dx=-9.65px, dy=19.08px): align bounding dimensions, corner radius, and squircleN first."
+        "Silhouette IoU is 0.391 (shift dx=-9.25px, dy=18.23px): align bounding dimensions, corner radius, and squircleN first."
       ]
     },
     {
@@ -744,16 +742,16 @@
       "name": "Liquid Metal Ripples MP4",
       "category": "Advanced Visual Effects",
       "inputKind": "video",
-      "elapsedMs": 15365,
+      "elapsedMs": 13499,
       "archetype": "liquid-metal",
       "strategy": "webgl-shader",
       "renderMode": "webgl2",
-      "autotuneReason": "improved-7-params",
+      "autotuneReason": "improved-8-params",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 99.35,
-      "meanForegroundMae": 99.35,
-      "meanMismatchPercent": 89.73,
+      "meanMae": 98.83,
+      "meanForegroundMae": 98.83,
+      "meanMismatchPercent": 89.93,
       "sizeMismatch": false,
       "framesVary": true,
       "keyboardTested": false,
@@ -762,9 +760,9 @@
       "verdict": "NOT READY",
       "htmlTarget": null,
       "remainingDifferences": [
-        "visual diff exceeds threshold (meanMAE=99.35/255 [max 18], fgMAE=99.35/255 [max 26], meanMismatch=89.73% [max 15%])",
-        "Silhouette IoU is 0.79 (shift dx=-0.7px, dy=-0.82px): align bounding dimensions, corner radius, and squircleN first.",
-        "Rim MAE (97.75) dominates interior (0); topRight is brighter by 14.28 luma — adjust rimIntensity/fresnelPower/keyAngle."
+        "visual diff exceeds threshold (meanMAE=98.83/255 [max 18], fgMAE=98.83/255 [max 26], meanMismatch=89.93% [max 15%])",
+        "Silhouette IoU is 0.771 (shift dx=-0.63px, dy=-1.07px): align bounding dimensions, corner radius, and squircleN first.",
+        "Rim MAE (97.01) dominates interior (0); topRight is brighter by 14.08 luma — adjust rimIntensity/fresnelPower/keyAngle."
       ]
     },
     {
@@ -772,7 +770,7 @@
       "name": "Aurora Mesh WebGL Card",
       "category": "Advanced Visual Effects",
       "inputKind": "url",
-      "elapsedMs": 15182,
+      "elapsedMs": 14420,
       "archetype": "aurora-mesh",
       "strategy": "webgl-shader",
       "renderMode": "webgl2",
@@ -796,16 +794,16 @@
       "name": "Custom SVG Radial Progress Gauge",
       "category": "Held-Out / Complex",
       "inputKind": "url",
-      "elapsedMs": 23836,
+      "elapsedMs": 22228,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 3.9,
-      "meanForegroundMae": 3.9,
-      "meanMismatchPercent": 1.52,
+      "meanMae": 3.95,
+      "meanForegroundMae": 3.95,
+      "meanMismatchPercent": 1.59,
       "sizeMismatch": false,
       "framesVary": false,
       "keyboardTested": false,
@@ -815,8 +813,8 @@
       "htmlTarget": {
         "verdict": "READY",
         "previewHealth": "PASS",
-        "meanMae": 4.13,
-        "meanForegroundMae": 4.13,
+        "meanMae": 4.56,
+        "meanForegroundMae": 4.56,
         "runtimeErrors": 0
       },
       "remainingDifferences": []
@@ -826,15 +824,15 @@
       "name": "Notification Toast with Live Progress Bar",
       "category": "Held-Out / Complex",
       "inputKind": "url",
-      "elapsedMs": 15677,
+      "elapsedMs": 15131,
       "archetype": "kinetic-dom",
       "strategy": "dom-motion",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 12.93,
-      "meanForegroundMae": 12.93,
+      "meanMae": 12.89,
+      "meanForegroundMae": 12.89,
       "meanMismatchPercent": 7.54,
       "sizeMismatch": false,
       "framesVary": false,
@@ -844,8 +842,9 @@
       "verdict": "READY WITH SUBSTITUTIONS",
       "htmlTarget": null,
       "remainingDifferences": [
-        "Visual diff within substitutions band (meanMAE=12.93/255 [target <=8], fgMAE=12.93/255 [target <=12], meanMismatch=7.54% [target <=5%])",
-        "Rim MAE (27.11) dominates interior (0.05); bottomLeft is darker by -17.4 luma — adjust rimIntensity/fresnelPower/keyAngle."
+        "Visual diff within substitutions band (meanMAE=12.89/255 [target <=8], fgMAE=12.89/255 [target <=12], meanMismatch=7.54% [target <=5%])",
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -853,16 +852,16 @@
       "name": "Hybrid CSS-Glass + Interactive Switch",
       "category": "Held-Out / Complex",
       "inputKind": "url",
-      "elapsedMs": 16217,
+      "elapsedMs": 15421,
       "archetype": "css-backdrop",
       "strategy": "dom-css",
       "renderMode": "dom",
       "autotuneReason": "non-shader-strategy",
       "compilePassed": true,
       "runtimeErrors": 0,
-      "meanMae": 8.23,
-      "meanForegroundMae": 8.23,
-      "meanMismatchPercent": 7.1,
+      "meanMae": 12.15,
+      "meanForegroundMae": 12.15,
+      "meanMismatchPercent": 9.81,
       "sizeMismatch": false,
       "framesVary": false,
       "keyboardTested": true,
@@ -871,9 +870,9 @@
       "verdict": "READY WITH SUBSTITUTIONS",
       "htmlTarget": null,
       "remainingDifferences": [
-        "Visual diff within substitutions band (meanMAE=8.23/255 [target <=8], fgMAE=8.23/255 [target <=12], meanMismatch=7.1% [target <=5%])",
-        "Rim MAE (17.27) dominates interior (4.75); bottomLeft is darker by -10.1 luma — adjust rimIntensity/fresnelPower/keyAngle.",
-        "Contrast delta (p95-p5) is -36.76: increase contrast / deepen darkHorizon."
+        "Visual diff within substitutions band (meanMAE=12.15/255 [target <=8], fgMAE=12.15/255 [target <=12], meanMismatch=9.81% [target <=5%])",
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, functionalBehavior, accessibility, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -881,7 +880,7 @@
       "name": "Multi-Layer ::before/::after Specular Card (@layer)",
       "category": "Held-Out / Complex",
       "inputKind": "url",
-      "elapsedMs": 14729,
+      "elapsedMs": 14198,
       "archetype": "interactive-dom",
       "strategy": "dom-css",
       "renderMode": "dom",
@@ -900,7 +899,8 @@
       "htmlTarget": null,
       "remainingDifferences": [
         "Visual diff within substitutions band (meanMAE=11.16/255 [target <=8], fgMAE=11.16/255 [target <=12], meanMismatch=11.44% [target <=5%])",
-        "Silhouette IoU is 0.759 (shift dx=27.4px, dy=4.5px): align bounding dimensions, corner radius, and squircleN first."
+        "All observed non-visual checks passed: geometry, compilation, runtimeHealth, previewConsistency, reducedMotion, integrationReadiness",
+        "Cosmetic visual differences explicitly documented in diagnostics/nextFixes"
       ]
     },
     {
@@ -908,7 +908,7 @@
       "name": "Missing Explicit Reference Gate",
       "category": "Negative & Security",
       "inputKind": "negative",
-      "elapsedMs": 8236,
+      "elapsedMs": 7049,
       "compilePassed": null,
       "runtimeErrors": 0,
       "meanMae": null,
@@ -928,7 +928,7 @@
       "name": "Missing Explicit Selector Gate",
       "category": "Negative & Security",
       "inputKind": "negative",
-      "elapsedMs": 1336,
+      "elapsedMs": 1347,
       "compilePassed": null,
       "runtimeErrors": 0,
       "meanMae": null,
@@ -948,7 +948,7 @@
       "name": "XSS Literal-Markup Injection Guard",
       "category": "Negative & Security",
       "inputKind": "negative",
-      "elapsedMs": 10332,
+      "elapsedMs": 10751,
       "compilePassed": true,
       "runtimeErrors": 0,
       "meanMae": null,
@@ -968,7 +968,7 @@
       "name": "Stationary Fake Build vs Animated Video Reference",
       "category": "Negative & Security",
       "inputKind": "negative",
-      "elapsedMs": 10889,
+      "elapsedMs": 8922,
       "compilePassed": null,
       "runtimeErrors": 0,
       "meanMae": 11.26,
