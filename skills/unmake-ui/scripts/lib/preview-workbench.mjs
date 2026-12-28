@@ -22,7 +22,13 @@ export function sanitizeCssBackgroundImage(raw) {
     /@import\b/i.test(original) ||
     /<\s*\/?\s*style/i.test(original) ||
     /<\s*script/i.test(original) ||
-    /(?:behavior|-moz-binding)\s*:/i.test(original)
+    /(?:behavior|-moz-binding)\s*:/i.test(original) ||
+    /(?:-webkit-)?image-set\s*\(/i.test(original) ||
+    /cross-fade\s*\(/i.test(original) ||
+    /paint\s*\(/i.test(original) ||
+    /src\s*\(/i.test(original) ||
+    /https?:/i.test(original) ||
+    /\/\//.test(original)
   ) {
     return '';
   }
@@ -33,7 +39,13 @@ export function sanitizeCssBackgroundImage(raw) {
   // Only emit real gradient functions (never arbitrary CSS declarations).
   if (!/(?:repeating-)?(?:linear|radial|conic)-gradient\s*\(/i.test(cleaned)) return '';
   if (/[<>\\]/.test(cleaned)) return '';
-  if (/(?:javascript|vbscript|expression\s*\(|url\s*\(|@import|behavior\s*:|-moz-binding)/i.test(cleaned)) {
+  if (
+    /(?:javascript|vbscript|expression\s*\(|url\s*\(|@import|behavior\s*:|-moz-binding|(?:-webkit-)?image-set\s*\(|cross-fade\s*\(|paint\s*\(|src\s*\()/i.test(
+      cleaned,
+    ) ||
+    /https?:/i.test(cleaned) ||
+    /\/\//.test(cleaned)
+  ) {
     return '';
   }
   return cleaned;
@@ -225,6 +237,12 @@ html, body {
   cursor: pointer;
 }
 .uui-wb-btn:hover { border-color: rgba(255, 255, 255, 0.28); }
+.uui-wb-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
 .uui-wb-scrubber {
   flex: 1 1 auto;
   accent-color: var(--uui-accent);
@@ -487,15 +505,45 @@ const META = ${metaJson} as const;
 const CONTROLS: WorkbenchControl[] = ${controlsJson};
 const DELIVERED_TSX: string = ${codeJson};
 const DELIVERED_CSS: string = ${cssJson};
+const SOURCE_TSX_URL = './${componentName}.tsx';
+const SOURCE_CSS_URL = './${componentName}.css';
 
-function buildInitialProps(): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const ctrl of CONTROLS) {
-    if (ctrl.defaultValue !== undefined && ctrl.defaultValue !== null) {
-      out[ctrl.name] = ctrl.defaultValue;
-    }
+function formatUsageValue(name: string, value: unknown): string {
+  if (typeof value === 'string' && /^[A-Za-z0-9#(),.% -]+$/.test(value)) {
+    return name + '=' + JSON.stringify(value);
   }
-  return out;
+  return name + '={' + JSON.stringify(value) + '}';
+}
+
+function buildUsageSnippet(overrides: Record<string, unknown>): string {
+  const entries = Object.entries(overrides).filter(([, v]) => v !== undefined);
+  const props = entries.map(([k, v]) => '\\n      ' + formatUsageValue(k, v)).join('');
+  const tag =
+    entries.length > 0
+      ? '<' + META.name + props + '\\n    />'
+      : '<' + META.name + ' />';
+  return [
+    'import { ' + META.name + " } from './" + META.name + "';",
+    '',
+    'export function Example() {',
+    '  return (',
+    '    <div',
+    '      style={{',
+    "        minHeight: '100vh',",
+    "        display: 'grid',",
+    "        placeItems: 'center',",
+    '        background: ' + JSON.stringify(META.backdrop) + ',',
+    '        padding: 24,',
+    '      }}',
+    '    >',
+    '      ' + tag,
+    '    </div>',
+    '  );',
+    '}',
+    '',
+    'export default Example;',
+    '',
+  ].join('\\n');
 }
 
 function verdictTone(verdict: string | undefined): string {
@@ -511,14 +559,24 @@ function WorkbenchApp() {
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('bare') === '1';
 
-  const [liveProps, setLiveProps] = useState<Record<string, unknown>>(buildInitialProps);
+  const [overrides, setOverrides] = useState<Record<string, unknown>>({});
+  const [renderParams, setRenderParams] = useState<Record<string, unknown>>({});
+  const [resetNonce, setResetNonce] = useState<number>(0);
+  const [liveSources, setLiveSources] = useState<{ tsx: string; css: string }>({
+    tsx: DELIVERED_TSX,
+    css: DELIVERED_CSS,
+  });
+  const [sourcesLive, setSourcesLive] = useState<{ tsx: boolean; css: boolean }>({
+    tsx: false,
+    css: false,
+  });
   const [renderTime, setRenderTime] = useState<number | undefined>(undefined);
   const [paused, setPaused] = useState<boolean>(false);
   const [scrubTime, setScrubTime] = useState<number>(0);
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [activeTab, setActiveTab] = useState<'customize' | 'compare' | 'code'>('customize');
-  const [codeTab, setCodeTab] = useState<'tsx' | 'css'>('tsx');
-  const [copied, setCopied] = useState<boolean>(false);
+  const [codeTab, setCodeTab] = useState<'tsx' | 'css' | 'usage'>('tsx');
+  const [copied, setCopied] = useState<string>('');
   const [report, setReport] = useState<VerificationReport | null>(null);
   const [compareLoaded, setCompareLoaded] = useState<boolean>(false);
   const [compareMode, setCompareMode] = useState<'side-by-side' | 'slider'>('side-by-side');
@@ -526,6 +584,31 @@ function WorkbenchApp() {
   const [hasPairImages, setHasPairImages] = useState<boolean>(false);
   const [hasCombinedImage, setHasCombinedImage] = useState<boolean>(false);
   const mountedRef = useRef<boolean>(true);
+
+  const refreshSources = useCallback(async () => {
+    const readText = async (url: string): Promise<string | null> => {
+      try {
+        const resp = await fetch(url, { cache: 'no-store' });
+        if (!resp.ok) return null;
+        return await resp.text();
+      } catch {
+        return null;
+      }
+    };
+    const [tsxText, cssText] = await Promise.all([
+      readText(SOURCE_TSX_URL),
+      readText(SOURCE_CSS_URL),
+    ]);
+    if (!mountedRef.current) return;
+    if (tsxText !== null) {
+      setLiveSources((prev) => ({ ...prev, tsx: tsxText }));
+      setSourcesLive((prev) => ({ ...prev, tsx: true }));
+    }
+    if (cssText !== null) {
+      setLiveSources((prev) => ({ ...prev, css: cssText }));
+      setSourcesLive((prev) => ({ ...prev, css: true }));
+    }
+  }, []);
 
   const loadVerification = useCallback(async () => {
     try {
@@ -553,6 +636,7 @@ function WorkbenchApp() {
 
   useEffect(() => {
     mountedRef.current = true;
+    void refreshSources();
     const isAutomated = typeof navigator !== 'undefined' && Boolean(navigator.webdriver);
     if (!isBare && (!isAutomated || META.hasInitialVerificationReport)) {
       void loadVerification();
@@ -560,7 +644,7 @@ function WorkbenchApp() {
     return () => {
       mountedRef.current = false;
     };
-  }, [isBare, loadVerification]);
+  }, [isBare, loadVerification, refreshSources]);
 
   useEffect(() => {
     window.renderAt = async (t: number, params?: Record<string, unknown>) => {
@@ -570,7 +654,7 @@ function WorkbenchApp() {
         setRenderTime(nextTime);
         setScrubTime(nextTime);
         if (params && typeof params === 'object') {
-          setLiveProps((prev) => ({ ...prev, ...params }));
+          setRenderParams((prev) => ({ ...prev, ...params }));
         }
       });
       await new Promise<void>((resolveFrame) => {
@@ -589,9 +673,9 @@ function WorkbenchApp() {
     };
   }, []);
 
-  const componentProps: Record<string, unknown> = {
-    ...liveProps,
-  };
+  const componentProps: Record<string, unknown> = isBare
+    ? { ...renderParams }
+    : { ...overrides, ...renderParams };
   if (renderTime !== undefined) {
     componentProps.time = renderTime;
   }
@@ -599,7 +683,9 @@ function WorkbenchApp() {
     componentProps.paused = true;
   }
 
-  const element = <${componentName} {...(componentProps as ${componentName}Props)} />;
+  const element = (
+    <${componentName} key={resetNonce} {...(componentProps as ${componentName}Props)} />
+  );
 
   if (isBare) {
     return (
@@ -616,18 +702,44 @@ function WorkbenchApp() {
   }
 
   const updateProp = (name: string, value: unknown) => {
-    setLiveProps((prev) => ({ ...prev, [name]: value }));
+    setOverrides((prev) => ({ ...prev, [name]: value }));
   };
 
-  const handleCopy = async () => {
-    const text = codeTab === 'tsx' ? DELIVERED_TSX : DELIVERED_CSS;
+  const handleReset = () => {
+    setOverrides({});
+    setRenderParams({});
+    setResetNonce((n) => n + 1);
+  };
+
+  const usageSnippet = buildUsageSnippet(overrides);
+
+  const codeText =
+    codeTab === 'tsx'
+      ? liveSources.tsx
+      : codeTab === 'css'
+        ? liveSources.css
+        : usageSnippet;
+
+  const copyText = async (key: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
+      setCopied(key);
+      window.setTimeout(() => setCopied(''), 1400);
     } catch {
-      setCopied(false);
+      setCopied('');
     }
+  };
+
+  const handleDownload = () => {
+    const blob = new Blob([usageSnippet], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'Example.tsx';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const verdictLabel = report?.verdict || report?.status || 'UNVERIFIED';
@@ -753,7 +865,10 @@ function WorkbenchApp() {
               role="tab"
               aria-selected={activeTab === 'code'}
               className={\`uui-wb-tab \${activeTab === 'code' ? 'is-active' : ''}\`}
-              onClick={() => setActiveTab('code')}
+              onClick={() => {
+                setActiveTab('code');
+                void refreshSources();
+              }}
             >
               Code
             </button>
@@ -762,11 +877,28 @@ function WorkbenchApp() {
           <div className="uui-wb-pane">
             {activeTab === 'customize' && (
               <>
+                <div className="uui-wb-btn-row">
+                  <button type="button" className="uui-wb-btn" onClick={handleReset}>
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    className="uui-wb-btn"
+                    onClick={() => void copyText('usage', usageSnippet)}
+                  >
+                    {copied === 'usage' ? 'Copied' : 'Copy Usage'}
+                  </button>
+                  <button type="button" className="uui-wb-btn" onClick={handleDownload}>
+                    Download Customized
+                  </button>
+                </div>
                 {CONTROLS.length === 0 && (
                   <div className="uui-wb-box">No editable controls declared in IR.</div>
                 )}
                 {CONTROLS.map((ctrl) => {
-                  const val = liveProps[ctrl.name];
+                  const val = Object.prototype.hasOwnProperty.call(overrides, ctrl.name)
+                    ? overrides[ctrl.name]
+                    : ctrl.defaultValue;
                   if (ctrl.type === 'number') {
                     const num = Number(val ?? ctrl.defaultValue ?? 0);
                     const min = ctrl.min ?? 0;
@@ -956,25 +1088,66 @@ function WorkbenchApp() {
                     <button
                       type="button"
                       className={codeTab === 'tsx' ? 'is-active' : ''}
-                      onClick={() => setCodeTab('tsx')}
+                      onClick={() => {
+                        setCodeTab('tsx');
+                        void refreshSources();
+                      }}
                     >
                       ${componentName}.tsx
                     </button>
                     <button
                       type="button"
                       className={codeTab === 'css' ? 'is-active' : ''}
-                      onClick={() => setCodeTab('css')}
+                      onClick={() => {
+                        setCodeTab('css');
+                        void refreshSources();
+                      }}
                     >
                       ${componentName}.css
                     </button>
+                    <button
+                      type="button"
+                      className={codeTab === 'usage' ? 'is-active' : ''}
+                      onClick={() => setCodeTab('usage')}
+                    >
+                      Usage
+                    </button>
                   </div>
-                  <button type="button" className="uui-wb-btn" onClick={() => void handleCopy()}>
-                    {copied ? 'Copied' : 'Copy'}
+                  <button
+                    type="button"
+                    className="uui-wb-btn"
+                    onClick={() => void copyText('code', codeText)}
+                  >
+                    {copied === 'code' ? 'Copied' : 'Copy'}
                   </button>
                 </div>
+                <div className="uui-wb-btn-row">
+                  <button type="button" className="uui-wb-btn" onClick={handleDownload}>
+                    Download Customized
+                  </button>
+                  <span className="uui-wb-val">
+                    {codeTab === 'usage'
+                      ? 'generated from current overrides'
+                      : sourcesLive[codeTab]
+                        ? 'live source'
+                        : 'embedded snapshot'}
+                  </span>
+                </div>
                 <pre className="uui-wb-code">
-                  <code>{codeTab === 'tsx' ? DELIVERED_TSX : DELIVERED_CSS}</code>
+                  <code>{codeText}</code>
                 </pre>
+                <div className="uui-wb-box">
+                  <h4>Integration &amp; Dependencies</h4>
+                  <ul>
+                    <li>
+                      Dependencies: <code>react</code>, <code>react-dom</code>
+                    </li>
+                    <li>
+                      Copy these files: <code>${componentName}.tsx</code>,{' '}
+                      <code>${componentName}.css</code>
+                    </li>
+                  </ul>
+                </div>
               </>
             )}
           </div>
@@ -1077,10 +1250,26 @@ const mountFn = Mod[CFG.mountExport] || Mod.default;
 const isBare = new URLSearchParams(window.location.search).get('bare') === '1';
 const root = document.getElementById('uui-root');
 
-const liveProps = {};
-for (const c of CFG.controls) {
-  if (c.defaultValue !== undefined && c.defaultValue !== null) {
-    liveProps[c.name] = c.defaultValue;
+const overrides = {};
+const renderParams = {};
+const liveSources = {
+  js: CFG.deliveredCode,
+  css: CFG.deliveredCss,
+};
+const sourcesLive = { js: false, css: false };
+let activeMountContainer = null;
+let activeSidebarTab = 'customize';
+let codeView = 'js';
+
+function getControlValue(ctrl) {
+  if (Object.prototype.hasOwnProperty.call(overrides, ctrl.name)) return overrides[ctrl.name];
+  return ctrl.defaultValue;
+}
+
+function updateOverride(name, value) {
+  overrides[name] = value;
+  if (handle && typeof handle.update === 'function') {
+    handle.update({ [name]: value });
   }
 }
 
@@ -1089,15 +1278,19 @@ let paused = false;
 let scrubTime = 0;
 
 function mountInto(container) {
+  activeMountContainer = container;
   container.textContent = '';
-  handle = mountFn(container, { ...liveProps });
+  handle = mountFn(container, {});
   window.renderAt = async (t, params = {}) => {
     paused = true;
     const nextT = Number.isFinite(Number(t)) ? Number(t) : 0;
     scrubTime = nextT;
-    if (params && typeof params === 'object') Object.assign(liveProps, params);
+    if (params && typeof params === 'object' && Object.keys(params).length > 0) {
+      Object.assign(renderParams, params);
+      if (!isBare) Object.assign(overrides, params);
+    }
     if (handle && typeof handle.renderAt === 'function') {
-      handle.renderAt(nextT, params);
+      handle.renderAt(nextT, Object.assign({}, renderParams));
     }
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   };
@@ -1264,7 +1457,85 @@ if (isBare) {
   let hasPair = false;
   let hasCombined = false;
   let compareChecked = false;
-  let activeSidebarTab = 'customize';
+
+  function formatJsKey(name) {
+    return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name);
+  }
+
+  function buildUsageSnippet() {
+    const entries = Object.keys(overrides).filter(function (k) {
+      return overrides[k] !== undefined;
+    });
+    let options = '{}';
+    if (entries.length > 0) {
+      const lines = entries.map(function (k) {
+        return '  ' + formatJsKey(k) + ': ' + JSON.stringify(overrides[k]) + ',';
+      });
+      options = '{\\n' + lines.join('\\n') + '\\n}';
+    }
+    return [
+      'import { ' + CFG.mountExport + " } from './" + CFG.codeFilename + "';",
+      '',
+      "const el = document.getElementById('app');",
+      'const handle = ' + CFG.mountExport + '(el, ' + options + ');',
+      '',
+      '// Optional: handle.update({ ... });',
+      '// Cleanup: handle.destroy();',
+      '',
+    ].join('\\n');
+  }
+
+  function downloadCustomized() {
+    const blob = new Blob([buildUsageSnippet()], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'Example.js';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1000);
+  }
+
+  async function fetchSourceText(url) {
+    try {
+      const resp = await fetch(url, { cache: 'no-store' });
+      if (!resp.ok) return null;
+      return await resp.text();
+    } catch {
+      return null;
+    }
+  }
+
+  async function refreshSources() {
+    const results = await Promise.all([
+      fetchSourceText('./' + CFG.codeFilename),
+      fetchSourceText('./' + CFG.cssFilename),
+    ]);
+    const js = results[0];
+    const css = results[1];
+    let changed = false;
+    if (js !== null && js !== liveSources.js) {
+      liveSources.js = js;
+      sourcesLive.js = true;
+      changed = true;
+    }
+    if (css !== null && css !== liveSources.css) {
+      liveSources.css = css;
+      sourcesLive.css = true;
+      changed = true;
+    }
+    if (changed && activeSidebarTab === 'code') renderPane();
+  }
+
+  function resetOverrides() {
+    for (const k of Object.keys(overrides)) delete overrides[k];
+    for (const k of Object.keys(renderParams)) delete renderParams[k];
+    if (activeMountContainer) mountInto(activeMountContainer);
+    renderPane();
+  }
 
   async function loadVerification() {
     if (compareChecked) return;
@@ -1302,6 +1573,35 @@ if (isBare) {
   function renderPane() {
     pane.textContent = '';
     if (activeSidebarTab === 'customize') {
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'uui-wb-btn-row';
+      const btnReset = document.createElement('button');
+      btnReset.type = 'button';
+      btnReset.className = 'uui-wb-btn';
+      btnReset.textContent = 'Reset';
+      btnReset.addEventListener('click', resetOverrides);
+      const btnCopyUsage = document.createElement('button');
+      btnCopyUsage.type = 'button';
+      btnCopyUsage.className = 'uui-wb-btn';
+      btnCopyUsage.textContent = 'Copy Usage';
+      btnCopyUsage.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(buildUsageSnippet());
+          btnCopyUsage.textContent = 'Copied';
+          setTimeout(function () {
+            btnCopyUsage.textContent = 'Copy Usage';
+          }, 1400);
+        } catch {
+          // ignore clipboard errors
+        }
+      });
+      const btnDownload = document.createElement('button');
+      btnDownload.type = 'button';
+      btnDownload.className = 'uui-wb-btn';
+      btnDownload.textContent = 'Download Customized';
+      btnDownload.addEventListener('click', downloadCustomized);
+      actionsRow.append(btnReset, btnCopyUsage, btnDownload);
+      pane.appendChild(actionsRow);
       if (CFG.controls.length === 0) {
         const box = document.createElement('div');
         box.className = 'uui-wb-box';
@@ -1319,7 +1619,7 @@ if (isBare) {
           lbl.textContent = ctrl.name;
           const valEl = document.createElement('span');
           valEl.className = 'uui-wb-val';
-          valEl.textContent = String(liveProps[ctrl.name] ?? ctrl.defaultValue ?? 0);
+          valEl.textContent = String(getControlValue(ctrl) ?? 0);
           row.append(lbl, valEl);
           const inp = document.createElement('input');
           inp.type = 'range';
@@ -1327,12 +1627,11 @@ if (isBare) {
           inp.min = String(ctrl.min ?? 0);
           inp.max = String(ctrl.max ?? 100);
           inp.step = String(ctrl.step ?? 1);
-          inp.value = String(liveProps[ctrl.name] ?? ctrl.defaultValue ?? 0);
+          inp.value = String(getControlValue(ctrl) ?? 0);
           inp.addEventListener('input', () => {
             const n = Number(inp.value);
-            liveProps[ctrl.name] = n;
+            updateOverride(ctrl.name, n);
             valEl.textContent = String(n);
-            if (handle?.update) handle.update({ [ctrl.name]: n });
           });
           field.append(row, inp);
         } else if (ctrl.type === 'boolean') {
@@ -1343,10 +1642,9 @@ if (isBare) {
           lbl.textContent = ctrl.name;
           const inp = document.createElement('input');
           inp.type = 'checkbox';
-          inp.checked = Boolean(liveProps[ctrl.name]);
+          inp.checked = Boolean(getControlValue(ctrl));
           inp.addEventListener('change', () => {
-            liveProps[ctrl.name] = inp.checked;
-            if (handle?.update) handle.update({ [ctrl.name]: inp.checked });
+            updateOverride(ctrl.name, inp.checked);
           });
           row.append(lbl, inp);
           field.appendChild(row);
@@ -1360,7 +1658,7 @@ if (isBare) {
           const swatch = document.createElement('input');
           swatch.type = 'color';
           swatch.className = 'uui-wb-color-swatch';
-          const strVal = String(liveProps[ctrl.name] ?? '#38bdf8');
+          const strVal = String(getControlValue(ctrl) ?? ctrl.defaultValue ?? '#38bdf8');
           swatch.value = /^#[0-9a-f]{6}$/i.test(strVal) ? strVal : '#38bdf8';
           const txt = document.createElement('input');
           txt.type = 'text';
@@ -1368,13 +1666,11 @@ if (isBare) {
           txt.value = strVal;
           swatch.addEventListener('input', () => {
             txt.value = swatch.value;
-            liveProps[ctrl.name] = swatch.value;
-            if (handle?.update) handle.update({ [ctrl.name]: swatch.value });
+            updateOverride(ctrl.name, swatch.value);
           });
           txt.addEventListener('input', () => {
-            liveProps[ctrl.name] = txt.value;
             if (/^#[0-9a-f]{6}$/i.test(txt.value)) swatch.value = txt.value;
-            if (handle?.update) handle.update({ [ctrl.name]: txt.value });
+            updateOverride(ctrl.name, txt.value);
           });
           row.append(swatch, txt);
           field.append(lbl, row);
@@ -1386,15 +1682,15 @@ if (isBare) {
           const inp = document.createElement('input');
           inp.type = 'text';
           inp.className = 'uui-wb-input';
+          const curVal = getControlValue(ctrl);
           inp.value = ctrl.type === 'string[]'
-            ? (Array.isArray(liveProps[ctrl.name]) ? liveProps[ctrl.name].join(', ') : '')
-            : String(liveProps[ctrl.name] ?? '');
+            ? (Array.isArray(curVal) ? curVal.join(', ') : '')
+            : String(curVal ?? '');
           inp.addEventListener('input', () => {
             const nextVal = ctrl.type === 'string[]'
               ? inp.value.split(',').map((s) => s.trim()).filter(Boolean)
               : inp.value;
-            liveProps[ctrl.name] = nextVal;
-            if (handle?.update) handle.update({ [ctrl.name]: nextVal });
+            updateOverride(ctrl.name, nextVal);
           });
           field.append(lbl, inp);
         }
@@ -1511,52 +1807,95 @@ if (isBare) {
         pane.appendChild(empty);
       }
     } else {
-      let showCss = false;
       const topRow = document.createElement('div');
       topRow.className = 'uui-wb-field-row';
       const seg = document.createElement('div');
       seg.className = 'uui-wb-seg';
       const bJs = document.createElement('button');
       bJs.type = 'button';
-      bJs.className = 'is-active';
       bJs.textContent = CFG.codeFilename;
       const bCss = document.createElement('button');
       bCss.type = 'button';
       bCss.textContent = CFG.cssFilename;
-      seg.append(bJs, bCss);
+      const bUsage = document.createElement('button');
+      bUsage.type = 'button';
+      bUsage.textContent = 'Usage';
+      seg.append(bJs, bCss, bUsage);
+
+      const codeText =
+        codeView === 'js'
+          ? liveSources.js
+          : codeView === 'css'
+            ? liveSources.css
+            : buildUsageSnippet();
+
       const bCopy = document.createElement('button');
       bCopy.type = 'button';
       bCopy.className = 'uui-wb-btn';
       bCopy.textContent = 'Copy';
-      topRow.append(seg, bCopy);
-      const pre = document.createElement('pre');
-      pre.className = 'uui-wb-code';
-      const codeEl = document.createElement('code');
-      codeEl.textContent = CFG.deliveredCode;
-      pre.appendChild(codeEl);
-
-      bJs.addEventListener('click', () => {
-        showCss = false;
-        bJs.classList.add('is-active');
-        bCss.classList.remove('is-active');
-        codeEl.textContent = CFG.deliveredCode;
-      });
-      bCss.addEventListener('click', () => {
-        showCss = true;
-        bCss.classList.add('is-active');
-        bJs.classList.remove('is-active');
-        codeEl.textContent = CFG.deliveredCss;
-      });
       bCopy.addEventListener('click', async () => {
         try {
-          await navigator.clipboard.writeText(showCss ? CFG.deliveredCss : CFG.deliveredCode);
+          await navigator.clipboard.writeText(codeText);
           bCopy.textContent = 'Copied';
-          setTimeout(() => { bCopy.textContent = 'Copy'; }, 1400);
+          setTimeout(function () {
+            bCopy.textContent = 'Copy';
+          }, 1400);
         } catch {
           // ignore clipboard errors
         }
       });
-      pane.append(topRow, pre);
+      topRow.append(seg, bCopy);
+
+      const statusRow = document.createElement('div');
+      statusRow.className = 'uui-wb-btn-row';
+      const bDownload = document.createElement('button');
+      bDownload.type = 'button';
+      bDownload.className = 'uui-wb-btn';
+      bDownload.textContent = 'Download Customized';
+      bDownload.addEventListener('click', downloadCustomized);
+      const statusText = document.createElement('span');
+      statusText.className = 'uui-wb-val';
+      statusText.textContent =
+        codeView === 'usage'
+          ? 'generated from current overrides'
+          : (codeView === 'js' ? sourcesLive.js : sourcesLive.css)
+            ? 'live source'
+            : 'embedded snapshot';
+      statusRow.append(bDownload, statusText);
+
+      const pre = document.createElement('pre');
+      pre.className = 'uui-wb-code';
+      const codeEl = document.createElement('code');
+      codeEl.textContent = codeText;
+      pre.appendChild(codeEl);
+
+      const setCodeView = (next, btn) => {
+        codeView = next;
+        for (const b of [bJs, bCss, bUsage]) b.classList.remove('is-active');
+        btn.classList.add('is-active');
+        renderPane();
+        void refreshSources();
+      };
+      bJs.classList.toggle('is-active', codeView === 'js');
+      bCss.classList.toggle('is-active', codeView === 'css');
+      bUsage.classList.toggle('is-active', codeView === 'usage');
+      bJs.addEventListener('click', () => setCodeView('js', bJs));
+      bCss.addEventListener('click', () => setCodeView('css', bCss));
+      bUsage.addEventListener('click', () => setCodeView('usage', bUsage));
+
+      const depBox = document.createElement('div');
+      depBox.className = 'uui-wb-box';
+      const depTitle = document.createElement('h4');
+      depTitle.textContent = 'Integration & Dependencies';
+      const depList = document.createElement('ul');
+      const dep1 = document.createElement('li');
+      dep1.textContent = 'Dependencies: Zero external dependencies (vanilla ESM + CSS).';
+      const dep2 = document.createElement('li');
+      dep2.textContent = 'Copy these files: ' + CFG.codeFilename + ', ' + CFG.cssFilename;
+      depList.append(dep1, dep2);
+      depBox.append(depTitle, depList);
+
+      pane.append(topRow, statusRow, pre, depBox);
     }
   }
 
@@ -1565,6 +1904,7 @@ if (isBare) {
     for (const b of [tabCustomize, tabCompare, tabCode]) b.classList.remove('is-active');
     btn.classList.add('is-active');
     if (name === 'compare') void loadVerification();
+    if (name === 'code') void refreshSources();
     renderPane();
   };
   tabCustomize.addEventListener('click', () => switchTab('customize', tabCustomize));
@@ -1578,6 +1918,7 @@ if (isBare) {
 
   mountInto(viewportEl);
   renderPane();
+  void refreshSources();
   if (!navigator.webdriver || CFG.hasInitialVerificationReport) {
     void loadVerification();
   }
