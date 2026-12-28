@@ -1,0 +1,75 @@
+name: Feature Request
+description: Suggest an improvement or new capability for unmake-ui.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting a feature. Please share a minimal, permitted, and authorized example if one helps explain the request.
+        **Do not attach private tokens, session cookies, API keys, or unauthorized third-party assets.**
+        Prefer a public URL or a short clip of a site/component you own or are explicitly authorized to test.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow is currently difficult or missing?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the desired behavior, flags, or output format.
+    validations:
+      required: true
+  - type: input
+    id: fixture
+    attributes:
+      label: Minimal permitted/authorized example fixture (URL or short clip)
+      description: Optional public URL or short clip you own or have explicit permission to share. Do not attach unauthorized third-party assets.
+      placeholder: https://example.com/authorized-demo or attached short clip
+    validations:
+      required: false
+  - type: dropdown
+    id: framework
+    attributes:
+      label: Target framework
+      description: The framework this request primarily affects.
+      options:
+        - react
+        - html
+        - framer
+        - vue
+        - svelte
+        - swiftui
+        - rn-skia
+        - flutter
+        - tooling / not framework-specific
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`npm run doctor -- --json` output"
+      description: Paste redacted JSON output for your environment. Remove tokens, cookies, private hostnames, and machine-local paths.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification report
+      description: Paste any relevant current `verify.mjs` / `inspect.mjs diff` report or measured baseline (redact sensitive content).
+      render: json
+    validations:
+      required: false
+  - type: checkboxes
+    id: acknowledgements
+    attributes:
+      label: Acknowledgements
+      options:
+        - label: I have permission to share any example fixture and have not attached private tokens, cookies, or unauthorized third-party assets.
+          required: true
+        - label: I have read CONTRIBUTING.md and SECURITY.md; security vulnerabilities are reported privately via GitHub Security Advisories.
+          required: true

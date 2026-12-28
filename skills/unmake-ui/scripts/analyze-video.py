@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Local Video/GIF Component Forensics & 4-Layer Optical Inversion for unmake-ui v2.0 (by Pranav / @pranavk429).
+"""Local Video/GIF Component Forensics & 4-Layer Optical Inversion for unmake-ui v3.0.
 
 Zero ML weights & zero extra packages (strictly FFmpeg/ffprobe + NumPy + SciPy + Pillow):
-  1. Native-PTS frames, key motion events, and labeled overview contact sheet
-  2. 4-Layer Temporal Decomposition:
-       - Clean inpainted background (clean_bg.png)
-       - Optical silhouette mask + Subpixel Squircle/Rounded-Box SDF contour fit (cx, cy, w, h, r, squircle_n)
-       - Crisp unwarped foreground UI text/icon edge detection
-       - Pure-NumPy 3-level Pyramid Lucas-Kanade dense optical flow (rigid, radial, curl/swirl, divergence epicenter, tilt)
-  3. Multi-Object Connected-Component Tracking + Motion Phase Segmentation
-  4. BIC-ranked motion curve fits (underdamped/critical/overdamped spring vs cubic-bezier vs oscillation)
-  5. Direct Optical Inversion: lens refraction warp + bevel dome curve + RGB chromatic dispersion +
-     2D FFT ripple pitch/speed + 4-color k-means palette + studio reflection-band profile
-  6. Auto-emits unified .uui/component.ir.json ready for autotune.mjs & emit.mjs
+  1. Memory-safe streaming FFmpeg decode with frame/resolution budgets (--max-analysis-frames,
+     --analysis-max-dim), float32 buffers, safe stderr draining, and guaranteed first/last frames
+  2. Ghost-resistant Clean Background & Adaptive Otsu/MAD Foreground Segmentation (no 12% cap)
+  3. Multi-Object Connected-Component Detection (area-sorted) & Hungarian (linear_sum_assignment)
+     Cross-Frame Tracking with per-object keyframes, colors, shapes, and dimensions
+  4. Motion Phase Segmentation (idle/active/settling), Loop Detection, & Amplitude-Weighted
+     BIC-Ranked Motion Curve Fitting across cx, cy, bbox_w, bbox_h, and luma
+  5. Foreground-Masked Optical & Material Inversion (lens warp, bevel dome, RGB chromatic
+     dispersion, 2D FFT ripple pitch/speed, measured-only palette, reflection bands)
+  6. Canonical Universal Component IR v3.0 (.uui/component.ir.json) with strategy, provenance,
+     trajectories, structure, and archetype-appropriate props
 """
 from __future__ import annotations
 
@@ -21,14 +21,19 @@ import json
 import math
 import subprocess
 import sys
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage, signal
-from scipy.optimize import least_squares
+from scipy.optimize import least_squares, linear_sum_assignment
 from scipy.signal import lombscargle
+
+
+class ValidationError(ValueError):
+    """Raised when CLI inputs fail validation."""
 
 
 def save_json(path: Path, data: Any) -> None:
@@ -37,7 +42,32 @@ def save_json(path: Path, data: Any) -> None:
 
 
 def _round(v: float, ndigits: int = 4) -> float:
-    return round(float(v), ndigits)
+    fv = float(v)
+    if not math.isfinite(fv):
+        return 0.0
+    return round(fv, ndigits)
+
+
+def rgb_to_hex(rgb: Sequence[float]) -> str:
+    r, g, b = [max(0, min(255, int(round(float(v))))) for v in rgb[:3]]
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def hex_luma(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    if len(h) != 6:
+        return 0.0
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def rgb_to_gray_f32(rgb: np.ndarray) -> np.ndarray:
+    """Vectorized Pillow-compatible Rec.601 luma in float32."""
+    return (
+        rgb[..., 0].astype(np.float32) * np.float32(0.299)
+        + rgb[..., 1].astype(np.float32) * np.float32(0.587)
+        + rgb[..., 2].astype(np.float32) * np.float32(0.114)
+    )
 
 
 def parse_frac_fps(rate_str: str) -> float:
@@ -56,6 +86,53 @@ def parse_frac_fps(rate_str: str) -> float:
         return 30.0
 
 
+def parse_roi_arg(raw: str) -> Tuple[int, int, int, int]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValidationError(f"Invalid --roi '{raw}': expected 4 comma-separated integers 'x,y,w,h'.")
+    try:
+        rx, ry, rw, rh = [int(p) for p in parts]
+    except ValueError as exc:
+        raise ValidationError(f"Invalid --roi '{raw}': all values must be integers.") from exc
+    if rx < 0 or ry < 0 or rw <= 0 or rh <= 0:
+        raise ValidationError(
+            f"Invalid --roi '{raw}': require x >= 0, y >= 0, w > 0, h > 0."
+        )
+    if rw < 8 or rh < 8:
+        raise ValidationError(f"Invalid --roi '{raw}': width and height must be at least 8px.")
+    return rx, ry, rw, rh
+
+
+def parse_color_arg(raw: str) -> np.ndarray:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 3:
+        raise ValidationError(f"Invalid --color '{raw}': expected 3 comma-separated values 'r,g,b'.")
+    try:
+        vals = [float(p) for p in parts]
+    except ValueError as exc:
+        raise ValidationError(f"Invalid --color '{raw}': channels must be numeric.") from exc
+    if any(not math.isfinite(v) or v < 0.0 or v > 255.0 for v in vals):
+        raise ValidationError(f"Invalid --color '{raw}': channels must be in [0, 255].")
+    return np.array(vals, dtype=np.float32)
+
+
+def parse_warp_frames_arg(raw: str) -> Tuple[int, int]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 2:
+        raise ValidationError(
+            f"Invalid --warp-frames '{raw}': expected 2 comma-separated integers 'src,dst'."
+        )
+    try:
+        sf, tf = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValidationError(f"Invalid --warp-frames '{raw}': frame indices must be integers.") from exc
+    if sf < 0 or tf < 0:
+        raise ValidationError(f"Invalid --warp-frames '{raw}': frame indices must be >= 0.")
+    if sf == tf:
+        raise ValidationError(f"Invalid --warp-frames '{raw}': source and target frames must differ.")
+    return sf, tf
+
+
 def probe_media(source: Path) -> Dict[str, Any]:
     cmd = [
         "ffprobe",
@@ -71,7 +148,11 @@ def probe_media(source: Path) -> Dict[str, Any]:
         "json",
         str(source),
     ]
-    raw = json.loads(subprocess.check_output(cmd, text=True))
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        err = res.stderr.strip() or f"ffprobe exited {res.returncode}"
+        raise RuntimeError(f"Failed to probe media '{source}': {err}")
+    raw = json.loads(res.stdout)
     if not raw.get("streams") or not raw.get("frames"):
         raise ValueError("No video frames found in source")
     meta = raw["streams"][0]
@@ -102,6 +183,7 @@ def probe_media(source: Path) -> Dict[str, Any]:
         frames.append(
             {
                 "id": i,
+                "source_id": i,
                 "pts": _round(t_val, 6),
                 "t": _round(rel_t, 6),
                 "clock": clock_key,
@@ -111,18 +193,88 @@ def probe_media(source: Path) -> Dict[str, Any]:
             }
         )
 
+    duration_s = _round(frames[-1]["t"], 4) if frames else 0.0
+    if duration_s <= 0.0 and meta.get("duration") not in (None, "N/A"):
+        try:
+            duration_s = _round(float(meta["duration"]), 4)
+        except ValueError:
+            pass
+
     return {
         "source": str(source),
         "width": w,
         "height": h,
         "codec": meta.get("codec_name"),
         "fps_est": _round(fps_fallback, 3),
-        "duration_s": _round(frames[-1]["t"], 4) if frames else 0.0,
+        "duration_s": duration_s,
+        "source_frame_count": len(frames),
         "frames": frames,
     }
 
 
-def decode_all_frames(source: Path, w: int, h: int, expected_count: int) -> List[np.ndarray]:
+def sample_frame_ids(n: int, k: int) -> List[int]:
+    if n <= 0:
+        return []
+    if n <= k or k <= 0:
+        return list(range(n))
+    if k == 1:
+        return [0]
+    ids = {int(round(i)) for i in np.linspace(0, n - 1, k)}
+    ids.add(0)
+    ids.add(n - 1)
+    return sorted(ids)
+
+
+def _read_exact(stream, nbytes: int) -> bytes:
+    """Read exactly nbytes from a pipe unless EOF is reached."""
+    chunks: List[bytes] = []
+    remaining = nbytes
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def decode_frames_streaming(
+    source: Path,
+    native_w: int,
+    native_h: int,
+    probed_frames: List[Dict[str, Any]],
+    duration_s: float,
+    max_analysis_frames: int = 240,
+    analysis_max_dim: int = 960,
+    target_fps: Optional[float] = None,
+) -> Tuple[List[np.ndarray], List[Dict[str, Any]], int, int]:
+    """Memory-safe streaming decode with resolution budget, frame subsampling, and safe stderr drain."""
+    orig_n = len(probed_frames)
+    scale = min(1.0, float(analysis_max_dim) / float(max(native_w, native_h, 1))) if analysis_max_dim > 0 else 1.0
+    if scale < 1.0:
+        dec_w = max(16, int(round(native_w * scale)))
+        dec_h = max(16, int(round(native_h * scale)))
+    else:
+        dec_w, dec_h = native_w, native_h
+
+    vf_parts: List[str] = []
+    use_ffmpeg_fps = False
+    eff_fps: Optional[float] = None
+
+    if target_fps is not None and target_fps > 0:
+        use_ffmpeg_fps = True
+        eff_fps = target_fps
+        if duration_s > 0 and duration_s * eff_fps > max_analysis_frames:
+            eff_fps = max(0.5, float(max_analysis_frames - 1) / max(duration_s, 0.1))
+        vf_parts.append(f"fps={eff_fps:.6f}")
+    elif orig_n > max_analysis_frames * 6 and duration_s > 0.5:
+        use_ffmpeg_fps = True
+        eff_fps = max(0.5, float(max_analysis_frames - 1) / max(duration_s, 0.1))
+        vf_parts.append(f"fps={eff_fps:.6f}")
+
+    if dec_w != native_w or dec_h != native_h:
+        vf_parts.append(f"scale={dec_w}:{dec_h}:flags=area")
+
     cmd = [
         "ffmpeg",
         "-v",
@@ -132,39 +284,92 @@ def decode_all_frames(source: Path, w: int, h: int, expected_count: int) -> List
         str(source),
         "-map",
         "0:v:0",
-        "-fps_mode",
-        "passthrough",
-        "-pix_fmt",
-        "rgb24",
-        "-f",
-        "rawvideo",
-        "-",
     ]
+    if vf_parts:
+        cmd.extend(["-vf", ",".join(vf_parts)])
+    if not use_ffmpeg_fps:
+        cmd.extend(["-fps_mode", "passthrough"])
+    cmd.extend(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+
+    keep_set: Optional[set] = None
+    if not use_ffmpeg_fps and orig_n > max_analysis_frames:
+        keep_set = set(sample_frame_ids(orig_n, max_analysis_frames))
+
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    stderr_chunks: List[bytes] = []
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        while True:
+            data = proc.stderr.read(4096)
+            if not data:
+                break
+            if sum(len(c) for c in stderr_chunks) < 65536:
+                stderr_chunks.append(data)
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
     frames: List[np.ndarray] = []
-    frame_bytes = w * h * 3
+    kept_meta: List[Dict[str, Any]] = []
+    frame_bytes = dec_w * dec_h * 3
+    stream_idx = 0
+    max_read = max_analysis_frames if use_ffmpeg_fps else orig_n
+
     try:
-        while len(frames) < expected_count:
-            buf = proc.stdout.read(frame_bytes)
+        while stream_idx < max_read:
+            buf = _read_exact(proc.stdout, frame_bytes)
             if len(buf) < frame_bytes:
                 break
-            frames.append(np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3)).copy())
+            if use_ffmpeg_fps:
+                arr = np.frombuffer(buf, dtype=np.uint8).reshape((dec_h, dec_w, 3)).copy()
+                frames.append(arr)
+                t_val = stream_idx / max(eff_fps or 30.0, 1e-3)
+                kept_meta.append(
+                    {
+                        "id": len(frames) - 1,
+                        "source_id": stream_idx,
+                        "pts": _round(t_val, 6),
+                        "t": _round(t_val, 6),
+                        "clock": "ffmpeg_fps",
+                        "file": None,
+                        "mean_diff": 0.0,
+                        "local_diff": 0.0,
+                    }
+                )
+            else:
+                if keep_set is None or stream_idx in keep_set:
+                    arr = np.frombuffer(buf, dtype=np.uint8).reshape((dec_h, dec_w, 3)).copy()
+                    frames.append(arr)
+                    meta_copy = dict(probed_frames[stream_idx])
+                    meta_copy["source_id"] = stream_idx
+                    meta_copy["id"] = len(frames) - 1
+                    kept_meta.append(meta_copy)
+            stream_idx += 1
         proc.stdout.close()
-        err = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
         rc = proc.wait()
+        err_thread.join(timeout=2.0)
+        err_text = b"".join(stderr_chunks).decode("utf-8", errors="ignore").strip()
         if rc != 0 and not frames:
-            raise RuntimeError(f"FFmpeg decode failed: {err}")
+            raise RuntimeError(f"FFmpeg decode failed: {err_text or f'exit {rc}'}")
     finally:
         if proc.poll() is None:
             proc.kill()
-    return frames
+            proc.wait()
+        err_thread.join(timeout=1.0)
 
+    if use_ffmpeg_fps and len(frames) >= 2 and duration_s > 0:
+        # Align timestamps cleanly across [0, duration_s].
+        if kept_meta[-1]["t"] > duration_s * 1.15 or kept_meta[-1]["t"] < duration_s * 0.85:
+            ts = np.linspace(0.0, duration_s, len(frames))
+            for idx, m in enumerate(kept_meta):
+                m["t"] = _round(float(ts[idx]), 6)
+                m["pts"] = m["t"]
 
-def sample_frame_ids(n: int, k: int) -> List[int]:
-    if n <= k:
-        return list(range(n))
-    return sorted({int(round(i)) for i in np.linspace(0, n - 1, k)})
+    return frames, kept_meta, dec_w, dec_h
 
 
 def save_contact_sheet(images: List[Image.Image], labels: List[str], out_path: Path, thumb_w: int = 260) -> None:
@@ -195,16 +400,33 @@ def save_heatmap(values: np.ndarray, out_path: Path) -> None:
     Image.fromarray(img).save(out_path)
 
 
-def extract_palette_kmeans(frame_rgb: np.ndarray, k: int = 4) -> List[str]:
-    """Deterministic NumPy k-means palette extraction (sorted dark -> bright)."""
-    h, w, _ = frame_rgb.shape
-    step = max(1, int(math.sqrt((h * w) / 2500.0)))
-    pts = frame_rgb[::step, ::step].reshape(-1, 3).astype(float)
+def extract_palette_kmeans(
+    frame_rgb: np.ndarray,
+    k: int = 4,
+    mask: Optional[np.ndarray] = None,
+    dedupe_dist: float = 0.0,
+) -> List[str]:
+    """Deterministic NumPy k-means palette extraction (sorted dark -> bright). Never fabricates colors."""
+    if mask is not None and int(mask.sum()) >= max(k * 4, 16):
+        pts = frame_rgb[mask].astype(np.float32)
+        if len(pts) > 3000:
+            step = max(1, len(pts) // 3000)
+            pts = pts[::step]
+    else:
+        h, w, _ = frame_rgb.shape
+        step = max(1, int(math.sqrt((h * w) / 2500.0)))
+        pts = frame_rgb[::step, ::step].reshape(-1, 3).astype(np.float32)
+
+    if len(pts) == 0:
+        return []
     if len(pts) < k:
-        return ["#0b1020", "#38bdf8", "#a855f7", "#f472b6"][:k]
+        uniq = np.unique(np.round(pts).astype(np.uint8), axis=0)
+        luma = 0.2126 * uniq[:, 0] + 0.7152 * uniq[:, 1] + 0.0722 * uniq[:, 2]
+        return [rgb_to_hex(c) for c in uniq[np.argsort(luma)]]
+
     luma = 0.2126 * pts[:, 0] + 0.7152 * pts[:, 1] + 0.0722 * pts[:, 2]
     quantiles = np.linspace(5, 95, k)
-    centers = np.array([pts[np.argmin(np.abs(luma - np.percentile(luma, q)))] for q in quantiles], dtype=float)
+    centers = np.array([pts[int(np.argmin(np.abs(luma - np.percentile(luma, q))))] for q in quantiles], dtype=np.float32)
     for _ in range(10):
         dists = np.sum((pts[:, None, :] - centers[None, :, :]) ** 2, axis=2)
         labels = np.argmin(dists, axis=1)
@@ -216,17 +438,429 @@ def extract_palette_kmeans(frame_rgb: np.ndarray, k: int = 4) -> List[str]:
         if np.allclose(new_centers, centers, atol=0.5):
             break
         centers = new_centers
+
     order = np.argsort(0.2126 * centers[:, 0] + 0.7152 * centers[:, 1] + 0.0722 * centers[:, 2])
-    out = []
-    for c in centers[order]:
-        r, g, b = [max(0, min(255, int(round(v)))) for v in c]
-        out.append(f"#{r:02x}{g:02x}{b:02x}")
-    return out
+    ordered = centers[order]
+    kept: List[np.ndarray] = []
+    for c in ordered:
+        if dedupe_dist > 0.0 and any(float(np.linalg.norm(c - prev)) < dedupe_dist for prev in kept):
+            continue
+        kept.append(c)
+    return [rgb_to_hex(c) for c in kept]
 
 
-def fit_squircle_contour(mask: np.ndarray) -> Optional[Dict[str, float]]:
+def build_clean_background(
+    crops: List[np.ndarray],
+    sample_idx: List[int],
+) -> Tuple[np.ndarray, np.ndarray, bool, np.ndarray]:
+    """Compute ghost-resistant clean background + variance map.
+
+    Handles objects that linger >50% of the clip by checking border consistency
+    (solid or gentle horizontal/vertical gradient backgrounds) and replacing
+    temporally-occluded pixels where >=10% of frames match the border background.
+    Returns (clean_bg_f32, var_map_f32, has_uniform_border, border_rgb_f32).
+    """
+    stack = np.stack([crops[i].astype(np.float32) for i in sample_idx], axis=0)
+    med_rgb = np.median(stack, axis=0).astype(np.float32)
+    var_map = np.std(stack, axis=0).mean(axis=2).astype(np.float32)
+
+    h, w, _ = med_rgb.shape
+    bw = max(1, min(4, min(h, w) // 12))
+    border_pixels = np.concatenate(
+        [
+            med_rgb[:bw, :, :].reshape(-1, 3),
+            med_rgb[-bw:, :, :].reshape(-1, 3),
+            med_rgb[:, :bw, :].reshape(-1, 3),
+            med_rgb[:, -bw:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    border_med = np.median(border_pixels, axis=0).astype(np.float32)
+    border_mad = float(np.median(np.linalg.norm(border_pixels - border_med, axis=1)))
+    border_p90 = float(np.percentile(np.linalg.norm(border_pixels - border_med, axis=1), 90))
+    has_uniform_border = border_mad < 10.0 and border_p90 < 24.0
+
+    def _clear_moving_ghosts(bg_ref: np.ndarray, dist_med_ref: np.ndarray, frame_dist_ref: np.ndarray) -> None:
+        suspect = dist_med_ref > 16.0
+        if not np.any(suspect):
+            return
+        match_count = (frame_dist_ref < 18.0).sum(axis=0)
+        min_hits = max(1, int(math.ceil(len(sample_idx) * 0.08)))
+        direct_ghost = suspect & (match_count >= min_hits)
+        moving_seed = direct_ghost | (suspect & (var_map > 6.0))
+        if not np.any(moving_seed):
+            return
+        # Propagate across any suspect connected component touching a moving/ghost seed
+        # so self-overlapping moving cards/modals (displacement < size) are never clipped.
+        lbl, num_comp = ndimage.label(suspect)
+        if num_comp > 0:
+            active_cids = np.unique(lbl[moving_seed])
+            active_cids = active_cids[active_cids > 0]
+            if len(active_cids) > 0:
+                ghost_mask = np.isin(lbl, active_cids)
+                clean_bg[ghost_mask] = np.broadcast_to(bg_ref, med_rgb.shape)[ghost_mask]
+
+    clean_bg = med_rgb.copy()
+    if has_uniform_border:
+        diff_med_border = np.linalg.norm(med_rgb - border_med, axis=2)
+        frame_border_dist = np.linalg.norm(stack - border_med[None, None, None, :], axis=3)
+        _clear_moving_ghosts(border_med[None, None, :], diff_med_border, frame_border_dist)
+    else:
+        # Also handle smooth vertical gradients (left and right borders match per row).
+        left_col = np.median(med_rgb[:, :bw, :], axis=1)
+        right_col = np.median(med_rgb[:, -bw:, :], axis=1)
+        row_lr_diff = float(np.median(np.linalg.norm(left_col - right_col, axis=1)))
+        if row_lr_diff < 12.0 and float(np.percentile(np.linalg.norm(left_col - right_col, axis=1), 85)) < 22.0:
+            has_uniform_border = True
+            row_bg = (0.5 * (left_col + right_col))[:, None, :]
+            diff_med_row = np.linalg.norm(med_rgb - row_bg, axis=2)
+            frame_row_dist = np.linalg.norm(stack - row_bg[None, :, :, :], axis=3)
+            _clear_moving_ghosts(row_bg, diff_med_row, frame_row_dist)
+
+    return clean_bg, var_map, has_uniform_border, border_med
+
+
+def otsu_threshold(values: np.ndarray, min_val: float = 12.0) -> Tuple[float, float]:
+    """Pure-NumPy Otsu threshold and bimodal separability score eta in [0, 1]."""
+    vmax = float(values.max()) if values.size else 0.0
+    if vmax < min_val:
+        return min_val, 0.0
+    hist, bin_edges = np.histogram(values, bins=64, range=(0.0, vmax))
+    hist = hist.astype(np.float64)
+    total = float(hist.sum())
+    if total <= 0.0:
+        return min_val, 0.0
+    centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    w0 = np.cumsum(hist)
+    w1 = total - w0
+    valid = (w0 > 0) & (w1 > 0)
+    if not np.any(valid):
+        return min_val, 0.0
+    mu_cum = np.cumsum(hist * centers)
+    mu_total = mu_cum[-1]
+    mu0 = np.divide(mu_cum, w0, out=np.zeros_like(mu_cum), where=w0 > 0)
+    mu1 = np.divide(mu_total - mu_cum, w1, out=np.zeros_like(mu_cum), where=w1 > 0)
+    between = w0 * w1 * (mu0 - mu1) ** 2
+    between[~valid] = -1.0
+    best_idx = int(np.argmax(between))
+    total_var = float(np.sum(hist * (centers - mu_total / total) ** 2))
+    sep = float(between[best_idx] / max(1e-6, total * total_var))
+    thresh = max(min_val, float(centers[best_idx]))
+    return thresh, sep
+
+
+def segment_foreground(
+    crop_f32: np.ndarray,
+    clean_bg_f32: np.ndarray,
+    color_target: Optional[np.ndarray] = None,
+    tolerance: float = 35.0,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Adaptive Otsu/MAD foreground segmentation without the v2 12% area cap."""
+    diff_bg = np.linalg.norm(crop_f32 - clean_bg_f32, axis=2)
+    if color_target is not None:
+        dist = np.linalg.norm(crop_f32 - color_target[None, None, :], axis=2)
+        mask = dist <= float(tolerance)
+        return mask, diff_bg, 0.95
+
+    vmax = float(diff_bg.max()) if diff_bg.size else 0.0
+    if vmax < 12.0:
+        return np.zeros(diff_bg.shape, dtype=bool), diff_bg, 0.0
+
+    otsu_t, sep = otsu_threshold(diff_bg, min_val=12.0)
+    med = float(np.median(diff_bg))
+    mad = float(np.median(np.abs(diff_bg - med)))
+    noise_floor = max(12.0, med + 4.5 * 1.4826 * mad)
+
+    if sep >= 0.45:
+        # Strong bimodal separation: capture full object including anti-aliased edges,
+        # regardless of whether it occupies 1% or 75% of the frame.
+        thresh = max(12.0, min(otsu_t, max(noise_floor if med < 12.0 else 12.0, otsu_t * 0.72)))
+    elif med < 10.0:
+        thresh = max(14.0, min(noise_floor, otsu_t))
+    else:
+        thresh = max(14.0, otsu_t)
+
+    mask = diff_bg > thresh
+    # Light speck removal for single-pixel compression artifacts when area is non-trivial.
+    if int(mask.sum()) >= 25:
+        opened = ndimage.binary_opening(mask, structure=np.ones((3, 3), dtype=bool))
+        if int(opened.sum()) >= max(12, int(mask.sum()) * 0.4):
+            mask = opened
+    return mask, diff_bg, sep
+
+
+def detect_frame_objects(
+    mask: np.ndarray,
+    crop_f32: np.ndarray,
+    diff_bg: np.ndarray,
+    roi_sx: float,
+    roi_sy: float,
+    max_k: int = 8,
+) -> List[Dict[str, Any]]:
+    """Label connected components, sort by area DESCENDING before slicing top-K."""
+    if not np.any(mask):
+        return []
+    lbl, num_comp = ndimage.label(mask)
+    if num_comp == 0:
+        return []
+
+    areas = np.bincount(lbl.ravel())
+    min_area = max(12, int(mask.size * 0.00025))
+    # Sort all component IDs by pixel area DESCENDING BEFORE slicing top-K.
+    candidate_ids = [cid for cid in range(1, num_comp + 1) if int(areas[cid]) >= min_area]
+    candidate_ids.sort(key=lambda cid: -int(areas[cid]))
+    candidate_ids = candidate_ids[:max_k]
+    if not candidate_ids:
+        return []
+
+    slices = ndimage.find_objects(lbl)
+    scale_avg = 0.5 * (roi_sx + roi_sy)
+    objs: List[Dict[str, Any]] = []
+
+    for cid in candidate_ids:
+        sl = slices[cid - 1]
+        if sl is None:
+            continue
+        sl_y, sl_x = sl
+        sub = lbl[sl_y, sl_x] == cid
+        area = int(areas[cid])
+        oy, ox = np.where(sub)
+        if len(ox) < 4:
+            continue
+
+        x0_a = float(sl_x.start)
+        y0_a = float(sl_y.start)
+        w_a = float(sl_x.stop - sl_x.start)
+        h_a = float(sl_y.stop - sl_y.start)
+        cx_a = x0_a + float(ox.mean()) + 0.5
+        cy_a = y0_a + float(oy.mean()) + 0.5
+
+        w_nat = w_a * roi_sx
+        h_nat = h_a * roi_sy
+        cx_nat = cx_a * roi_sx
+        cy_nat = cy_a * roi_sy
+        x_nat = cx_nat - w_nat * 0.5
+        y_nat = cy_nat - h_nat * 0.5
+
+        pix_rgb = crop_f32[sl_y, sl_x][sub]
+        med_rgb = np.median(pix_rgb, axis=0)
+        contrast = float(np.mean(diff_bg[sl_y, sl_x][sub]))
+
+        # Infer border-radius & shape from corner area deficit: (4 - pi) * r^2.
+        rect_area = max(1.0, w_a * h_a)
+        fill = area / rect_area
+        missing = max(0.0, rect_area - float(area))
+        r_a = min(0.5 * min(w_a, h_a), math.sqrt(missing / 0.85840735))
+        r_nat = r_a * scale_avg
+        aspect = max(w_nat, h_nat) / max(1.0, min(w_nat, h_nat))
+
+        if aspect <= 1.15 and 0.70 <= fill <= 0.85:
+            shape = "circle"
+            r_nat = 0.5 * min(w_nat, h_nat)
+        elif r_nat >= min(w_nat, h_nat) * 0.28 and fill >= 0.72:
+            shape = "pill"
+        elif fill >= 0.80:
+            shape = "rect"
+        else:
+            shape = "unknown"
+
+        objs.append(
+            {
+                "cx": cx_nat,
+                "cy": cy_nat,
+                "x": x_nat,
+                "y": y_nat,
+                "w": w_nat,
+                "h": h_nat,
+                "area": area,
+                "area_native": int(round(area * roi_sx * roi_sy)),
+                "rgb": med_rgb.astype(np.float32),
+                "color": rgb_to_hex(med_rgb),
+                "borderRadius": r_nat,
+                "shape": shape,
+                "contrast": contrast,
+                "fill": fill,
+            }
+        )
+
+    return objs
+
+
+def _bbox_iou(a: Dict[str, Any], b: Dict[str, Any]) -> float:
+    ax1, ay1, ax2, ay2 = a["x"], a["y"], a["x"] + a["w"], a["y"] + a["h"]
+    bx1, by1, bx2, by2 = b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"]
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    union = max(1e-6, a["w"] * a["h"] + b["w"] * b["h"] - inter)
+    return inter / union
+
+
+def track_objects_across_frames(
+    frame_detections: List[Tuple[int, float, List[Dict[str, Any]]]],
+    stage_w: float,
+    stage_h: float,
+) -> List[Dict[str, Any]]:
+    """Associate detections across consecutive frames via Hungarian assignment (linear_sum_assignment)."""
+    diag = max(1.0, math.hypot(stage_w, stage_h))
+    active: List[Dict[str, Any]] = []
+    finished: List[Dict[str, Any]] = []
+    next_id = 1
+
+    for frame_idx, t_val, dets in frame_detections:
+        matched_tracks = set()
+        matched_dets = set()
+
+        if active and dets:
+            cost = np.zeros((len(active), len(dets)), dtype=np.float64)
+            dists = np.zeros((len(active), len(dets)), dtype=np.float64)
+            for ti, tr in enumerate(active):
+                last = tr["obs"][-1]
+                for di, det in enumerate(dets):
+                    dist = math.hypot(det["cx"] - last["cx"], det["cy"] - last["cy"])
+                    dists[ti, di] = dist
+                    iou = _bbox_iou(last, det)
+                    col_d = float(np.linalg.norm(det["rgb"] - last["rgb"])) / 442.0
+                    cost[ti, di] = 0.60 * (dist / diag) + 0.25 * (1.0 - iou) + 0.15 * col_d
+
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for ti, di in zip(row_ind.tolist(), col_ind.tolist()):
+                last = active[ti]["obs"][-1]
+                max_jump = max(diag * 0.45, max(last["w"], last["h"], dets[di]["w"], dets[di]["h"]) * 3.5)
+                if dists[ti, di] <= max_jump:
+                    obs = dict(dets[di])
+                    obs["frame"] = frame_idx
+                    obs["t"] = t_val
+                    active[ti]["obs"].append(obs)
+                    active[ti]["last_frame"] = frame_idx
+                    matched_tracks.add(ti)
+                    matched_dets.add(di)
+
+        # Spawn new tracks for unmatched detections.
+        for di, det in enumerate(dets):
+            if di not in matched_dets and len(active) + len(finished) < 32:
+                obs = dict(det)
+                obs["frame"] = frame_idx
+                obs["t"] = t_val
+                active.append({"tid": next_id, "last_frame": frame_idx, "obs": [obs]})
+                next_id += 1
+
+        # Retire stale tracks missing for > 6 frames.
+        still_active: List[Dict[str, Any]] = []
+        for ti, tr in enumerate(active):
+            if frame_idx - tr["last_frame"] > 6:
+                finished.append(tr)
+            else:
+                still_active.append(tr)
+        active = still_active
+
+    all_tracks = finished + active
+    min_obs = min(3, max(1, len(frame_detections)))
+    valid_tracks = [tr for tr in all_tracks if len(tr["obs"]) >= min_obs]
+    if not valid_tracks and all_tracks:
+        valid_tracks = all_tracks
+
+    def _track_score(tr: Dict[str, Any]) -> float:
+        med_area = float(np.median([o["area_native"] for o in tr["obs"]]))
+        return len(tr["obs"]) * med_area
+
+    valid_tracks.sort(key=_track_score, reverse=True)
+    return valid_tracks[:6]
+
+
+def finalize_trajectories(tracks: List[Dict[str, Any]], max_keyframes: int = 32) -> List[Dict[str, Any]]:
+    """Convert raw tracks into canonical IR v3.0 kinematics.trajectories with curve fits."""
+    trajectories: List[Dict[str, Any]] = []
+    for idx, tr in enumerate(tracks, start=1):
+        obs = tr["obs"]
+        if not obs:
+            continue
+        med_w = float(np.median([o["w"] for o in obs]))
+        med_h = float(np.median([o["h"] for o in obs]))
+        med_r = float(np.median([o["borderRadius"] for o in obs]))
+        med_rgb = np.median(np.stack([o["rgb"] for o in obs], axis=0), axis=0)
+        color_hex = rgb_to_hex(med_rgb)
+
+        # Majority shape vote.
+        shape_counts: Dict[str, int] = {}
+        for o in obs:
+            shape_counts[o["shape"]] = shape_counts.get(o["shape"], 0) + 1
+        shape = max(shape_counts.items(), key=lambda kv: kv[1])[0]
+        if shape not in ("pill", "rect", "circle", "unknown"):
+            shape = "unknown"
+
+        peak_contrast = max(15.0, max(o["contrast"] for o in obs))
+        kf_indices = sample_frame_ids(len(obs), max_keyframes)
+        keyframes: List[Dict[str, Any]] = []
+        for ki in kf_indices:
+            o = obs[ki]
+            scale = math.sqrt(max(1e-4, (o["w"] * o["h"]) / max(1.0, med_w * med_h)))
+            opacity = min(1.0, o["contrast"] / peak_contrast)
+            keyframes.append(
+                {
+                    "t": _round(o["t"], 4),
+                    "x": _round(o["x"], 2),
+                    "y": _round(o["y"], 2),
+                    "w": _round(o["w"], 1),
+                    "h": _round(o["h"], 1),
+                    "opacity": _round(opacity, 3),
+                    "scale": _round(scale, 3),
+                }
+            )
+
+        # Fit dominant axis trajectory when enough observations exist.
+        fit_summary: Optional[Dict[str, Any]] = None
+        if len(obs) >= 8:
+            ts = [o["t"] for o in obs]
+            cxs = [o["cx"] for o in obs]
+            cys = [o["cy"] for o in obs]
+            span_x = float(np.ptp(cxs))
+            span_y = float(np.ptp(cys))
+            axis_vals = cxs if span_x >= span_y else cys
+            if max(span_x, span_y) > 1.0:
+                try:
+                    fit = rank_motion_curves(ts, axis_vals)
+                    if fit.get("models"):
+                        m0 = fit["models"][0]
+                        fit_summary = {
+                            "model": m0["name"],
+                            "r2": m0.get("r2", 0.0),
+                            "rmsePx": m0["rmse"],
+                            "params": m0["params"],
+                        }
+                except Exception:
+                    pass
+
+        entry: Dict[str, Any] = {
+            "id": f"obj-{idx}",
+            "label": f"{shape}-{idx}" if shape != "unknown" else f"object-{idx}",
+            "color": color_hex,
+            "shape": shape,
+            "width": _round(med_w, 1),
+            "height": _round(med_h, 1),
+            "borderRadius": _round(min(med_r, 0.5 * min(med_w, med_h)), 1),
+            "startX": keyframes[0]["x"],
+            "startY": keyframes[0]["y"],
+            "endX": keyframes[-1]["x"],
+            "endY": keyframes[-1]["y"],
+            "keyframes": keyframes,
+        }
+        if fit_summary:
+            entry["fit"] = fit_summary
+        trajectories.append(entry)
+
+    return trajectories
+
+
+def fit_squircle_contour(
+    mask: np.ndarray,
+    roi_sx: float = 1.0,
+    roi_sy: float = 1.0,
+) -> Optional[Dict[str, float]]:
     """Subpixel superellipse/squircle rounded-box SDF contour fit via scipy least_squares."""
-    if mask.sum() < 40:
+    if int(mask.sum()) < 40:
         return None
     eroded = ndimage.binary_erosion(mask)
     boundary = mask ^ eroded
@@ -236,8 +870,8 @@ def fit_squircle_contour(mask: np.ndarray) -> Optional[Dict[str, float]]:
     if len(xs) > 400:
         idx = np.linspace(0, len(xs) - 1, 400).astype(int)
         xs, ys = xs[idx], ys[idx]
-    pts_x = xs.astype(float)
-    pts_y = ys.astype(float)
+    pts_x = xs.astype(np.float64)
+    pts_y = ys.astype(np.float64)
 
     cx0 = float(pts_x.mean())
     cy0 = float(pts_y.mean())
@@ -261,42 +895,63 @@ def fit_squircle_contour(mask: np.ndarray) -> Optional[Dict[str, float]]:
             [cx0, cy0, hw0, hh0, r0, 2.5],
             bounds=(
                 [cx0 - hw0 * 0.5, cy0 - hh0 * 0.5, 4.0, 4.0, 0.0, 2.0],
-                [cx0 + hw0 * 0.5, cy0 + hh0 * 0.5, mask.shape[1] * 0.6, mask.shape[0] * 0.6, min(mask.shape) * 0.5, 8.0],
+                [
+                    cx0 + hw0 * 0.5,
+                    cy0 + hh0 * 0.5,
+                    mask.shape[1] * 0.6,
+                    mask.shape[0] * 0.6,
+                    min(mask.shape) * 0.5,
+                    8.0,
+                ],
             ),
             loss="soft_l1",
             max_nfev=120,
         )
         cx, cy, hw, hh, r, n = sol.x.tolist()
         rmse = float(np.sqrt(np.mean(sol.fun**2)))
+        scale_avg = 0.5 * (roi_sx + roi_sy)
         return {
-            "cx": _round(cx, 2),
-            "cy": _round(cy, 2),
-            "width": _round(hw * 2.0, 1),
-            "height": _round(hh * 2.0, 1),
-            "radius": _round(min(r, hw, hh), 1),
+            "cx": _round(cx * roi_sx, 2),
+            "cy": _round(cy * roi_sy, 2),
+            "width": _round(hw * 2.0 * roi_sx, 1),
+            "height": _round(hh * 2.0 * roi_sy, 1),
+            "radius": _round(min(r, hw, hh) * scale_avg, 1),
             "squircle_n": _round(n, 2),
-            "contour_rmse_px": _round(rmse, 3),
+            "contour_rmse_px": _round(rmse * scale_avg, 3),
         }
     except Exception:
         return None
 
 
-def pyramid_lucas_kanade(gray_a: np.ndarray, gray_b: np.ndarray) -> Dict[str, Any]:
+def pyramid_lucas_kanade(
+    gray_a: np.ndarray,
+    gray_b: np.ndarray,
+    roi_sx: float = 1.0,
+    roi_sy: float = 1.0,
+) -> Dict[str, Any]:
     """Pure-NumPy/SciPy 3-level coarse-to-fine dense Lucas-Kanade optical flow + field decomposition."""
     h, w = gray_a.shape
     scale = min(1.0, 160.0 / max(h, w, 1))
     if scale < 1.0:
-        a = ndimage.zoom(gray_a, scale, order=1)
-        b = ndimage.zoom(gray_b, scale, order=1)
+        a = ndimage.zoom(gray_a.astype(np.float32), scale, order=1)
+        b = ndimage.zoom(gray_b.astype(np.float32), scale, order=1)
     else:
-        a, b = gray_a.astype(float), gray_b.astype(float)
+        a, b = gray_a.astype(np.float32), gray_b.astype(np.float32)
 
     ah, aw = a.shape
     if min(ah, aw) < 12:
-        return {"mean_speed_px": 0.0, "rigid_dx": 0.0, "rigid_dy": 0.0, "curl_mean": 0.0, "divergence_peak": None, "tilt_score": 0.0}
+        return {
+            "mean_speed_px": 0.0,
+            "p95_speed_px": 0.0,
+            "rigid_dx": 0.0,
+            "rigid_dy": 0.0,
+            "curl_mean": 0.0,
+            "divergence_peak": None,
+            "tilt_score": 0.0,
+        }
 
-    vx = np.zeros((ah, aw), dtype=float)
-    vy = np.zeros((ah, aw), dtype=float)
+    vx = np.zeros((ah, aw), dtype=np.float32)
+    vy = np.zeros((ah, aw), dtype=np.float32)
 
     for lvl in (2, 1, 0):
         fac = 0.5**lvl
@@ -305,14 +960,19 @@ def pyramid_lucas_kanade(gray_a: np.ndarray, gray_b: np.ndarray) -> Dict[str, An
         lh, lw = la.shape
         if min(lh, lw) < 8:
             continue
-        vx_l = ndimage.zoom(vx, (lh / vx.shape[0], lw / vx.shape[1]), order=1) * (lw / max(1.0, vx.shape[1]))
-        vy_l = ndimage.zoom(vy, (lh / vy.shape[0], lw / vy.shape[1]), order=1) * (lh / max(1.0, vy.shape[0]))
+        vx_l = ndimage.zoom(vx, (lh / vx.shape[0], lw / vx.shape[1]), order=1) * np.float32(lw / max(1.0, vx.shape[1]))
+        vy_l = ndimage.zoom(vy, (lh / vy.shape[0], lw / vy.shape[1]), order=1) * np.float32(lh / max(1.0, vy.shape[0]))
 
-        yy, xx = np.indices((lh, lw), dtype=float)
-        warped_b = ndimage.map_coordinates(lb, [np.clip(yy + vy_l, 0, lh - 1), np.clip(xx + vx_l, 0, lw - 1)], order=1, mode="nearest")
+        yy, xx = np.indices((lh, lw), dtype=np.float32)
+        warped_b = ndimage.map_coordinates(
+            lb,
+            [np.clip(yy + vy_l, 0, lh - 1), np.clip(xx + vx_l, 0, lw - 1)],
+            order=1,
+            mode="nearest",
+        )
 
-        ix = ndimage.sobel(la, axis=1) / 8.0
-        iy = ndimage.sobel(la, axis=0) / 8.0
+        ix = ndimage.sobel(la, axis=1) / np.float32(8.0)
+        iy = ndimage.sobel(la, axis=0) / np.float32(8.0)
         it = warped_b - la
 
         win = 7
@@ -322,20 +982,19 @@ def pyramid_lucas_kanade(gray_a: np.ndarray, gray_b: np.ndarray) -> Dict[str, An
         sxt = ndimage.uniform_filter(ix * it, size=win)
         syt = ndimage.uniform_filter(iy * it, size=win)
 
-        reg = 1e-2 + 1e-4 * (sxx + syy)
+        reg = np.float32(1e-2) + np.float32(1e-4) * (sxx + syy)
         det = (sxx + reg) * (syy + reg) - sxy * sxy
-        du = -((syy + reg) * sxt - sxy * syt) / np.maximum(det, 1e-6)
-        dv = -((sxx + reg) * syt - sxy * sxt) / np.maximum(det, 1e-6)
+        du = -((syy + reg) * sxt - sxy * syt) / np.maximum(det, np.float32(1e-6))
+        dv = -((sxx + reg) * syt - sxy * sxt) / np.maximum(det, np.float32(1e-6))
         du = np.clip(du, -4.0, 4.0)
         dv = np.clip(dv, -4.0, 4.0)
 
         vx = vx_l + du
         vy = vy_l + dv
 
-    # Rescale flow back to native ROI pixels.
     inv_s = 1.0 / max(scale, 1e-4)
-    vx_px = vx * inv_s
-    vy_px = vy * inv_s
+    vx_px = vx * np.float32(inv_s * roi_sx)
+    vy_px = vy * np.float32(inv_s * roi_sy)
     speed = np.hypot(vx_px, vy_px)
 
     dvx_dx = ndimage.sobel(vx_px, axis=1) / 8.0
@@ -353,7 +1012,6 @@ def pyramid_lucas_kanade(gray_a: np.ndarray, gray_b: np.ndarray) -> Dict[str, An
         "strength": _round(float(abs_div[py, px]), 4),
     }
 
-    # Estimate perspective tilt from linear spatial shear of flow across X/Y.
     yy_n = (np.linspace(-1, 1, ah))[:, None]
     xx_n = (np.linspace(-1, 1, aw))[None, :]
     tilt_x = float(np.mean(vx_px * xx_n))
@@ -372,61 +1030,158 @@ def pyramid_lucas_kanade(gray_a: np.ndarray, gray_b: np.ndarray) -> Dict[str, An
 
 
 def segment_motion_phases(times: List[float], energy: List[float]) -> List[Dict[str, Any]]:
-    """Detect discrete motion phases (idle / active bursts) from frame-to-frame diff energy."""
+    """Detect discrete motion phases (idle / active / settling) from frame-to-frame diff energy."""
     if len(times) < 4:
-        return [{"phase": "full", "start_frame": 0, "end_frame": max(0, len(times) - 1), "start_t": times[0] if times else 0.0, "end_t": times[-1] if times else 0.0}]
-    e = np.asarray(energy, dtype=float)
-    thresh = max(0.35, float(np.percentile(e, 60)) * 0.5)
-    active = e > thresh
+        return [
+            {
+                "state": "active" if (energy and max(energy) > 0.35) else "idle",
+                "start_frame": 0,
+                "end_frame": max(0, len(times) - 1),
+                "start_t": _round(times[0], 4) if times else 0.0,
+                "end_t": _round(times[-1], 4) if times else 0.0,
+            }
+        ]
+    e = np.asarray(energy, dtype=np.float64)
+    # Frame 0 always has mean_diff = 0; align it with frame 1 so we don't invent a 1-frame idle prefix.
+    if len(e) > 1:
+        e = e.copy()
+        e[0] = e[1]
+    # Light 3-frame smoothing avoids splitting a single damped spring into spurious phases at turnaround points.
+    if len(e) >= 5:
+        e = ndimage.uniform_filter1d(e, size=3, mode="nearest")
+    peak_e = float(e.max())
+    if peak_e < 0.25:
+        return [
+            {
+                "state": "idle",
+                "start_frame": 0,
+                "end_frame": len(times) - 1,
+                "start_t": _round(times[0], 4),
+                "end_t": _round(times[-1], 4),
+            }
+        ]
+
+    idle_thresh = max(0.25, min(float(np.percentile(e, 35)) * 0.5, peak_e * 0.06))
+    settle_thresh = max(idle_thresh * 2.0, peak_e * 0.22)
+    peak_idx = int(np.argmax(e))
+
+    states: List[str] = []
+    for i, val in enumerate(e):
+        if val <= idle_thresh:
+            states.append("idle")
+        elif i > peak_idx and val <= settle_thresh:
+            states.append("settling")
+        else:
+            states.append("active")
+
     phases: List[Dict[str, Any]] = []
     start = 0
-    for i in range(1, len(active)):
-        if active[i] != active[start]:
-            if i - start >= 2:
-                phases.append({
-                    "state": "active" if active[start] else "idle",
-                    "start_frame": start,
-                    "end_frame": i - 1,
-                    "start_t": _round(times[start], 4),
-                    "end_t": _round(times[i - 1], 4),
-                })
+    for i in range(1, len(states)):
+        if states[i] != states[start]:
+            if i - start >= 2 or not phases:
+                phases.append(
+                    {
+                        "state": states[start],
+                        "start_frame": start,
+                        "end_frame": i - 1,
+                        "start_t": _round(times[start], 4),
+                        "end_t": _round(times[i - 1], 4),
+                    }
+                )
             start = i
-    if len(active) - start >= 1:
-        phases.append({
-            "state": "active" if active[start] else "idle",
-            "start_frame": start,
-            "end_frame": len(active) - 1,
-            "start_t": _round(times[start], 4),
-            "end_t": _round(times[-1], 4),
-        })
+    if len(states) - start >= 1:
+        phases.append(
+            {
+                "state": states[start],
+                "start_frame": start,
+                "end_frame": len(states) - 1,
+                "start_t": _round(times[start], 4),
+                "end_t": _round(times[-1], 4),
+            }
+        )
     return phases[:8]
 
 
-def fft_spectrum(gray: np.ndarray) -> List[Dict[str, float]]:
+def detect_loop(
+    crops: List[np.ndarray],
+    trajectories: List[Dict[str, Any]],
+    phase_fit: Optional[Dict[str, float]],
+    best_overall: Optional[Dict[str, Any]],
+) -> bool:
+    """Detect whether the clip loops cleanly."""
+    n = len(crops)
+    if n < 4:
+        return False
+    if phase_fit and phase_fit.get("rms_rad", 9.0) < 0.35 and abs(phase_fit.get("hz", 0.0)) > 0.15:
+        return True
+    if best_overall and best_overall.get("model") == "oscillation" and best_overall.get("r2", 0.0) >= 0.85:
+        return True
+
+    # If a primary tracked object moved significantly and did NOT return near start, it is NOT a loop.
+    if trajectories:
+        tr = trajectories[0]
+        kfs = tr.get("keyframes", [])
+        if len(kfs) >= 4:
+            sx, sy = kfs[0]["x"], kfs[0]["y"]
+            ex, ey = kfs[-1]["x"], kfs[-1]["y"]
+            max_disp = max(math.hypot(kf["x"] - sx, kf["y"] - sy) for kf in kfs)
+            end_disp = math.hypot(ex - sx, ey - sy)
+            if max_disp >= 6.0:
+                return end_disp <= max(3.0, max_disp * 0.15)
+
+    # Pixel-based loop check: frame 0 ~ frame N-1 while middle frames differ significantly.
+    first = crops[0].astype(np.float32)
+    last = crops[-1].astype(np.float32)
+    end_mae = float(np.mean(np.abs(last - first)))
+    mid_indices = sample_frame_ids(n, min(10, n))[1:-1]
+    if not mid_indices:
+        return False
+    mid_maes = [float(np.mean(np.abs(crops[i].astype(np.float32) - first))) for i in mid_indices]
+    max_mid = max(mid_maes) if mid_maes else 0.0
+    if max_mid < 2.0:
+        return False
+    return end_mae < max(1.5, max_mid * 0.25)
+
+
+def fft_spectrum(
+    gray: np.ndarray,
+    roi_sx: float = 1.0,
+    roi_sy: float = 1.0,
+) -> List[Dict[str, float]]:
     h, w = gray.shape
-    if min(h, w) < 8 or np.ptp(gray) < 1e-6:
+    if min(h, w) < 8 or float(np.ptp(gray)) < 1e-6:
         return []
     taper = np.outer(np.hanning(h), np.hanning(w))
-    mag = np.abs(np.fft.fft2((gray - gray.mean()) * taper))
+    mag = np.abs(np.fft.fft2((gray.astype(np.float64) - float(gray.mean())) * taper))
     fy, fx = np.meshgrid(np.fft.fftfreq(h), np.fft.fftfreq(w), indexing="ij")
     peaks = mag == ndimage.maximum_filter(mag, size=5, mode="wrap")
     peaks &= ((fx > 0) | ((fx == 0) & (fy > 0))) & (np.hypot(fx * w, fy * h) >= 2.0)
     peaks &= mag > mag.max() * 0.03
     coords = sorted(zip(*np.where(peaks)), key=lambda p: -mag[p])[:6]
     max_mag = float(mag.max()) or 1.0
-    return [
-        {
-            "fx": _round(fx[y, x], 5),
-            "fy": _round(fy[y, x], 5),
-            "pitch_px": _round(1.0 / np.hypot(fx[y, x], fy[y, x]), 2),
-            "strength": _round(mag[y, x] / max_mag, 4),
-        }
-        for y, x in coords
-    ]
+    out: List[Dict[str, float]] = []
+    for y, x in coords:
+        fx_a = float(fx[y, x])
+        fy_a = float(fy[y, x])
+        fx_nat = fx_a / max(1e-6, roi_sx)
+        fy_nat = fy_a / max(1e-6, roi_sy)
+        out.append(
+            {
+                "fx": _round(fx_nat, 5),
+                "fy": _round(fy_nat, 5),
+                "fx_grid": _round(fx_a, 5),
+                "fy_grid": _round(fy_a, 5),
+                "pitch_px": _round(1.0 / max(1e-8, math.hypot(fx_nat, fy_nat)), 2),
+                "strength": _round(float(mag[y, x]) / max_mag, 4),
+            }
+        )
+    return out
 
 
 def phase_corr_shift(a: np.ndarray, b: np.ndarray) -> Tuple[int, int, float]:
-    cross = np.fft.fft2(b - b.mean()) * np.conj(np.fft.fft2(a - a.mean()))
+    af = a.astype(np.float32) - float(a.mean())
+    bf = b.astype(np.float32) - float(b.mean())
+    cross = np.fft.fft2(bf) * np.conj(np.fft.fft2(af))
     corr = np.fft.ifft2(cross / np.maximum(1e-8, np.abs(cross))).real
     y, x = np.unravel_index(int(corr.argmax()), corr.shape)
     h, w = a.shape
@@ -437,23 +1192,25 @@ def phase_corr_shift(a: np.ndarray, b: np.ndarray) -> Tuple[int, int, float]:
 
 
 def patch_flow(a: np.ndarray, b: np.ndarray, out_png: Optional[Path] = None) -> List[List[float]]:
-    h, w = a.shape
+    af = a.astype(np.float64)
+    bf = b.astype(np.float64)
+    h, w = af.shape
     win = max(6, min(w, h) // 26)
     reach = max(win * 3, 24)
     vectors: List[List[float]] = []
-    im = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).convert("RGB") if out_png else None
+    im = Image.fromarray(np.clip(af, 0, 255).astype(np.uint8)).convert("RGB") if out_png else None
     draw = ImageDraw.Draw(im) if im else None
     step = max(6, int(win * 1.5))
     for y in range(win, h - win, step):
         for x in range(win, w - win, step):
-            patch = a[y - win : y + win, x - win : x + win]
+            patch = af[y - win : y + win, x - win : x + win]
             if float(patch.std()) < 3.0:
                 continue
             l = max(0, x - win - reach)
             t = max(0, y - win - reach)
             r = min(w, x + win + reach)
             bt = min(h, y + win + reach)
-            region = b[t:bt, l:r]
+            region = bf[t:bt, l:r]
             if region.shape[0] < patch.shape[0] or region.shape[1] < patch.shape[1]:
                 continue
             ones = np.ones_like(patch)
@@ -479,37 +1236,60 @@ def patch_flow(a: np.ndarray, b: np.ndarray, out_png: Optional[Path] = None) -> 
 
 
 def rank_motion_curves(times: List[float], values: List[float]) -> Dict[str, Any]:
-    t_raw = np.asarray(times, dtype=float)
-    z_raw = np.asarray(values, dtype=float)
-    if len(t_raw) < 8 or np.ptp(z_raw) < 1e-6:
+    """BIC-ranked motion curve fit on the active segment (trims both leading & trailing idle holds)."""
+    t_raw = np.asarray(times, dtype=np.float64)
+    z_raw = np.asarray(values, dtype=np.float64)
+    if len(t_raw) < 8 or float(np.ptp(z_raw)) < 1e-6:
         raise ValueError("Need >= 8 non-constant observations")
 
-    start_idx = 0
     span_z = float(np.ptp(z_raw))
     onset_thresh = max(1e-4, span_z * 0.015)
+
+    # Trim leading idle hold frames.
+    start_idx = 0
     for i in range(1, len(z_raw) - 7):
         if abs(z_raw[i] - z_raw[0]) > onset_thresh:
             start_idx = max(0, i - 1)
             break
 
-    t = t_raw[start_idx:] - t_raw[start_idx]
-    z = z_raw[start_idx:]
+    # Trim trailing flat idle hold frames (without clipping active spring settling).
+    end_idx = len(z_raw) - 1
+    settle_thresh = max(1e-4, span_z * 0.008)
+    last_moving = end_idx
+    for i in range(len(z_raw) - 2, start_idx + 6, -1):
+        if abs(z_raw[i] - z_raw[-1]) > settle_thresh:
+            last_moving = i
+            break
+    trailing_flat = (len(z_raw) - 1) - last_moving
+    if trailing_flat >= 4 and (last_moving + 2 - start_idx + 1) >= 8:
+        end_idx = min(len(z_raw) - 1, last_moving + 2)
+
+    t = t_raw[start_idx : end_idx + 1] - t_raw[start_idx]
+    z = z_raw[start_idx : end_idx + 1]
     origin = float(t_raw[start_idx])
     n = len(t)
     span = float(t[-1])
-    if span <= 0:
-        raise ValueError("Time span must be positive")
+    if span <= 0 or float(np.ptp(z)) < 1e-6:
+        raise ValueError("Active motion segment must have positive duration and variation")
 
+    sst = float(np.sum((z - float(z.mean())) ** 2))
     floor = max(1e-6, float(np.ptp(z)) * 1e-4)
     models: List[Dict[str, Any]] = []
 
-    def add_model(name: str, params: Dict[str, float], pred: np.ndarray, spring_derived: Optional[Dict[str, float]] = None) -> None:
+    def add_model(
+        name: str,
+        params: Dict[str, float],
+        pred: np.ndarray,
+        spring_derived: Optional[Dict[str, float]] = None,
+    ) -> None:
         mse = float(np.mean((pred - z) ** 2))
+        r2 = 1.0 - (mse * n) / max(1e-9, sst)
         bic = float(n * np.log(max(floor**2, mse)) + len(params) * np.log(n))
         entry: Dict[str, Any] = {
             "name": name,
             "params": {k: _round(v, 4) for k, v in params.items()},
             "rmse": _round(math.sqrt(mse), 4),
+            "r2": _round(r2, 4),
             "bic": _round(bic, 2),
         }
         if spring_derived:
@@ -521,7 +1301,14 @@ def rank_motion_curves(times: List[float], values: List[float]) -> Dict[str, Any
         names = ["offset", "velocity", "half_acceleration"][: deg + 1]
         add_model(name, dict(zip(names, c)), np.polynomial.polynomial.polyval(t, c))
 
-    def fit_step(name: str, fn, extra_names: List[str], seeds: List[List[float]], low: List[float], high: List[float]) -> None:
+    def fit_step(
+        name: str,
+        fn,
+        extra_names: List[str],
+        seeds: List[List[float]],
+        low: List[float],
+        high: List[float],
+    ) -> None:
         def predict(p: np.ndarray) -> np.ndarray:
             return p[0] + (p[1] - p[0]) * fn(t, *p[2:])
 
@@ -549,6 +1336,8 @@ def rank_motion_curves(times: List[float], values: List[float]) -> Dict[str, Any
                     "stiffness": _round(omega * omega, 2),
                     "damping": _round(2.0 * zeta * omega, 2),
                     "mass": 1.0,
+                    "omega": _round(omega, 4),
+                    "zeta": _round(zeta, 4),
                     "swiftui_response": _round((2.0 * math.pi) / max(omega, 1e-4), 4),
                     "swiftui_damping_fraction": _round(zeta, 4),
                 }
@@ -558,13 +1347,22 @@ def rank_motion_curves(times: List[float], values: List[float]) -> Dict[str, Any
                     "stiffness": _round(omega * omega, 2),
                     "damping": _round(2.0 * omega, 2),
                     "mass": 1.0,
+                    "omega": _round(omega, 4),
+                    "zeta": 1.0,
                     "swiftui_response": _round((2.0 * math.pi) / max(omega, 1e-4), 4),
                     "swiftui_damping_fraction": 1.0,
                 }
             add_model(name, params, predict(p), derived)
 
     fit_step("exponential", lambda tt, k: np.exp(-k * tt), ["rate"], [[3.0 / span]], [0.01 / span], [100.0 / span])
-    fit_step("critical", lambda tt, k: (1.0 + k * tt) * np.exp(-k * tt), ["omega"], [[6.0 / span], [14.0 / span]], [0.01 / span], [120.0 / span])
+    fit_step(
+        "critical",
+        lambda tt, k: (1.0 + k * tt) * np.exp(-k * tt),
+        ["omega"],
+        [[6.0 / span], [14.0 / span]],
+        [0.01 / span],
+        [120.0 / span],
+    )
 
     def spring_under(tt: np.ndarray, omega: float, zeta: float) -> np.ndarray:
         wd = omega * np.sqrt(max(1e-6, 1.0 - zeta * zeta))
@@ -582,7 +1380,14 @@ def rank_motion_curves(times: List[float], values: List[float]) -> Dict[str, Any
     def spring_over(tt: np.ndarray, slow: float, gap: float) -> np.ndarray:
         return ((slow + gap) * np.exp(-slow * tt) - slow * np.exp(-(slow + gap) * tt)) / gap
 
-    fit_step("overdamped", spring_over, ["slow", "gap"], [[3.0 / span, 10.0 / span]], [0.01 / span, 0.01 / span], [100.0 / span, 200.0 / span])
+    fit_step(
+        "overdamped",
+        spring_over,
+        ["slow", "gap"],
+        [[3.0 / span, 10.0 / span]],
+        [0.01 / span, 0.01 / span],
+        [100.0 / span, 200.0 / span],
+    )
 
     def cubic_bezier(tt: np.ndarray, x1: float, y1: float, x2: float, y2: float) -> np.ndarray:
         def eval_cubic(u: np.ndarray, a: float, b: float) -> np.ndarray:
@@ -622,22 +1427,80 @@ def rank_motion_curves(times: List[float], values: List[float]) -> Dict[str, Any
         )
         p = osc_sol.x
         pred = osc_basis(p[3]) @ p[:3]
-        add_model("oscillation", {"offset": p[0], "amplitude": math.hypot(p[1], p[2]), "omega": p[3], "hz": p[3] / (2.0 * math.pi)}, pred)
+        add_model(
+            "oscillation",
+            {"offset": p[0], "amplitude": math.hypot(p[1], p[2]), "omega": p[3], "hz": p[3] / (2.0 * math.pi)},
+            pred,
+        )
     except Exception:
         pass
 
     models.sort(key=lambda m: m["bic"])
-    return {"t0": _round(origin, 4), "duration_s": _round(span, 4), "observations": n, "models": models[:5]}
+    return {
+        "t0": _round(origin, 4),
+        "duration_s": _round(span, 4),
+        "amplitude": _round(float(np.ptp(z)), 4),
+        "observations": n,
+        "models": models[:5],
+    }
 
 
-def measure_lens_warp(source_gray: np.ndarray, target_gray: np.ndarray, diag_dir: Path) -> Dict[str, Any]:
-    vectors = patch_flow(target_gray, source_gray, diag_dir / "sampling.png")
-    h, w = source_gray.shape
+def select_best_curve(fits: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Amplitude-weighted quality selection across fitted channels (avoids 1px jitter beating 200px move)."""
+    best_overall: Optional[Dict[str, Any]] = None
+    best_score = -1.0
+    spatial_fields = {"cx", "cy", "bbox_w", "bbox_h"}
+
+    for field, fit in fits.items():
+        models = fit.get("models") or []
+        if not models:
+            continue
+        top = models[0]
+        amp = float(fit.get("amplitude", 0.0))
+        if amp < 0.5:
+            continue
+        r2 = max(0.0, float(top.get("r2", 0.0)))
+        rmse = float(top.get("rmse", 0.0))
+        nrmse = rmse / max(1.0, amp)
+
+        if field in spatial_fields:
+            chan_weight = 1.0 if amp >= 2.0 else 0.15
+        else:
+            chan_weight = 0.22
+
+        model_mult = 0.1 if top["name"] == "constant" else 1.0
+        score = chan_weight * model_mult * math.log1p(amp) * max(0.05, r2) / (0.05 + nrmse)
+        if score > best_score:
+            best_score = score
+            best_overall = {
+                "field": field,
+                "model": top["name"],
+                "rmse": top["rmse"],
+                "r2": top.get("r2", 0.0),
+                "amplitude": _round(amp, 3),
+                "params": top["params"],
+            }
+            if top.get("spring_derived"):
+                best_overall["spring_derived"] = top["spring_derived"]
+    return best_overall
+
+
+def measure_lens_warp(
+    source_gray: np.ndarray,
+    target_gray: np.ndarray,
+    diag_dir: Path,
+    roi_sx: float = 1.0,
+    roi_sy: float = 1.0,
+) -> Dict[str, Any]:
+    src_f = source_gray.astype(np.float64)
+    tgt_f = target_gray.astype(np.float64)
+    vectors = patch_flow(tgt_f, src_f, diag_dir / "sampling.png")
+    h, w = src_f.shape
     report: Dict[str, Any] = {"matches": len(vectors), "best": None, "models": [], "bevel_exponent": 1.6}
     if len(vectors) < 12:
         return report
 
-    v = np.asarray(vectors, dtype=float)
+    v = np.asarray(vectors, dtype=np.float64)
     center = np.array([(w - 1) / 2.0, (h - 1) / 2.0])
     points = v[:, :2] - center
     offsets = v[:, 2:4]
@@ -650,37 +1513,51 @@ def measure_lens_warp(source_gray: np.ndarray, target_gray: np.ndarray, diag_dir
 
     names = ["tx", "ty", "scale_delta", "radial", "twist"]
     radius_norm = max(1.0, (min(h, w) / 2.0) ** 2)
+    scale_avg = 0.5 * (roi_sx + roi_sy)
 
     def field(p: List[float], xy: np.ndarray) -> np.ndarray:
         tx, ty, s, r, k = list(p) + [0.0] * (5 - len(p))
         d2 = (xy**2).sum(axis=-1, keepdims=True) / radius_norm
         return np.array([tx, ty]) + (s + r * d2) * xy + k * np.stack([-xy[..., 1], xy[..., 0]], axis=-1)
 
+    raw_models: List[Tuple[List[float], Dict[str, Any]]] = []
     for count in (2, 3, 4, 5):
         init = [*np.median(offsets[train], axis=0).tolist(), *([0.0] * (count - 2))]
-        sol = least_squares(lambda p: (field(p, points[train]) - offsets[train]).ravel(), init, loss="soft_l1", f_scale=0.8)
+        sol = least_squares(
+            lambda p: (field(p, points[train]) - offsets[train]).ravel(),
+            init,
+            loss="soft_l1",
+            f_scale=0.8,
+        )
         if not sol.success or np.linalg.matrix_rank(sol.jac) < count:
             continue
         errs = np.linalg.norm(field(sol.x.tolist(), points[val_mask]) - offsets[val_mask], axis=1)
         sorted_errs = np.sort(errs)
         keep_n = max(4, int(math.ceil(len(sorted_errs) * 0.85)))
         robust_rmse = float(np.sqrt(np.mean(sorted_errs[:keep_n] ** 2)))
-        report["models"].append(
-            {
-                "params": {k: _round(val, 4) for k, val in zip(names, sol.x.tolist())},
-                "rmse_px": _round(robust_rmse, 4),
-                "median_err_px": _round(float(np.median(errs)), 4),
-            }
-        )
+        params_scaled: Dict[str, float] = {}
+        for k, val in zip(names, sol.x.tolist()):
+            if k == "tx":
+                params_scaled[k] = _round(val * roi_sx, 4)
+            elif k == "ty":
+                params_scaled[k] = _round(val * roi_sy, 4)
+            else:
+                params_scaled[k] = _round(val, 4)
+        entry = {
+            "params": params_scaled,
+            "rmse_px": _round(robust_rmse * scale_avg, 4),
+            "median_err_px": _round(float(np.median(errs)) * scale_avg, 4),
+        }
+        report["models"].append(entry)
+        raw_models.append((sol.x.tolist(), entry))
 
     if not report["models"]:
         return report
 
     min_err = min(m["rmse_px"] for m in report["models"])
-    best = next(m for m in report["models"] if m["rmse_px"] <= min_err + 0.1)
+    best_raw, best = next((raw_p, m) for raw_p, m in raw_models if m["rmse_px"] <= min_err + 0.1 * scale_avg)
     report["best"] = best
 
-    # Estimate bevel dome profile exponent from radial magnitude vs radius.
     radii = np.linalg.norm(points, axis=1) / max(1.0, min(h, w) * 0.5)
     mags = np.linalg.norm(offsets, axis=1)
     outer = (radii > 0.35) & (radii < 1.05) & (mags > 0.5)
@@ -694,23 +1571,23 @@ def measure_lens_warp(source_gray: np.ndarray, target_gray: np.ndarray, diag_dir
             pass
 
     yy, xx = np.indices((h, w))
-    xy = np.stack([xx, yy], axis=-1).astype(float)
-    uv = xy + field(list(best["params"].values()), xy - center)
-    fitted = ndimage.map_coordinates(source_gray, [uv[..., 1], uv[..., 0]], order=1, mode="nearest")
+    xy = np.stack([xx, yy], axis=-1).astype(np.float64)
+    uv = xy + field(best_raw, xy - center)
+    fitted = ndimage.map_coordinates(src_f, [uv[..., 1], uv[..., 0]], order=1, mode="nearest")
     valid = np.all((uv >= 0) & (uv <= [w - 1, h - 1]), axis=-1)
     if valid.any():
         report["valid_fraction"] = _round(float(valid.mean()), 4)
-        report["before_mae"] = _round(float(np.abs(target_gray - source_gray)[valid].mean()), 3)
-        report["after_mae"] = _round(float(np.abs(target_gray - fitted)[valid].mean()), 3)
-    save_heatmap(np.abs(target_gray - fitted) * valid, diag_dir / "residual.png")
+        report["before_mae"] = _round(float(np.abs(tgt_f - src_f)[valid].mean()), 3)
+        report["after_mae"] = _round(float(np.abs(tgt_f - fitted)[valid].mean()), 3)
+    save_heatmap(np.abs(tgt_f - fitted) * valid, diag_dir / "residual.png")
     Image.fromarray(np.clip(fitted, 0, 255).astype(np.uint8)).save(diag_dir / "predicted.png")
     return report
 
 
 def subpixel_channel_shift(ch_a: np.ndarray, ch_b: np.ndarray, max_lag: int = 8) -> float:
-    a = ch_a - ch_a.mean()
-    b = ch_b - ch_b.mean()
-    if a.std() < 2.0 or b.std() < 2.0:
+    a = ch_a.astype(np.float64) - float(ch_a.mean())
+    b = ch_b.astype(np.float64) - float(ch_b.mean())
+    if float(a.std()) < 2.0 or float(b.std()) < 2.0:
         return 0.0
     cross = np.fft.fft2(b) * np.conj(np.fft.fft2(a))
     corr = np.fft.ifft2(cross / np.maximum(1e-8, np.abs(cross))).real
@@ -738,8 +1615,33 @@ def analyze_optical_material(
     phase_fit: Optional[Dict[str, float]],
     warp_report: Optional[Dict[str, Any]],
     flow_report: Optional[Dict[str, Any]],
+    fg_mask: Optional[np.ndarray] = None,
+    has_distinct_foreground: bool = False,
+    roi_sx: float = 1.0,
+    roi_sy: float = 1.0,
 ) -> Dict[str, Any]:
-    rgb = frame_rgb.astype(float)
+    """Optical & material inversion, foreground-masked when a distinct moving foreground exists."""
+    scale_avg = 0.5 * (roi_sx + roi_sy)
+    h, w, _ = frame_rgb.shape
+    use_fg = bool(has_distinct_foreground and fg_mask is not None and int(fg_mask.sum()) >= 36)
+
+    if use_fg:
+        assert fg_mask is not None
+        ys, xs = np.where(fg_mask)
+        pad = 6
+        y0, y1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + pad + 1)
+        x0, x1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + pad + 1)
+        sub_rgb = frame_rgb[y0:y1, x0:x1]
+        sub_mask = fg_mask[y0:y1, x0:x1]
+        # Recompute foreground FFT when analyzing a localized moving object.
+        fg_fft = fft_spectrum(rgb_to_gray_f32(sub_rgb), roi_sx=roi_sx, roi_sy=roi_sy)
+        effective_fft = fg_fft if fg_fft else fft_peaks
+    else:
+        sub_rgb = frame_rgb
+        sub_mask = None
+        effective_fft = fft_peaks
+
+    rgb = sub_rgb.astype(np.float32)
     r_ch, g_ch, b_ch = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     luma = 0.2126 * r_ch + 0.7152 * g_ch + 0.0722 * b_ch
 
@@ -752,36 +1654,49 @@ def analyze_optical_material(
     rim_r = r_ch * rim_mask
     rim_g = g_ch * rim_mask
     rim_b = b_ch * rim_mask
-    rg_px = max(subpixel_channel_shift(rim_g, rim_r), subpixel_channel_shift(g_ch, r_ch))
-    bg_px = max(subpixel_channel_shift(rim_g, rim_b), subpixel_channel_shift(g_ch, b_ch))
+    rg_px = max(subpixel_channel_shift(rim_g, rim_r), subpixel_channel_shift(g_ch, r_ch)) * scale_avg
+    bg_px = max(subpixel_channel_shift(rim_g, rim_b), subpixel_channel_shift(g_ch, b_ch)) * scale_avg
     dispersion_px = max(rg_px, bg_px)
 
     rim_chroma = float(np.mean(np.abs(r_ch[rim_mask] - b_ch[rim_mask]))) if rim_mask.any() else 0.0
-    interior_median = float(np.median(luma)) or 1.0
-    rim_p99 = float(np.percentile(luma[rim_mask], 99)) if rim_mask.any() else float(np.percentile(luma, 99))
+
+    # Compute surface contrast/dark/specular stats inside foreground pixels when foreground-masked,
+    # so a bright UI pill over a dark stage is NOT falsely flagged as liquid-metal!
+    stat_luma = luma[sub_mask] if (sub_mask is not None and int(sub_mask.sum()) >= 16) else luma
+    stat_r = r_ch[sub_mask] if (sub_mask is not None and int(sub_mask.sum()) >= 16) else r_ch
+    stat_g = g_ch[sub_mask] if (sub_mask is not None and int(sub_mask.sum()) >= 16) else g_ch
+    stat_b = b_ch[sub_mask] if (sub_mask is not None and int(sub_mask.sum()) >= 16) else b_ch
+
+    interior_median = float(np.median(stat_luma)) or 1.0
+    rim_p99 = float(np.percentile(luma[rim_mask], 99)) if rim_mask.any() else float(np.percentile(stat_luma, 99))
     rim_specular_ratio = rim_p99 / max(10.0, interior_median)
 
-    # Metal / shader reflection bands & studio key-angle inversion.
-    p5, p95 = float(np.percentile(luma, 5)), float(np.percentile(luma, 95))
+    p5, p95 = float(np.percentile(stat_luma, 5)), float(np.percentile(stat_luma, 95))
     contrast = p95 - p5
-    dark_band_frac = float(np.mean(luma < 42.0))
-    specular_peak_frac = float(np.mean(luma > 215.0))
-    # Dominant highlight stripe orientation via structure tensor on bright bands.
+    dark_band_frac = float(np.mean(stat_luma < 42.0))
+    specular_peak_frac = float(np.mean(stat_luma > 215.0))
+
     bright_gx = gx[luma > 160.0]
     bright_gy = gy[luma > 160.0]
     key_angle = 0.72
     if len(bright_gx) > 20:
-        key_angle = float(0.5 * math.atan2(2.0 * float(np.mean(bright_gx * bright_gy)), float(np.mean(bright_gx**2 - bright_gy**2)) + 1e-6))
+        key_angle = float(
+            0.5
+            * math.atan2(
+                2.0 * float(np.mean(bright_gx * bright_gy)),
+                float(np.mean(bright_gx**2 - bright_gy**2)) + 1e-6,
+            )
+        )
 
-    cmax = np.maximum(np.maximum(r_ch, g_ch), b_ch)
-    cmin = np.minimum(np.minimum(r_ch, g_ch), b_ch)
+    cmax = np.maximum(np.maximum(stat_r, stat_g), stat_b)
+    cmin = np.minimum(np.minimum(stat_r, stat_g), stat_b)
     sat = np.where(cmax > 1.0, (cmax - cmin) / np.maximum(cmax, 1.0), 0.0)
-    bright_mask = luma > 100.0
+    bright_mask = stat_luma > 100.0
     sat_mean = float(np.mean(sat[bright_mask])) if bright_mask.any() else float(np.mean(sat))
     sat_mask = sat > 0.22
     hue_spread = 0.0
     if int(sat_mask.sum()) > 30:
-        rr, gg, bb = r_ch[sat_mask], g_ch[sat_mask], b_ch[sat_mask]
+        rr, gg, bb = stat_r[sat_mask], stat_g[sat_mask], stat_b[sat_mask]
         delta = np.maximum(1e-5, cmax[sat_mask] - cmin[sat_mask])
         hue = np.zeros_like(rr)
         m_r = cmax[sat_mask] == rr
@@ -794,7 +1709,15 @@ def analyze_optical_material(
         r_vec = math.hypot(float(np.mean(np.cos(hue_rad))), float(np.mean(np.sin(hue_rad))))
         hue_spread = max(0.0, 1.0 - r_vec)
     iridescence_score = sat_mean * hue_spread
-    palette = extract_palette_kmeans(frame_rgb, 4)
+
+    # For full-frame surfaces keep 4 k-means colors; for distinct foreground extract measured unique colors.
+    palette = extract_palette_kmeans(
+        frame_rgb,
+        k=4,
+        mask=None,
+        dedupe_dist=14.0 if use_fg else 0.0,
+    )
+    fg_palette = extract_palette_kmeans(sub_rgb, k=4, mask=sub_mask, dedupe_dist=14.0) if use_fg else palette
 
     has_lens_warp = bool(
         warp_report
@@ -807,17 +1730,17 @@ def analyze_optical_material(
     tilt_score = float((flow_report or {}).get("tilt_score", 0.0))
 
     material_hint = "interactive-ui"
-    if has_lens_warp or (dispersion_px >= 0.65 and rim_chroma > 18.0):
+    if has_lens_warp or (dispersion_px >= 0.65 and rim_chroma > 18.0 and not (use_fg and contrast < 20.0)):
         material_hint = "liquid-glass"
     elif contrast >= 145.0 and dark_band_frac >= 0.12 and specular_peak_frac >= 0.03:
         material_hint = "liquid-metal-iridescent" if iridescence_score >= 0.18 else "liquid-metal"
-    elif curl_mean > 0.35 and sat_mean > 0.25:
+    elif not use_fg and curl_mean > 0.35 and sat_mean > 0.25:
         material_hint = "fluid-sim"
     elif iridescence_score >= 0.22 and tilt_score > 0.45:
         material_hint = "holo-card-3d"
-    elif fft_peaks and phase_fit and phase_fit.get("rms_rad", 9.0) < 0.35:
+    elif not use_fg and effective_fft and phase_fit and phase_fit.get("rms_rad", 9.0) < 0.35:
         material_hint = "shader-surface"
-    elif sat_mean > 0.35 and hue_spread > 0.25 and contrast < 145.0:
+    elif not use_fg and sat_mean > 0.35 and hue_spread > 0.25 and contrast < 145.0:
         material_hint = "aurora-mesh"
 
     refs = ["references/motion-and-physics.md", "references/export-formats.md", "references/verification.md"]
@@ -830,7 +1753,9 @@ def analyze_optical_material(
 
     return {
         "material_hint": material_hint,
+        "foreground_masked": use_fg,
         "palette": palette,
+        "foreground_palette": fg_palette,
         "glass": {
             "chromatic_dispersion_px": _round(dispersion_px, 3),
             "rg_shift_px": _round(rg_px, 3),
@@ -843,27 +1768,97 @@ def analyze_optical_material(
         },
         "metal": {
             "contrast_p95_p5": _round(contrast, 2),
-            "luma_std": _round(float(luma.std()), 2),
+            "luma_std": _round(float(stat_luma.std()), 2),
             "dark_band_fraction": _round(dark_band_frac, 4),
             "specular_peak_fraction": _round(specular_peak_frac, 4),
             "iridescence_score": _round(iridescence_score, 4),
             "key_angle_rad": _round(key_angle, 3),
-            "dominant_fft_peaks": fft_peaks[:4],
+            "dominant_fft_peaks": effective_fft[:4],
             "flow_speed_hz": phase_fit["hz"] if phase_fit else None,
         },
         "recommended_references": refs,
     }
 
 
+def build_props_for_archetype(
+    archetype: str,
+    stiffness: float,
+    damping: float,
+    duration_s: float,
+    loop: bool,
+    optics: Dict[str, Any],
+    geom_r: float,
+    tilt_deg: float,
+) -> List[Dict[str, Any]]:
+    """Archetype-appropriate typed prop descriptors (fixes v2 bug giving kinetic-dom liquid-metal props)."""
+    if archetype == "kinetic-dom":
+        return [
+            {"name": "stiffness", "type": "number", "defaultValue": _round(stiffness, 1), "min": 20, "max": 1200, "step": 5, "description": "Spring stiffness constant"},
+            {"name": "damping", "type": "number", "defaultValue": _round(damping, 1), "min": 1, "max": 120, "step": 0.5, "description": "Spring damping coefficient"},
+            {"name": "duration", "type": "number", "defaultValue": _round(duration_s, 3), "min": 0.05, "max": 5.0, "step": 0.05, "description": "Motion duration in seconds"},
+            {"name": "loop", "type": "boolean", "defaultValue": bool(loop), "description": "Loop the motion playback"},
+            {"name": "playing", "type": "boolean", "defaultValue": True, "description": "Play or pause animation"},
+            {"name": "reducedMotion", "type": "boolean", "defaultValue": False, "description": "Respect prefers-reduced-motion"},
+        ]
+    if archetype == "liquid-glass":
+        return [
+            {"name": "refraction", "type": "number", "defaultValue": optics["refraction"], "min": 0.0, "max": 0.25, "step": 0.005, "description": "Lens refraction strength"},
+            {"name": "dispersion", "type": "number", "defaultValue": optics["dispersion"], "min": 0.0, "max": 0.6, "step": 0.01, "description": "Chromatic RGB dispersion"},
+            {"name": "bevelExponent", "type": "number", "defaultValue": optics["bevelExponent"], "min": 0.5, "max": 4.0, "step": 0.1, "description": "Bevel dome profile exponent"},
+            {"name": "radius", "type": "number", "defaultValue": _round(geom_r, 1), "min": 0, "max": 120, "step": 1, "description": "Corner radius in px"},
+            {"name": "interactive", "type": "boolean", "defaultValue": True, "description": "Enable pointer reactivity"},
+        ]
+    if archetype == "liquid-metal":
+        return [
+            {"name": "metalness", "type": "number", "defaultValue": optics["metalness"], "min": 0.0, "max": 1.5, "step": 0.05, "description": "Metallic reflection intensity"},
+            {"name": "iridescence", "type": "number", "defaultValue": optics["iridescence"], "min": 0.0, "max": 1.0, "step": 0.05, "description": "Thin-film iridescence amount"},
+            {"name": "speed", "type": "number", "defaultValue": optics["speed"], "min": 0.0, "max": 4.0, "step": 0.1, "description": "Wave flow speed"},
+            {"name": "rippleScale", "type": "number", "defaultValue": optics["rippleScale"], "min": 0.5, "max": 20.0, "step": 0.25, "description": "Spatial ripple frequency scale"},
+            {"name": "contrast", "type": "number", "defaultValue": optics["contrast"], "min": 0.5, "max": 2.0, "step": 0.05, "description": "Chrome reflection contrast"},
+            {"name": "interactive", "type": "boolean", "defaultValue": True, "description": "Enable pointer reactivity"},
+        ]
+    if archetype == "fluid-sim":
+        return [
+            {"name": "speed", "type": "number", "defaultValue": optics["speed"], "min": 0.0, "max": 4.0, "step": 0.1, "description": "Fluid advection speed"},
+            {"name": "curl", "type": "number", "defaultValue": optics["curl"], "min": 0.1, "max": 4.0, "step": 0.1, "description": "Vorticity / curl strength"},
+            {"name": "viscosity", "type": "number", "defaultValue": optics["viscosity"], "min": 0.1, "max": 10.0, "step": 0.2, "description": "Fluid viscosity"},
+            {"name": "interactive", "type": "boolean", "defaultValue": True, "description": "Enable pointer splats"},
+        ]
+    if archetype == "aurora-mesh":
+        return [
+            {"name": "speed", "type": "number", "defaultValue": optics["speed"], "min": 0.0, "max": 4.0, "step": 0.1, "description": "Mesh drift speed"},
+            {"name": "bloom", "type": "number", "defaultValue": optics["bloom"], "min": 0.0, "max": 1.5, "step": 0.05, "description": "Glow / bloom intensity"},
+            {"name": "grain", "type": "number", "defaultValue": optics["grain"], "min": 0.0, "max": 0.2, "step": 0.01, "description": "Film grain amount"},
+            {"name": "interactive", "type": "boolean", "defaultValue": True, "description": "Enable pointer reactivity"},
+        ]
+    if archetype == "holo-card-3d":
+        return [
+            {"name": "tiltDegrees", "type": "number", "defaultValue": _round(tilt_deg, 1), "min": 0, "max": 35, "step": 1, "description": "Maximum 3D tilt angle"},
+            {"name": "iridescence", "type": "number", "defaultValue": optics["iridescence"], "min": 0.0, "max": 1.0, "step": 0.05, "description": "Holographic foil intensity"},
+            {"name": "glitter", "type": "number", "defaultValue": optics["glitter"], "min": 0.0, "max": 1.5, "step": 0.05, "description": "Sparkle / glitter amount"},
+            {"name": "radius", "type": "number", "defaultValue": _round(geom_r, 1), "min": 0, "max": 60, "step": 1, "description": "Card corner radius"},
+            {"name": "interactive", "type": "boolean", "defaultValue": True, "description": "Enable pointer tilt"},
+        ]
+    return [
+        {"name": "speed", "type": "number", "defaultValue": optics["speed"], "min": 0.0, "max": 4.0, "step": 0.1, "description": "Animation speed"},
+        {"name": "interactive", "type": "boolean", "defaultValue": True, "description": "Enable pointer reactivity"},
+    ]
+
+
 def build_video_ir(
     source: Path,
+    scene: Dict[str, Any],
     rw: int,
     rh: int,
+    bg_hex: str,
     material: Dict[str, Any],
     curves: Dict[str, Any],
     warp: Optional[Dict[str, Any]],
     layers: Dict[str, Any],
     phases: List[Dict[str, Any]],
+    trajectories: List[Dict[str, Any]],
+    has_distinct_foreground: bool,
+    is_loop: bool,
 ) -> Dict[str, Any]:
     hint = material["material_hint"]
     arch_map = {
@@ -877,11 +1872,29 @@ def build_video_ir(
         "interactive-ui": "kinetic-dom",
     }
     archetype = arch_map.get(hint, "kinetic-dom")
+    is_dom_motion = archetype == "kinetic-dom"
+
     contour = layers.get("squircle_fit") or {}
-    geom_w = int(round(contour.get("width", rw)))
-    geom_h = int(round(contour.get("height", rh)))
-    geom_r = float(contour.get("radius", min(28.0, min(geom_w, geom_h) * 0.16)))
-    squircle_n = float(contour.get("squircle_n", 2.0))
+    primary_traj = trajectories[0] if trajectories else None
+
+    if has_distinct_foreground and primary_traj is not None:
+        geom_w = max(8, int(round(primary_traj["width"])))
+        geom_h = max(8, int(round(primary_traj["height"])))
+        geom_r = float(primary_traj["borderRadius"])
+        squircle_n = float(contour.get("squircle_n", 2.0))
+        geom_prov = "measured"
+    elif has_distinct_foreground and contour:
+        geom_w = max(8, int(round(contour.get("width", rw))))
+        geom_h = max(8, int(round(contour.get("height", rh))))
+        geom_r = float(contour.get("radius", min(28.0, min(geom_w, geom_h) * 0.16)))
+        squircle_n = float(contour.get("squircle_n", 2.0))
+        geom_prov = "measured"
+    else:
+        geom_w = int(rw)
+        geom_h = int(rh)
+        geom_r = float(contour.get("radius", min(28.0, min(geom_w, geom_h) * 0.16))) if (contour and archetype == "liquid-glass") else 0.0
+        squircle_n = float(contour.get("squircle_n", 2.0)) if (contour and archetype == "liquid-glass") else 2.0
+        geom_prov = "measured"
 
     radial = abs(float((warp or {}).get("best", {}).get("params", {}).get("radial", 0.0))) if warp and warp.get("best") else 0.0
     disp_px = float(material["glass"]["chromatic_dispersion_px"])
@@ -893,121 +1906,392 @@ def build_video_ir(
 
     # Extract best spring/bezier kinematics.
     best = curves.get("best_overall") or {}
-    top_model = best.get("model", "underdamped")
-    stiffness, damping, bezier, duration_s = 260.0, 22.0, [0.22, 1.0, 0.36, 1.0], 0.45
+    top_model = best.get("model", "static")
+    stiffness, damping, bezier = 260.0, 22.0, [0.22, 1.0, 0.36, 1.0]
+    duration_s = float(scene.get("duration_s", 0.45)) or 0.45
+    zeta_val: Optional[float] = None
+    omega_val: Optional[float] = None
+    r2_val: Optional[float] = None
+    rmse_px_val: Optional[float] = None
+    has_spring_fit = False
+    has_bezier_fit = False
+
     field = best.get("field")
     if field and field in curves.get("fits", {}):
         fit_obj = curves["fits"][field]
-        duration_s = float(fit_obj.get("duration_s", 0.45))
+        duration_s = float(fit_obj.get("duration_s", duration_s))
         m0 = fit_obj["models"][0]
+        r2_val = m0.get("r2")
+        rmse_px_val = m0.get("rmse")
         if m0.get("spring_derived"):
-            stiffness = float(m0["spring_derived"]["stiffness"])
-            damping = float(m0["spring_derived"]["damping"])
+            sd = m0["spring_derived"]
+            stiffness = float(sd["stiffness"])
+            damping = float(sd["damping"])
+            zeta_val = float(sd.get("zeta", sd.get("swiftui_damping_fraction", 0.0)))
+            omega_val = float(sd.get("omega", math.sqrt(max(0.0, stiffness))))
+            has_spring_fit = True
         elif m0["name"] == "cubic_bezier":
             mp = m0["params"]
-            bezier = [mp.get("x1", 0.25), mp.get("y1", 0.1), mp.get("x2", 0.25), mp.get("y2", 1.0)]
+            bezier = [
+                _round(mp.get("x1", 0.25), 3),
+                _round(mp.get("y1", 0.1), 3),
+                _round(mp.get("x2", 0.25), 3),
+                _round(mp.get("y2", 1.0), 3),
+            ]
+            has_bezier_fit = True
+
+    render_mode = "dom" if is_dom_motion else "webgl2"
+    strategy_primary = "dom-motion" if is_dom_motion else "webgl-shader"
+
+    # Estimate reconstruction confidence & limitations honestly.
+    limitations: List[str] = []
+    if is_dom_motion:
+        if r2_val is not None and r2_val >= 0.92 and trajectories:
+            confidence = 0.9
+            rationale = f"Detected {len(trajectories)} tracked foreground object(s) on clean stage with {top_model} fit (R2={r2_val}, RMSE={rmse_px_val}px)."
+        elif trajectories:
+            confidence = 0.72
+            rationale = f"Detected {len(trajectories)} tracked foreground object(s) with sampled keyframe trajectories."
+            limitations.append("Motion may combine multiple impulses or easing curves; keyframe fallback emitted.")
+        else:
+            confidence = 0.5
+            rationale = "Video shows non-shader UI motion without a strong single-object track."
+            limitations.append("Weak foreground separation; agent refinement recommended for complex DOM layout/text.")
+    elif archetype == "liquid-glass":
+        has_warp = bool(material["glass"]["lens_warp_detected"])
+        confidence = 0.88 if has_warp else 0.72
+        rationale = (
+            f"Measured radial lens warp (radial={_round(radial, 3)}, bevelExp={material['glass']['bevel_exponent']}) "
+            f"and chromatic dispersion ({disp_px}px)."
+        )
+        if not has_warp:
+            limitations.append("No reference unwarped frame available for direct lens warp inversion.")
+    elif archetype == "liquid-metal":
+        has_fft = bool(fft0 and abs(flow_hz) > 0.05)
+        confidence = 0.9 if has_fft else 0.76
+        rationale = (
+            f"Measured high-contrast chrome bands (contrast={material['metal']['contrast_p95_p5']}, "
+            f"pitch={fft0['pitch_px'] if fft0 else 'n/a'}px, flow={flow_hz}Hz)."
+        )
+    else:
+        confidence = 0.7
+        rationale = f"Optical flow and color statistics indicate {archetype} shader surface."
+        limitations.append("Video-only shader surface; run autotune.mjs to refine optical parameters.")
 
     clean_stem = "".join(w.capitalize() for w in source.stem.replace("-", "_").split("_") if w) or "VideoComponent"
     if clean_stem[0].isdigit():
         clean_stem = "U" + clean_stem
 
+    # Measured palette only — NEVER pad with fake neon colors.
+    measured_palette = list(material.get("palette") or [])
+    accent_color = primary_traj["color"] if primary_traj else (measured_palette[-1] if measured_palette else "#38bdf8")
+    bg_is_dark = hex_luma(bg_hex) < 128.0
+    text_color = "#f8fafc" if bg_is_dark else "#0f172a"
+    muted_text_color = "#94a3b8" if bg_is_dark else "#475569"
+
+    optics_doc: Dict[str, Any] = {
+        "renderMode": render_mode,
+        "refraction": 0.0 if is_dom_motion else _round(max(0.015, min(0.18, radial * 0.25 if radial > 0.01 else 0.045)), 4),
+        "dispersion": 0.0 if is_dom_motion else _round(max(0.04, min(0.45, disp_px / 8.0 if disp_px > 0.2 else 0.16)), 4),
+        "bevelExponent": 1.0 if is_dom_motion else float(material["glass"].get("bevel_exponent", 1.6)),
+        "fresnelPower": 1.0 if is_dom_motion else 3.0,
+        "rimIntensity": 0.0 if is_dom_motion else _round(max(0.2, min(1.2, float(material["glass"]["rim_specular_ratio"]) * 0.25)), 3),
+        "tint": [1.0, 1.0, 1.0] if is_dom_motion else [0.94, 0.96, 1.0],
+        "metalness": 0.0 if is_dom_motion else (1.0 if archetype == "liquid-metal" else 0.2),
+        "iridescence": 0.0 if is_dom_motion else _round(min(0.9, irid_score * 2.4) if irid_score >= 0.15 else 0.0, 3),
+        "rippleScale": 0.0 if is_dom_motion else ripple_scale,
+        "speed": 0.0 if is_dom_motion else speed,
+        "darkHorizon": 0.0 if is_dom_motion else _round(min(0.95, max(0.4, float(material["metal"]["dark_band_fraction"]) * 2.8 + 0.35)), 3),
+        "keyAngle": float(material["metal"].get("key_angle_rad", 0.72)),
+        "keySharpness": 7.5,
+        "contrast": _round(max(0.7, min(1.8, float(material["metal"]["contrast_p95_p5"]) / 180.0)), 3) if not is_dom_motion else 1.0,
+        "bloom": 0.0 if is_dom_motion else 0.22,
+        "grain": 0.0 if is_dom_motion else 0.03,
+        "glitter": 0.0 if is_dom_motion else 0.35,
+        "curl": _round(max(0.5, min(3.0, float((layers.get("optical_flow") or {}).get("curl_mean", 0.4)) * 2.5 + 0.8)), 3) if not is_dom_motion else 0.0,
+        "viscosity": 3.5 if archetype == "fluid-sim" else 0.0,
+        "palette": measured_palette,
+        "svgDisplacementScale": 0.0 if is_dom_motion else _round(max(12.0, min(60.0, radial * 180.0 if radial > 0.01 else 28.0)), 1),
+    }
+
+    tilt_deg = _round(min(18.0, float((layers.get("optical_flow") or {}).get("tilt_score", 0.0)) * 12.0 + 6.0), 1) if not is_dom_motion else 0.0
+
+    # Build structure.nodes from detected foreground trajectories.
+    structure_nodes: List[Dict[str, Any]] = []
+    for tr in trajectories:
+        structure_nodes.append(
+            {
+                "id": tr["id"],
+                "tag": "div",
+                "role": None,
+                "text": "",
+                "rect": {
+                    "x": tr["startX"],
+                    "y": tr["startY"],
+                    "w": tr["width"],
+                    "h": tr["height"],
+                },
+                "styles": {
+                    "position": "absolute",
+                    "backgroundColor": tr["color"],
+                    "borderRadius": f"{tr['borderRadius']}px",
+                    "width": f"{tr['width']}px",
+                    "height": f"{tr['height']}px",
+                },
+            }
+        )
+
+    provenance: Dict[str, str] = {
+        "source.fps": "measured",
+        "source.frameCount": "measured",
+        "source.durationSec": "measured",
+        "geometry.stageWidth": "measured",
+        "geometry.stageHeight": "measured",
+        "geometry.width": geom_prov,
+        "geometry.height": geom_prov,
+        "geometry.radius": "measured" if (has_distinct_foreground and (primary_traj or contour)) else "default",
+        "geometry.squircleN": "measured" if contour else "default",
+        "optics.palette": "measured" if measured_palette else "default",
+        "optics.refraction": "measured" if material["glass"]["lens_warp_detected"] else "default",
+        "optics.dispersion": "measured" if disp_px > 0.2 else "default",
+        "optics.bevelExponent": "measured" if (warp and warp.get("best")) else "default",
+        "optics.rippleScale": "measured" if fft0 else "default",
+        "optics.speed": "measured" if abs(flow_hz) > 0.05 else "default",
+        "optics.contrast": "measured",
+        "kinematics.motionType": "measured" if best else "default",
+        "kinematics.stiffness": "measured" if has_spring_fit else "default",
+        "kinematics.damping": "measured" if has_spring_fit else "default",
+        "kinematics.bezier": "measured" if has_bezier_fit else "default",
+        "kinematics.durationS": "measured",
+        "kinematics.loop": "inferred",
+        "kinematics.trajectories": "measured" if trajectories else "default",
+        "domSlots.background": "measured",
+        "domSlots.accentColor": "measured" if primary_traj else "inferred",
+    }
+
     return {
-        "version": "2.0",
+        "version": "3.0",
         "name": clean_stem,
-        "source": {"kind": "video", "ref": str(source), "selector": None},
+        "source": {
+            "kind": "video",
+            "ref": str(source),
+            "selector": None,
+            "fps": scene.get("fps_est"),
+            "frameCount": scene.get("source_frame_count", len(scene.get("frames", []))),
+            "durationSec": scene.get("duration_s", 0.0),
+        },
+        "strategy": {
+            "primary": strategy_primary,
+            "renderMode": render_mode,
+            "confidence": _round(confidence, 2),
+            "rationale": rationale,
+            "requiresAgentRefinement": bool(confidence < 0.7 or len(limitations) > 0),
+            "limitations": limitations,
+        },
         "archetype": archetype,
+        "provenance": provenance,
         "geometry": {
-            "width": max(32, geom_w),
-            "height": max(32, geom_h),
+            "width": max(8, geom_w),
+            "height": max(8, geom_h),
             "radius": _round(geom_r, 1),
+            "borderRadiusCss": f"{_round(geom_r, 1)}px",
             "squircleN": _round(squircle_n, 2),
             "bevelWidth": _round(min(26.0, min(geom_w, geom_h) * 0.14), 1),
             "aspect": _round(geom_w / max(1, geom_h), 3),
             "metaball": False,
+            "stageWidth": int(rw),
+            "stageHeight": int(rh),
         },
-        "optics": {
-            "renderMode": "dom" if archetype == "kinetic-dom" else "webgl2",
-            "refraction": _round(max(0.015, min(0.18, radial * 0.25 if radial > 0.01 else 0.045)), 4),
-            "dispersion": _round(max(0.04, min(0.45, disp_px / 8.0 if disp_px > 0.2 else 0.16)), 4),
-            "bevelExponent": float(material["glass"].get("bevel_exponent", 1.6)),
-            "fresnelPower": 3.0,
-            "rimIntensity": _round(max(0.2, min(1.2, float(material["glass"]["rim_specular_ratio"]) * 0.25)), 3),
-            "tint": [0.94, 0.96, 1.0],
-            "metalness": 1.0,
-            "iridescence": _round(min(0.9, irid_score * 2.4) if irid_score >= 0.15 else 0.0, 3),
-            "rippleScale": ripple_scale,
-            "speed": speed,
-            "darkHorizon": _round(min(0.95, max(0.4, float(material["metal"]["dark_band_fraction"]) * 2.8 + 0.35)), 3),
-            "keyAngle": float(material["metal"].get("key_angle_rad", 0.72)),
-            "keySharpness": 7.5,
-            "contrast": _round(max(0.7, min(1.8, float(material["metal"]["contrast_p95_p5"]) / 180.0)), 3),
-            "bloom": 0.22,
-            "grain": 0.03,
-            "glitter": 0.35,
-            "curl": _round(max(0.5, min(3.0, float((layers.get("optical_flow") or {}).get("curl_mean", 0.4)) * 2.5 + 0.8)), 3),
-            "viscosity": 3.5,
-            "palette": material["palette"],
-            "svgDisplacementScale": _round(max(12.0, min(60.0, radial * 180.0 if radial > 0.01 else 28.0)), 1),
+        "structure": {
+            "rootTag": "div",
+            "role": None,
+            "ariaLabel": None,
+            "background": bg_hex,
+            "layout": {
+                "display": "block",
+                "flexDirection": "row",
+                "alignItems": "center",
+                "justifyContent": "center",
+                "gap": "0px",
+                "padding": "0px",
+                "gridTemplateColumns": "none",
+                "position": "relative",
+            },
+            "controls": [],
+            "nodes": structure_nodes,
+            "states": {},
+            "svgFilters": [],
         },
+        "optics": optics_doc,
         "kinematics": {
             "motionType": top_model,
             "stiffness": _round(stiffness, 2),
             "damping": _round(damping, 2),
             "mass": 1.0,
+            "zeta": _round(zeta_val, 4) if zeta_val is not None else None,
+            "omega": _round(omega_val, 4) if omega_val is not None else None,
             "bezier": bezier,
             "durationS": _round(duration_s, 3),
+            "r2": _round(r2_val, 4) if r2_val is not None else None,
+            "rmsePx": _round(rmse_px_val, 4) if rmse_px_val is not None else None,
             "flowHz": _round(flow_hz, 3),
-            "pointerReactive": True,
+            "pointerReactive": not is_dom_motion,
             "draggable": False,
-            "tiltDegrees": _round(min(18.0, float((layers.get("optical_flow") or {}).get("tilt_score", 0.0)) * 12.0 + 6.0), 1),
-            "magnetStrength": 0.25,
+            "tiltDegrees": tilt_deg,
+            "magnetStrength": 0.0 if is_dom_motion else 0.25,
+            "loop": bool(is_loop),
             "phases": phases,
+            "trajectories": trajectories,
+            "cssAnimations": [],
         },
         "passes": [
             {
                 "id": "main",
-                "kind": "dom-css" if archetype == "kinetic-dom" else "archetype",
+                "kind": "dom-motion" if is_dom_motion else "archetype",
                 "fragmentFile": None,
                 "vertexFile": None,
                 "inputs": [],
                 "output": "screen",
             }
         ],
-        "uniforms": {
+        "uniforms": {}
+        if is_dom_motion
+        else {
             "uTime": {"binding": "clock", "rate": 1.0},
-            "uPointer": {"binding": "pointer_spring", "stiffness": _round(stiffness, 1), "damping": _round(damping, 1)},
+            "uPointer": {
+                "binding": "pointer_spring",
+                "stiffness": _round(stiffness, 1),
+                "damping": _round(damping, 1),
+            },
         },
         "domSlots": {
             "title": "",
             "subtitle": "",
-            "background": material["palette"][0] if material["palette"] else "#0b1020",
-            "surfaceBg": "rgba(255,255,255,0.08)",
-            "textColor": "#f8fafc",
-            "fontFamily": "Inter, system-ui, sans-serif",
-            "border": "1px solid rgba(255,255,255,0.16)",
-            "boxShadow": "0 18px 50px rgba(0,0,0,0.35)",
-            "elements": [],
+            "background": bg_hex,
+            "surfaceBg": accent_color if is_dom_motion else "rgba(255,255,255,0.08)",
+            "textColor": text_color,
+            "mutedTextColor": muted_text_color,
+            "accentColor": accent_color,
+            "fontFamily": "Inter, system-ui, -apple-system, sans-serif",
+            "fontSize": "14px",
+            "fontWeight": "500",
+            "border": "none" if is_dom_motion else "1px solid rgba(255,255,255,0.16)",
+            "boxShadow": "none" if is_dom_motion else "0 18px 50px rgba(0,0,0,0.35)",
+            "elements": [
+                {
+                    "id": tr["id"],
+                    "label": tr["label"],
+                    "shape": tr["shape"],
+                    "color": tr["color"],
+                    "rect": {"x": tr["startX"], "y": tr["startY"], "w": tr["width"], "h": tr["height"]},
+                }
+                for tr in trajectories
+            ],
         },
-        "props": ["refraction", "dispersion", "bevel", "radius", "tint", "interactive", "children"]
-        if archetype == "liquid-glass"
-        else ["metalness", "iridescence", "speed", "rippleScale", "tint", "interactive", "children"],
-        "autotune": {"ran": False, "lossBefore": None, "lossAfter": None, "evals": 0, "elapsedMs": 0},
+        "props": build_props_for_archetype(
+            archetype,
+            stiffness=stiffness,
+            damping=damping,
+            duration_s=duration_s,
+            loop=is_loop,
+            optics=optics_doc,
+            geom_r=geom_r,
+            tilt_deg=tilt_deg,
+        ),
+        "autotune": {
+            "ran": False,
+            "keptResult": False,
+            "lossBefore": None,
+            "lossAfter": None,
+            "evals": 0,
+            "elapsedMs": 0,
+        },
     }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Analyze a UI component video or GIF for unmake-ui v2.0.")
+    parser = argparse.ArgumentParser(description="Analyze a UI component video or GIF for unmake-ui v3.0.")
     parser.add_argument("source", help="Path to video (.mp4/.mov/.webm) or animated .gif")
     parser.add_argument("--out", default=".uui/video", help="Output directory (default: .uui/video)")
     parser.add_argument("--ir", help="Optional output path for component.ir.json (default: <out>/../component.ir.json)")
     parser.add_argument("--samples", type=int, default=16, help="Key frames to extract (default: 16)")
+    parser.add_argument("--fps", type=float, default=None, help="Optional target analysis FPS override")
+    parser.add_argument(
+        "--max-analysis-frames",
+        type=int,
+        default=240,
+        help="Maximum frames decoded into memory for analysis (default: 240)",
+    )
+    parser.add_argument(
+        "--max-frames",
+        type=int,
+        default=None,
+        help="Alias/cap for --max-analysis-frames",
+    )
+    parser.add_argument(
+        "--analysis-max-dim",
+        type=int,
+        default=960,
+        help="Maximum width/height for decoded analysis frames while keeping native output coords (default: 960)",
+    )
     parser.add_argument("--roi", help="Optional crop x,y,w,h in native display pixels")
     parser.add_argument("--color", help="Optional target RGB triplet r,g,b for color-mask tracking")
     parser.add_argument("--tolerance", type=float, default=35.0, help="RGB Euclidean tolerance for --color")
-    parser.add_argument("--warp-frames", help="Explicit source,target frame indices for lens warp (e.g. 0,10)")
+    parser.add_argument("--warp-frames", help="Explicit source,target frame indices for lens warp (e.g. 0,11)")
     args = parser.parse_args()
 
-    source = Path(args.source).resolve(strict=True)
+    try:
+        if args.samples < 2:
+            raise ValidationError(f"Invalid --samples {args.samples}: must be >= 2.")
+        max_analysis_frames = args.max_analysis_frames
+        if args.max_frames is not None:
+            if args.max_frames < 1:
+                raise ValidationError(f"Invalid --max-frames {args.max_frames}: must be >= 1.")
+            max_analysis_frames = min(max_analysis_frames, args.max_frames)
+        if max_analysis_frames < 1:
+            raise ValidationError(f"Invalid --max-analysis-frames {max_analysis_frames}: must be >= 1.")
+        if args.analysis_max_dim < 32:
+            raise ValidationError(f"Invalid --analysis-max-dim {args.analysis_max_dim}: must be >= 32.")
+        if args.fps is not None and (not math.isfinite(args.fps) or args.fps <= 0 or args.fps > 240):
+            raise ValidationError(f"Invalid --fps {args.fps}: must be in (0, 240].")
+        if not math.isfinite(args.tolerance) or args.tolerance <= 0:
+            raise ValidationError(f"Invalid --tolerance {args.tolerance}: must be > 0.")
+
+        parsed_roi = parse_roi_arg(args.roi) if args.roi is not None else None
+        color_target = parse_color_arg(args.color) if args.color is not None else None
+        parsed_warp_frames = parse_warp_frames_arg(args.warp_frames) if args.warp_frames is not None else None
+
+        source_path = Path(args.source)
+        if not source_path.exists() or not source_path.is_file():
+            raise ValidationError(f"Source file not found: '{args.source}'.")
+        source = source_path.resolve(strict=True)
+
+        scene = probe_media(source)
+        native_w, native_h = scene["width"], scene["height"]
+        orig_n = len(scene["frames"])
+
+        if parsed_roi is not None:
+            rx, ry, rw, rh = parsed_roi
+            if rx + rw > native_w or ry + rh > native_h:
+                raise ValidationError(
+                    f"--roi {rx},{ry},{rw},{rh} exceeds native media bounds {native_w}x{native_h}."
+                )
+        else:
+            rx, ry, rw, rh = 0, 0, native_w, native_h
+
+        if parsed_warp_frames is not None:
+            wsf, wtf = parsed_warp_frames
+            if wsf >= orig_n or wtf >= orig_n:
+                raise ValidationError(
+                    f"--warp-frames {wsf},{wtf} out of bounds for clip with {orig_n} frame(s) (valid: 0..{orig_n - 1})."
+                )
+    except ValidationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     out_dir = Path(args.out)
     ir_path = Path(args.ir) if args.ir else (out_dir.parent / "component.ir.json")
     frames_dir = out_dir / "frames"
@@ -1015,37 +2299,55 @@ def main() -> int:
     frames_dir.mkdir(parents=True, exist_ok=True)
     diag_dir.mkdir(parents=True, exist_ok=True)
 
-    scene = probe_media(source)
-    w, h = scene["width"], scene["height"]
-    raw_frames = decode_all_frames(source, w, h, len(scene["frames"]))
-    if len(raw_frames) < len(scene["frames"]):
-        scene["frames"] = scene["frames"][: len(raw_frames)]
+    raw_frames, kept_meta, dec_w, dec_h = decode_frames_streaming(
+        source=source,
+        native_w=native_w,
+        native_h=native_h,
+        probed_frames=scene["frames"],
+        duration_s=float(scene["duration_s"]),
+        max_analysis_frames=max_analysis_frames,
+        analysis_max_dim=args.analysis_max_dim,
+        target_fps=args.fps,
+    )
     n = len(raw_frames)
     if n == 0:
-        raise RuntimeError("No frames decoded")
+        print("Error: No frames decoded from media.", file=sys.stderr)
+        return 1
 
-    prev = None
+    scene["frames"] = kept_meta
+    scene["analyzed_frame_count"] = n
+    scene["analysis_width"] = dec_w
+    scene["analysis_height"] = dec_h
+    scene["analysis_scale"] = _round(dec_w / max(1, native_w), 4)
+    if kept_meta:
+        scene["duration_s"] = _round(max(float(scene["duration_s"]), float(kept_meta[-1]["t"])), 4)
+
+    # Compute frame-to-frame diffs in float32.
+    prev: Optional[np.ndarray] = None
     for i, arr in enumerate(raw_frames):
-        cur = arr.astype(np.int16)
+        cur = arr.astype(np.float32)
         if prev is not None:
             diff = np.abs(cur - prev).mean(axis=2)
-            pad = np.pad(diff, ((0, (-h) % 16), (0, (-w) % 16)))
+            pad = np.pad(diff, ((0, (-dec_h) % 16), (0, (-dec_w) % 16)))
             tiles = pad.reshape(pad.shape[0] // 16, 16, -1, 16).mean(axis=(1, 3))
             scene["frames"][i]["mean_diff"] = _round(float(diff.mean()), 3)
             scene["frames"][i]["local_diff"] = _round(float(tiles.max()), 3)
         prev = cur
 
-    local_vals = np.array([r["local_diff"] for r in scene["frames"]])
-    mean_vals = np.array([r["mean_diff"] for r in scene["frames"]])
+    local_vals = np.array([r["local_diff"] for r in scene["frames"]], dtype=np.float32)
+    mean_vals = np.array([r["mean_diff"] for r in scene["frames"]], dtype=np.float32)
     events: List[int] = []
     for arr_v in (local_vals, mean_vals):
         peaks = np.flatnonzero((arr_v > 0.5) & (arr_v >= np.r_[0, arr_v[:-1]]) & (arr_v >= np.r_[arr_v[1:], 0]))
-        for idx in sorted(peaks.tolist(), key=lambda j: -arr_v[j])[: args.samples]:
+        for idx in sorted(peaks.tolist(), key=lambda j: -float(arr_v[j]))[: args.samples]:
             if idx not in events:
                 events.append(idx)
     scene["events"] = events[: args.samples]
 
-    picked = set(sample_frame_ids(n, max(4, min(args.samples, n))))
+    # Always include first (0) and last (n-1) frame in saved frames/ samples!
+    picked = set(sample_frame_ids(n, max(2, min(args.samples, n))))
+    picked.add(0)
+    picked.add(n - 1)
     for ev in scene["events"]:
         if len(picked) < max(args.samples, 6):
             picked.add(ev)
@@ -1063,92 +2365,153 @@ def main() -> int:
     save_contact_sheet(thumbs, labels, out_dir / "overview.png")
     save_json(out_dir / "scene.json", scene)
 
-    if args.roi:
-        rx, ry, rw, rh = [int(v.strip()) for v in args.roi.split(",")]
-    else:
-        rx, ry, rw, rh = 0, 0, w, h
-    crops = [f[ry : ry + rh, rx : rx + rw] for f in raw_frames]
-    grays = [np.asarray(Image.fromarray(c).convert("L"), dtype=float) for c in crops]
+    # Map native ROI to decoded analysis grid.
+    dec_sx = native_w / max(1, dec_w)
+    dec_sy = native_h / max(1, dec_h)
+    arx = max(0, min(dec_w - 1, int(round(rx / dec_sx))))
+    ary = max(0, min(dec_h - 1, int(round(ry / dec_sy))))
+    arw = max(8, min(dec_w - arx, int(round(rw / dec_sx))))
+    arh = max(8, min(dec_h - ary, int(round(rh / dec_sy))))
+    roi_sx = rw / max(1, arw)
+    roi_sy = rh / max(1, arh)
 
-    # 4-Layer Decomposition: clean temporal median background + variance map.
+    crops = [f[ary : ary + arh, arx : arx + arw] for f in raw_frames]
+    grays = [rgb_to_gray_f32(c) for c in crops]
+
+    # Ghost-resistant clean background + variance map.
     sample_idx = sample_frame_ids(n, min(24, n))
-    median_rgb = np.median(np.stack([crops[i] for i in sample_idx], axis=0), axis=0)
-    Image.fromarray(np.clip(median_rgb, 0, 255).astype(np.uint8)).save(diag_dir / "clean_bg.png")
-    var_map = np.std(np.stack([crops[i].astype(float) for i in sample_idx], axis=0), axis=0).mean(axis=2)
+    clean_bg, var_map, has_uniform_border, border_rgb = build_clean_background(crops, sample_idx)
+    Image.fromarray(np.clip(clean_bg, 0, 255).astype(np.uint8)).save(diag_dir / "clean_bg.png")
     save_heatmap(var_map, diag_dir / "variance.png")
+    bg_hex = rgb_to_hex(border_rgb if has_uniform_border else np.median(clean_bg.reshape(-1, 3), axis=0))
 
-    color_target = np.array([float(v.strip()) for v in args.color.split(",")]) if args.color else None
     mid_idx = min(n - 1, max(0, n // 2))
-    fft_peaks = fft_spectrum(grays[mid_idx])
+    fft_peaks = fft_spectrum(grays[mid_idx], roi_sx=roi_sx, roi_sy=roi_sy)
     carrier = None
     if fft_peaks:
         p0 = fft_peaks[0]
-        xx = np.arange(rw) + 0.5
-        yy = np.arange(rh) + 0.5
-        carrier = np.exp(-2j * np.pi * (p0["fx"] * xx + p0["fy"] * yy[:, None]))
+        xx = np.arange(arw, dtype=np.float64) + 0.5
+        yy = np.arange(arh, dtype=np.float64) + 0.5
+        carrier = np.exp(-2j * np.pi * (p0["fx_grid"] * xx + p0["fy_grid"] * yy[:, None]))
 
-    tracks: List[Dict[str, Any]] = []
+    tracks_rows: List[Dict[str, Any]] = []
     xt_rows = []
-    prev_gray = None
-    multi_objects_peak: List[Dict[str, Any]] = []
-    best_mask_for_contour = None
+    prev_gray: Optional[np.ndarray] = None
+    frame_detections: List[Tuple[int, float, List[Dict[str, Any]]]] = []
+    fg_fractions: List[float] = []
+    fg_seps: List[float] = []
+    best_mask_for_contour: Optional[np.ndarray] = None
     best_mask_area = 0
+    best_mask_idx = mid_idx
+    opt_fg_mask: Optional[np.ndarray] = None
 
     for i, (crop, gray) in enumerate(zip(crops, grays)):
         t_val = scene["frames"][i]["t"]
+        crop_f32 = crop.astype(np.float32)
         row: Dict[str, Any] = {"id": i, "t": t_val, "luma": _round(float(gray.mean()), 3)}
-        xt_rows.append(gray[rh // 2, :])
+        xt_rows.append(gray[arh // 2, :])
+
         if prev_gray is not None:
             dx, dy, prms = phase_corr_shift(prev_gray, gray)
-            row["shift_dx"] = dx
-            row["shift_dy"] = dy
+            row["shift_dx"] = int(round(dx * roi_sx))
+            row["shift_dy"] = int(round(dy * roi_sy))
             row["peak_rms"] = _round(prms, 2)
+
         if carrier is not None:
-            coeff = complex(np.mean((gray - gray.mean()) * carrier))
+            coeff = complex(np.mean((gray.astype(np.float64) - float(gray.mean())) * carrier))
             row["phase"] = _round(float(np.angle(coeff)), 5)
             row["amplitude"] = _round(float(2.0 * abs(coeff)), 4)
-        if color_target is not None:
-            mask = np.sum((crop.astype(float) - color_target) ** 2, axis=2) <= (args.tolerance**2)
-        else:
-            diff_bg = np.linalg.norm(crop.astype(float) - median_rgb, axis=2)
-            thresh = max(14.0, float(np.percentile(diff_bg, 88)))
-            mask = diff_bg > thresh
-        yy, xx = np.where(mask)
-        if len(xx) >= 4:
-            row["cx"] = _round(rx + float(xx.mean()) + 0.5, 2)
-            row["cy"] = _round(ry + float(yy.mean()) + 0.5, 2)
-            row["bbox_w"] = int(np.ptp(xx)) + 1
-            row["bbox_h"] = int(np.ptp(yy)) + 1
-            row["pixels"] = int(len(xx))
-            if len(xx) > best_mask_area:
-                best_mask_area = len(xx)
+
+        mask, diff_bg, sep = segment_foreground(
+            crop_f32,
+            clean_bg,
+            color_target=color_target,
+            tolerance=args.tolerance,
+        )
+        fg_area = int(mask.sum())
+        fg_frac = fg_area / float(max(1, mask.size))
+        fg_fractions.append(fg_frac)
+        fg_seps.append(sep)
+
+        dets = detect_frame_objects(mask, crop_f32, diff_bg, roi_sx=roi_sx, roi_sy=roi_sy, max_k=8)
+        frame_detections.append((i, t_val, dets))
+
+        if fg_area >= 4:
+            yy, xx = np.where(mask)
+            row["cx"] = _round(rx + (float(xx.mean()) + 0.5) * roi_sx, 2)
+            row["cy"] = _round(ry + (float(yy.mean()) + 0.5) * roi_sy, 2)
+            row["bbox_w"] = max(1, int(round((float(np.ptp(xx)) + 1.0) * roi_sx)))
+            row["bbox_h"] = max(1, int(round((float(np.ptp(yy)) + 1.0) * roi_sy)))
+            row["pixels"] = int(round(fg_area * roi_sx * roi_sy))
+            if fg_area > best_mask_area:
+                best_mask_area = fg_area
                 best_mask_for_contour = mask.copy()
-                # Connected-component multi-object count on peak mask.
-                lbl, num_comp = ndimage.label(mask)
-                objs = []
-                for cid in range(1, min(num_comp + 1, 16)):
-                    oy, ox = np.where(lbl == cid)
-                    if len(ox) >= 16:
-                        objs.append({
-                            "id": len(objs) + 1,
-                            "cx": _round(rx + float(ox.mean()), 1),
-                            "cy": _round(ry + float(oy.mean()), 1),
-                            "w": int(np.ptp(ox)) + 1,
-                            "h": int(np.ptp(oy)) + 1,
-                            "area": int(len(ox)),
-                        })
-                objs.sort(key=lambda o: -o["area"])
-                multi_objects_peak = objs[:6]
-        tracks.append(row)
+                best_mask_idx = i
+
+        tracks_rows.append(row)
         prev_gray = gray
 
     Image.fromarray(np.clip(np.asarray(xt_rows), 0, 255).astype(np.uint8)).save(diag_dir / "xt.png")
 
+    # Multi-object tracking via linear_sum_assignment.
+    raw_tracks = track_objects_across_frames(frame_detections, stage_w=float(rw), stage_h=float(rh))
+    trajectories = finalize_trajectories(raw_tracks, max_keyframes=32)
+
+    # Determine whether clip has a distinct foreground component vs a full-frame surface.
+    med_fg_frac = float(np.median(fg_fractions)) if fg_fractions else 0.0
+    med_sep = float(np.median(fg_seps)) if fg_seps else 0.0
+    primary_coverage = 0.0
+    if raw_tracks and fg_fractions:
+        primary_med_area = float(np.median([o["area"] for o in raw_tracks[0]["obs"]]))
+        med_total_fg_area = max(1.0, med_fg_frac * float(arw * arh))
+        primary_coverage = primary_med_area / med_total_fg_area
+    has_distinct_foreground = bool(
+        (color_target is not None and med_fg_frac > 0.001)
+        or (has_uniform_border and 0.0015 <= med_fg_frac <= 0.80 and len(trajectories) >= 1)
+        or (
+            med_sep >= 0.65
+            and 0.01 <= med_fg_frac <= 0.60
+            and len(trajectories) >= 1
+            and primary_coverage >= 0.60
+        )
+    )
+    if not has_distinct_foreground:
+        trajectories = []
+
+    # Compact objects list for layers.json / motion.json backwards compatibility.
+    multi_objects_peak: List[Dict[str, Any]] = [
+        {
+            "id": idx + 1,
+            "track_id": tr["id"],
+            "label": tr["label"],
+            "shape": tr["shape"],
+            "color": tr["color"],
+            "cx": _round(rx + tr["startX"] + tr["width"] * 0.5, 1),
+            "cy": _round(ry + tr["startY"] + tr["height"] * 0.5, 1),
+            "w": int(round(tr["width"])),
+            "h": int(round(tr["height"])),
+            "borderRadius": tr["borderRadius"],
+            "area": int(round(tr["width"] * tr["height"])),
+        }
+        for idx, tr in enumerate(trajectories)
+    ]
+
+    # When a distinct tracked object exists, populate primary track channels cleanly for curve fitting.
+    if has_distinct_foreground and raw_tracks:
+        primary_obs_by_frame = {o["frame"]: o for o in raw_tracks[0]["obs"]}
+        for row in tracks_rows:
+            o = primary_obs_by_frame.get(row["id"])
+            if o is not None:
+                row["cx"] = _round(rx + o["cx"], 2)
+                row["cy"] = _round(ry + o["cy"], 2)
+                row["bbox_w"] = max(1, int(round(o["w"])))
+                row["bbox_h"] = max(1, int(round(o["h"])))
+
     phase_fit = None
     if carrier is not None and n >= 5:
-        phases_arr = np.unwrap([r["phase"] for r in tracks])
-        amps = np.array([r["amplitude"] for r in tracks])
-        times_arr = np.array([r["t"] for r in tracks])
+        phases_arr = np.unwrap([r["phase"] for r in tracks_rows])
+        amps = np.array([r["amplitude"] for r in tracks_rows], dtype=np.float64)
+        times_arr = np.array([r["t"] for r in tracks_rows], dtype=np.float64)
         if float(amps.min()) > 1.5 and float(times_arr[-1] - times_arr[0]) > 0:
             slope, offset = np.polyfit(times_arr, phases_arr, 1, w=amps)
             err = phases_arr - (slope * times_arr + offset)
@@ -1158,29 +2521,104 @@ def main() -> int:
                 "rms_rad": _round(float(np.sqrt(np.mean(err**2))), 4),
             }
 
-    motion_phases = segment_motion_phases([r["t"] for r in scene["frames"]], [r["mean_diff"] for r in scene["frames"]])
+    motion_phases = segment_motion_phases(
+        [r["t"] for r in scene["frames"]],
+        [r["mean_diff"] for r in scene["frames"]],
+    )
 
-    # Dense Pyramid Lucas-Kanade Optical Flow on peak active transition pair.
     flow_report = None
     if n >= 2:
         peak_step = int(np.argmax(mean_vals[1:])) + 1 if n > 2 else 1
-        flow_report = pyramid_lucas_kanade(grays[max(0, peak_step - 1)], grays[peak_step])
+        flow_report = pyramid_lucas_kanade(
+            grays[max(0, peak_step - 1)],
+            grays[peak_step],
+            roi_sx=roi_sx,
+            roi_sy=roi_sy,
+        )
 
-    # Squircle / Rounded-Box SDF contour fit on foreground silhouette (or high-contrast object mask).
     squircle_fit = None
-    if best_mask_for_contour is not None:
-        squircle_fit = fit_squircle_contour(best_mask_for_contour)
+    if best_mask_for_contour is not None and (has_distinct_foreground or med_fg_frac < 0.75):
+        squircle_fit = fit_squircle_contour(best_mask_for_contour, roi_sx=roi_sx, roi_sy=roi_sy)
 
-    # Crisp overlay edge density (detects sharp text/icons inside component).
-    opt_idx = int(np.argmax([float(np.abs(g - grays[0]).mean()) for g in grays])) if n > 1 else 0
-    if opt_idx == 0 and n > 1:
-        opt_idx = mid_idx
+    # Choose optical inspection frame (never pick unwarped frame 0 on multi-frame clips when later frames differ).
+    if has_distinct_foreground and best_mask_for_contour is not None:
+        opt_idx = best_mask_idx
+        opt_fg_mask = best_mask_for_contour
+    else:
+        opt_idx = int(np.argmax([float(np.abs(g - grays[0]).mean()) for g in grays])) if n > 1 else 0
+        if opt_idx == 0 and n > 1:
+            opt_idx = mid_idx
+
+    # Background refraction / lens warp analysis (run before material so warp feeds lens detection & opt_idx).
+    warp_report: Optional[Dict[str, Any]] = None
+    if n >= 2:
+        if parsed_warp_frames is not None:
+            orig_sf, orig_tf = parsed_warp_frames
+            source_ids = [int(m.get("source_id", idx)) for idx, m in enumerate(scene["frames"])]
+            sf = int(np.argmin([abs(sid - orig_sf) for sid in source_ids]))
+            tf = int(np.argmin([abs(sid - orig_tf) for sid in source_ids]))
+            if sf != tf:
+                warp_report = measure_lens_warp(grays[sf], grays[tf], diag_dir, roi_sx=roi_sx, roi_sy=roi_sy)
+                warp_report["source_frame"] = sf
+                warp_report["target_frame"] = tf
+                warp_report["roi"] = [rx, ry, rw, rh]
+                save_json(out_dir / "warp.json", warp_report)
+        else:
+            # Prefer clean_bg or lowest-foreground frame as src if frame 0 already contains foreground.
+            min_fg_idx = int(np.argmin(fg_fractions)) if fg_fractions else 0
+            clean_bg_gray = rgb_to_gray_f32(clean_bg)
+            use_clean_bg_src = bool(
+                has_distinct_foreground
+                and fg_fractions
+                and fg_fractions[0] >= 0.02
+                and fg_fractions[min_fg_idx] >= 0.02
+            )
+            if use_clean_bg_src:
+                diffs = [float(np.abs(g - clean_bg_gray).mean()) for g in grays]
+                tf = int(np.argmax(diffs))
+                if diffs[tf] > 2.0:
+                    warp_report = measure_lens_warp(clean_bg_gray, grays[tf], diag_dir, roi_sx=roi_sx, roi_sy=roi_sy)
+                    warp_report["source_frame"] = "clean_bg"
+                    warp_report["target_frame"] = tf
+                    warp_report["roi"] = [rx, ry, rw, rh]
+                    save_json(out_dir / "warp.json", warp_report)
+            else:
+                sf = (
+                    min_fg_idx
+                    if (
+                        has_distinct_foreground
+                        and fg_fractions
+                        and fg_fractions[0] >= 0.02
+                        and fg_fractions[min_fg_idx] < fg_fractions[0] * 0.5
+                    )
+                    else 0
+                )
+                diffs_from_sf = [float(np.abs(g - grays[sf]).mean()) for g in grays]
+                tf = int(np.argmax(diffs_from_sf))
+                if sf != tf:
+                    warp_report = measure_lens_warp(grays[sf], grays[tf], diag_dir, roi_sx=roi_sx, roi_sy=roi_sy)
+                    warp_report["source_frame"] = sf
+                    warp_report["target_frame"] = tf
+                    warp_report["roi"] = [rx, ry, rw, rh]
+                    save_json(out_dir / "warp.json", warp_report)
+
+    if (
+        warp_report
+        and warp_report.get("best")
+        and isinstance(warp_report.get("target_frame"), int)
+        and abs(warp_report["best"]["params"].get("radial", 0.0)) > 0.015
+        and warp_report.get("after_mae", 999) < warp_report.get("before_mae", 0) * 0.9
+    ):
+        opt_idx = int(warp_report["target_frame"])
+
     g_opt = grays[opt_idx]
     sharp_edges = np.hypot(ndimage.sobel(g_opt, axis=1), ndimage.sobel(g_opt, axis=0))
     overlay_edge_frac = float(np.mean(sharp_edges > 90.0))
 
     layers_report = {
         "clean_bg_file": "diagnostics/clean_bg.png",
+        "background_hex": bg_hex,
+        "has_distinct_foreground": has_distinct_foreground,
         "squircle_fit": squircle_fit,
         "objects": multi_objects_peak,
         "overlay_edge_fraction": _round(overlay_edge_frac, 4),
@@ -1188,29 +2626,10 @@ def main() -> int:
     }
     save_json(out_dir / "layers.json", layers_report)
 
-    cxs = [r["cx"] for r in tracks if "cx" in r]
-    cys = [r["cy"] for r in tracks if "cy" in r]
-    motion_report = {
-        "frames": n,
-        "roi": [rx, ry, rw, rh],
-        "active_range": {"start_t": scene["frames"][0]["t"], "end_t": scene["frames"][-1]["t"]},
-        "centroid_span": {
-            "dx_px": _round(max(cxs) - min(cxs), 2) if len(cxs) >= 2 else 0.0,
-            "dy_px": _round(max(cys) - min(cys), 2) if len(cys) >= 2 else 0.0,
-        },
-        "phases": motion_phases,
-        "objects": multi_objects_peak,
-        "optical_flow": flow_report,
-        "fft_peaks": fft_peaks,
-        "phase_fit": phase_fit,
-        "tracks": tracks,
-    }
-    save_json(out_dir / "motion.json", motion_report)
-
-    # Fit motion curves on tracked channels.
+    # Fit motion curves across cx, cy, bbox_w, bbox_h, and luma.
     fits: Dict[str, Any] = {}
-    for field in ("cx", "cy", "luma"):
-        valid = [(r["t"], r[field]) for r in tracks if field in r]
+    for field in ("cx", "cy", "bbox_w", "bbox_h", "luma"):
+        valid = [(r["t"], r[field]) for r in tracks_rows if field in r]
         if len(valid) >= 8:
             ts, vs = zip(*valid)
             if float(np.ptp(vs)) > 0.5:
@@ -1219,48 +2638,99 @@ def main() -> int:
                 except Exception:
                     pass
 
-    best_overall = None
-    for field in ("cx", "cy", "luma"):
-        if field in fits and fits[field]["models"]:
-            top = fits[field]["models"][0]
-            if best_overall is None or (field in ("cx", "cy") and best_overall["field"] == "luma"):
-                best_overall = {"field": field, "model": top["name"], "rmse": top["rmse"], "params": top["params"]}
+    best_overall = select_best_curve(fits)
     curves_report = {"fits": fits, "best_overall": best_overall}
     save_json(out_dir / "curves.json", curves_report)
 
-    # Background refraction / lens warp analysis.
-    warp_report: Optional[Dict[str, Any]] = None
-    if n >= 2:
-        if args.warp_frames:
-            sf, tf = [int(v.strip()) for v in args.warp_frames.split(",")]
-        else:
-            sf = 0
-            diffs_from_0 = [float(np.abs(g - grays[0]).mean()) for g in grays]
-            tf = int(np.argmax(diffs_from_0))
-        if 0 <= sf < n and 0 <= tf < n and sf != tf:
-            warp_report = measure_lens_warp(grays[sf], grays[tf], diag_dir)
-            warp_report["source_frame"] = sf
-            warp_report["target_frame"] = tf
-            warp_report["roi"] = [rx, ry, rw, rh]
-            save_json(out_dir / "warp.json", warp_report)
+    is_loop = detect_loop(crops, trajectories, phase_fit, best_overall)
 
-    material_report = analyze_optical_material(crops[opt_idx], fft_peaks, phase_fit, warp_report, flow_report)
+    cxs = [r["cx"] for r in tracks_rows if "cx" in r]
+    cys = [r["cy"] for r in tracks_rows if "cy" in r]
+    motion_report = {
+        "frames": n,
+        "roi": [rx, ry, rw, rh],
+        "active_range": {"start_t": scene["frames"][0]["t"], "end_t": scene["frames"][-1]["t"]},
+        "centroid_span": {
+            "dx_px": _round(max(cxs) - min(cxs), 2) if len(cxs) >= 2 else 0.0,
+            "dy_px": _round(max(cys) - min(cys), 2) if len(cys) >= 2 else 0.0,
+        },
+        "loop": is_loop,
+        "phases": motion_phases,
+        "objects": multi_objects_peak,
+        "trajectories": trajectories,
+        "optical_flow": flow_report,
+        "fft_peaks": [{k: v for k, v in p.items() if not k.endswith("_grid")} for p in fft_peaks],
+        "phase_fit": phase_fit,
+        "tracks": tracks_rows,
+    }
+    save_json(out_dir / "motion.json", motion_report)
+
+    material_report = analyze_optical_material(
+        crops[opt_idx],
+        fft_peaks=fft_peaks,
+        phase_fit=phase_fit,
+        warp_report=warp_report,
+        flow_report=flow_report,
+        fg_mask=opt_fg_mask,
+        has_distinct_foreground=has_distinct_foreground,
+        roi_sx=roi_sx,
+        roi_sy=roi_sy,
+    )
+    # Strip internal _grid keys from saved material.json FFT peaks.
+    material_report["metal"]["dominant_fft_peaks"] = [
+        {k: v for k, v in p.items() if not k.endswith("_grid")}
+        for p in material_report["metal"]["dominant_fft_peaks"]
+    ]
     save_json(out_dir / "material.json", material_report)
 
-    ir_doc = build_video_ir(source, rw, rh, material_report, curves_report, warp_report, layers_report, motion_phases)
+    ir_doc = build_video_ir(
+        source=source,
+        scene=scene,
+        rw=rw,
+        rh=rh,
+        bg_hex=bg_hex,
+        material=material_report,
+        curves=curves_report,
+        warp=warp_report,
+        layers=layers_report,
+        phases=motion_phases,
+        trajectories=trajectories,
+        has_distinct_foreground=has_distinct_foreground,
+        is_loop=is_loop,
+    )
     save_json(ir_path, ir_doc)
 
-    print(f"Saved video/GIF artifacts to {out_dir}/ and IR to {ir_path}")
-    print(f"- Clip: {w}x{h}, {n} frames, {scene['duration_s']}s | key events: {scene['events'][:6]} | phases: {len(motion_phases)}")
-    print(f"- Material hint: {material_report['material_hint']} | Archetype: {ir_doc['archetype']} | Palette: {','.join(material_report['palette'])}")
+    print(f"Saved video/GIF artifacts to {out_dir}/ and IR v3.0 to {ir_path}")
+    print(
+        f"- Clip: {native_w}x{native_h} (analyzed {dec_w}x{dec_h}), {n}/{orig_n} frames, "
+        f"{scene['duration_s']}s | key events: {scene['events'][:6]} | phases: {len(motion_phases)} | loop={is_loop}"
+    )
+    print(
+        f"- Material hint: {material_report['material_hint']} | Strategy: {ir_doc['strategy']['primary']} "
+        f"({ir_doc['strategy']['renderMode']}) | Archetype: {ir_doc['archetype']} | Palette: {','.join(material_report['palette'])}"
+    )
+    if trajectories:
+        print(f"- Tracked objects: {len(trajectories)} (primary: {trajectories[0]['label']} {trajectories[0]['width']}x{trajectories[0]['height']} {trajectories[0]['color']}, {len(trajectories[0]['keyframes'])} keyframes)")
     if squircle_fit:
-        print(f"- Contour fit: {squircle_fit['width']}x{squircle_fit['height']} r={squircle_fit['radius']} squircleN={squircle_fit['squircle_n']} (rmse={squircle_fit['contour_rmse_px']}px)")
+        print(
+            f"- Contour fit: {squircle_fit['width']}x{squircle_fit['height']} r={squircle_fit['radius']} "
+            f"squircleN={squircle_fit['squircle_n']} (rmse={squircle_fit['contour_rmse_px']}px)"
+        )
     if flow_report:
-        print(f"- Optical flow: meanSpeed={flow_report['mean_speed_px']}px, curl={flow_report['curl_mean']}, tilt={flow_report['tilt_score']}")
+        print(
+            f"- Optical flow: meanSpeed={flow_report['mean_speed_px']}px, "
+            f"curl={flow_report['curl_mean']}, tilt={flow_report['tilt_score']}"
+        )
     if best_overall:
-        print(f"- Top motion curve: {best_overall['field']} -> {best_overall['model']} (RMSE={best_overall['rmse']})")
+        print(
+            f"- Top motion curve: {best_overall['field']} -> {best_overall['model']} "
+            f"(R2={best_overall.get('r2')}, RMSE={best_overall['rmse']})"
+        )
     if warp_report and warp_report.get("best"):
-        print(f"- Lens warp: matches={warp_report['matches']}, radial={warp_report['best']['params'].get('radial', 0)}, bevelExp={warp_report.get('bevel_exponent')}, MAE {warp_report.get('before_mae')} -> {warp_report.get('after_mae')}")
+        print(
+            f"- Lens warp: matches={warp_report['matches']}, radial={warp_report['best']['params'].get('radial', 0)}, "
+            f"bevelExp={warp_report.get('bevel_exponent')}, MAE {warp_report.get('before_mae')} -> {warp_report.get('after_mae')}"
+        )
     print("Next: node autotune.mjs && node inspect.mjs ir | motion | curves | material | warp")
     return 0
 

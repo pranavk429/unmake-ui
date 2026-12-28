@@ -1,40 +1,45 @@
 #!/usr/bin/env node
-// Live URL Component Extractor, GPU Render-Pass DAG, WebGPU, Uniform Causality Tracer,
-// GLSL De-bloater, SVG/CDP Forensics & Auto-IR Builder for unmake-ui v2.0 (by Pranav / @pranavk429).
-import { createHash } from 'node:crypto';
+// Live URL Component Extractor, Target-Scoped GPU Render-Pass DAG, WebGPU, Uniform Causality Tracer,
+// GLSL De-bloater, SVG/CDP Forensics, State Capture & Auto-IR v3.0 Builder for unmake-ui v3.0
+// (by Pranav / @pranavk429).
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
+import sharp from 'sharp';
 import { launchBrowser } from './lib/browser.mjs';
-import { fail, parseHttpUrl, parseSize, round, sleep, slugify, writeJson } from './lib/common.mjs';
+import { assertSafeUrl, fail, parseSize, round, sleep, slugify, writeJson } from './lib/common.mjs';
 import { debloatGlsl } from './lib/glsl-debloat.mjs';
 import { buildIrFromUrl } from './lib/ir.mjs';
 import {
   browserExtractComponentBlueprint,
+  browserResolveAndScrollRoot,
   classifyUrlMaterial,
   extractComponentTokens,
 } from './lib/style-utils.mjs';
 
 const HELP = `Usage: node capture-url.mjs <url> [options]
 
-Isolates a UI component from a live public URL and writes compact, structured artifacts to .uui/url/
-plus a unified .uui/component.ir.json draft:
-  - Visual crops (component.png, context.png)
-  - Computed style/layout blueprint (blueprint.json) & design tokens + @keyframes/@property (tokens.json)
-  - Live WebGL1/2 Render-Pass DAG, FBO topology, small static textures, WebGPU WGSL shaders
+Isolates a UI component from a live URL and writes compact, structured artifacts to .uui/url/
+plus a canonical .uui/component.ir.json v3.0 draft:
+  - Visual crops (component.png, context.png, plus hover/focus/press/selected state PNGs)
+  - Computed style/layout blueprint, semantic DOM tree, pseudo-elements, controls & states (blueprint.json)
+  - Design tokens + recursive @keyframes/@property/CSS variables (tokens.json)
+  - Target-scoped WebGL1/2 Render-Pass DAG, FBO topology, static textures, WebGPU WGSL shaders
   - GLSL de-bloated clean shaders (shaders/*.clean.glsl) & Uniform Causality Table
-  - SVG <filter> chains (svg-filters/*.svg) & CDP event-listener slices (handlers/*.js)
-  - Hover, press, 5-point pointer-sweep, drag, widget & WAAPI keyframe probes (probe.json)
+  - Target-scoped SVG <filter> chains (svg-filters/*.svg) & CDP event-listener slices (handlers/*.js)
+  - Passive WAAPI animations, idle baseline, hover/focus/press/sweep/drag & control probes (probe.json)
 
 Options:
-  --selector <css>     CSS selector for the target component (auto-detects if omitted)
+  --selector <css>     CSS selector for the target component (auto-detects if omitted; fails if no match)
   --out <dir>          Output directory (default: .uui/url)
   --ir <path>          Output path for component IR (default: <out>/../component.ir.json)
   --viewport <WxH>     Viewport size (default: 1440x900)
   --theme <light|dark> Emulate color scheme
   --wait <ms>          Wait after load for shaders/animations to settle (default: 1200)
   --padding <px>       Padding around component for context.png (default: 48)
-  --no-interact        Skip hover/press/sweep/drag/widget probing
+  --allow-local        Allow localhost / private network URLs (blocked by default for SSRF safety)
+  --no-interact        Skip active hover/focus/press/sweep/drag/widget probing (still captures passive WAAPI)
+  --passive            Alias for --no-interact
   -h, --help           Show this help
 `;
 
@@ -48,7 +53,9 @@ const { values, positionals } = parseArgs({
     theme: { type: 'string' },
     wait: { type: 'string', default: '1200' },
     padding: { type: 'string', default: '48' },
+    'allow-local': { type: 'boolean', default: false },
     'no-interact': { type: 'boolean', default: false },
+    passive: { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h', default: false },
   },
 });
@@ -58,32 +65,106 @@ if (values.help || positionals.length === 0) {
   process.exit(values.help ? 0 : 1);
 }
 
-const target = parseHttpUrl(positionals[0], 'Target URL');
+let target;
+try {
+  target = await assertSafeUrl(positionals[0], { allowLocal: values['allow-local'] });
+} catch (err) {
+  fail(err.message);
+}
+
 const viewport = parseSize(values.viewport, '--viewport');
 if (values.theme && !['light', 'dark'].includes(values.theme)) {
   fail('--theme must be light or dark');
 }
-const waitMs = Math.min(15000, Math.max(150, Number(values.wait) || 1200));
-const contextPadding = Math.min(240, Math.max(0, Number(values.padding) || 48));
+
+const parseNonNegNum = (raw, fallback) => {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+const waitMs = Math.min(15000, Math.max(0, parseNonNegNum(values.wait, 1200)));
+const contextPadding = Math.min(240, Math.max(0, parseNonNegNum(values.padding, 48)));
+const isPassive = Boolean(values['no-interact'] || values.passive);
 const outDir = values.out;
 const irOutPath = values.ir || join(dirname(outDir), 'component.ir.json');
 
-/** Pre-load WebGL1/2 Render-Pass DAG + Uniform Snapshot + Texture + WebGPU forensics hook. */
+/** Computes normalized mean absolute RGB diff (0..1) and changed-pixel fraction between two PNG buffers. */
+async function comparePngBuffers(bufA, bufB) {
+  if (!bufA || !bufB) return { meanAbsDiff: 0, changedPixelRatio: 0 };
+  if (bufA.equals(bufB)) return { meanAbsDiff: 0, changedPixelRatio: 0 };
+  try {
+    const a = await sharp(bufA).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const b = await sharp(bufB)
+      .resize(a.info.width, a.info.height, { fit: 'fill' })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const da = a.data;
+    const db = b.data;
+    const pixelCount = a.info.width * a.info.height;
+    if (pixelCount <= 0) return { meanAbsDiff: 0, changedPixelRatio: 0 };
+    let sumAbs = 0;
+    let changed = 0;
+    for (let i = 0; i < da.length; i += 4) {
+      const dr = Math.abs(da[i] - db[i]);
+      const dg = Math.abs(da[i + 1] - db[i + 1]);
+      const dblue = Math.abs(da[i + 2] - db[i + 2]);
+      const avg = (dr + dg + dblue) / 3;
+      sumAbs += avg;
+      if (avg > 6) changed += 1;
+    }
+    return {
+      meanAbsDiff: sumAbs / (pixelCount * 255),
+      changedPixelRatio: changed / pixelCount,
+    };
+  } catch {
+    return { meanAbsDiff: 0, changedPixelRatio: 0 };
+  }
+}
+
+/** Extracts 2D translation (tx, ty) in px from a computed CSS matrix(...) or matrix3d(...) transform string. */
+function parseTransformTranslation(transformStr) {
+  if (!transformStr || transformStr === 'none') return { tx: 0, ty: 0 };
+  const m3d = /^matrix3d\(([^)]+)\)$/.exec(transformStr.trim());
+  if (m3d) {
+    const vals = m3d[1].split(',').map((s) => Number(s.trim()));
+    if (vals.length === 16 && Number.isFinite(vals[12]) && Number.isFinite(vals[13])) {
+      return { tx: vals[12], ty: vals[13] };
+    }
+  }
+  const m2d = /^matrix\(([^)]+)\)$/.exec(transformStr.trim());
+  if (m2d) {
+    const vals = m2d[1].split(',').map((s) => Number(s.trim()));
+    if (vals.length === 6 && Number.isFinite(vals[4]) && Number.isFinite(vals[5])) {
+      return { tx: vals[4], ty: vals[5] };
+    }
+  }
+  return { tx: 0, ty: 0 };
+}
+
+/** Pre-load target-scoped WebGL1/2 Render-Pass DAG + Uniform Snapshot + Texture + WebGPU forensics hook. */
 function installGpuHook() {
   if (window.__uuiForensics) return;
   const shaders = [];
   const webgpuShaders = [];
   const uniforms = new Set();
-  const uniformSamples = {};
+  const uniformSamples = {}; // flat latest values
+  const scopedUniformSamples = {}; // key: "programId:name" -> { programId, canvasId, name, value }
+  const uniformSamplesByCanvas = {}; // key: canvasId -> { name: value }
   const clearColors = [];
   const contexts = [];
   const textures = []; // captured small static dataURLs
+
+  const canvasIds = new WeakMap();
+  const ctxCanvasId = new WeakMap();
   const shaderMeta = new WeakMap();
   const programMeta = new WeakMap();
   const fboMeta = new WeakMap();
   const texMeta = new WeakMap();
-  const uniformLocNames = new WeakMap();
+  const uniformLocMeta = new WeakMap();
 
+  let canvasSeq = 0;
   let programSeq = 0;
   let fboSeq = 0;
   let texSeq = 0;
@@ -93,11 +174,45 @@ function installGpuHook() {
   const bootPasses = [];
   const recordedPasses = [];
 
+  function tagCanvas(canvas) {
+    if (!canvas) return null;
+    let cid = canvasIds.get(canvas);
+    if (!cid) {
+      const existingAttr =
+        typeof canvas.getAttribute === 'function' ? canvas.getAttribute('data-uui-canvas-id') : null;
+      cid = existingAttr || `uui-canvas-${++canvasSeq}`;
+      canvasIds.set(canvas, cid);
+      try {
+        if (typeof canvas.setAttribute === 'function') {
+          canvas.setAttribute('data-uui-canvas-id', cid);
+        }
+      } catch {}
+    }
+    return cid;
+  }
+
+  function getGlCanvasId(gl) {
+    if (!gl) return null;
+    const known = ctxCanvasId.get(gl);
+    if (known) return known;
+    if (gl.canvas) {
+      const cid = tagCanvas(gl.canvas);
+      if (cid) ctxCanvasId.set(gl, cid);
+      return cid;
+    }
+    return null;
+  }
+
   const origGetContext = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function patchedGetContext(type, attrs) {
     const ctx = origGetContext.call(this, type, attrs);
     if (ctx) {
+      const canvasId = tagCanvas(this);
+      try {
+        ctxCanvasId.set(ctx, canvasId);
+      } catch {}
       contexts.push({
+        canvasId,
         type: String(type),
         id: this.id || null,
         className: typeof this.className === 'string' ? this.className : '',
@@ -127,21 +242,32 @@ function installGpuHook() {
     proto.createShader = function patchedCreateShader(type) {
       const sh = origCreateShader.call(this, type);
       if (sh) {
-        const kind = type === this.VERTEX_SHADER ? 'vertex' : type === this.FRAGMENT_SHADER ? 'fragment' : String(type);
-        shaderMeta.set(sh, { api: apiName, kind, index: null });
+        const kind =
+          type === this.VERTEX_SHADER ? 'vertex' : type === this.FRAGMENT_SHADER ? 'fragment' : String(type);
+        shaderMeta.set(sh, { api: apiName, kind, index: null, canvasId: getGlCanvasId(this) });
       }
       return sh;
     };
 
     const origShaderSource = proto.shaderSource;
     proto.shaderSource = function patchedShaderSource(shader, source) {
-      const meta = shaderMeta.get(shader) || { api: apiName, kind: 'unknown', index: null };
+      const canvasId = getGlCanvasId(this);
+      const meta = shaderMeta.get(shader) || { api: apiName, kind: 'unknown', index: null, canvasId };
+      if (!meta.canvasId && canvasId) meta.canvasId = canvasId;
       const text = String(source || '');
       if (text) {
-        let existing = shaders.find((s) => s.source === text);
+        let existing = shaders.find((s) => s.source === text && s.kind === meta.kind);
         if (!existing) {
-          existing = { index: shaders.length + 1, api: meta.api, kind: meta.kind, source: text };
+          existing = {
+            index: shaders.length + 1,
+            api: meta.api,
+            kind: meta.kind,
+            source: text,
+            canvasIds: meta.canvasId ? [meta.canvasId] : [],
+          };
           shaders.push(existing);
+        } else if (meta.canvasId && !existing.canvasIds.includes(meta.canvasId)) {
+          existing.canvasIds.push(meta.canvasId);
         }
         meta.index = existing.index;
         shaderMeta.set(shader, meta);
@@ -152,7 +278,16 @@ function installGpuHook() {
     const origCreateProgram = proto.createProgram;
     proto.createProgram = function patchedCreateProgram() {
       const prog = origCreateProgram.call(this);
-      if (prog) programMeta.set(prog, { id: ++programSeq, vertexIndex: null, fragmentIndex: null });
+      if (prog) {
+        programMeta.set(prog, {
+          id: ++programSeq,
+          canvasId: getGlCanvasId(this),
+          vertexShader: null,
+          fragmentShader: null,
+          vertexIndex: null,
+          fragmentIndex: null,
+        });
+      }
       return prog;
     };
 
@@ -161,11 +296,40 @@ function installGpuHook() {
       const pm = programMeta.get(prog);
       const sm = shaderMeta.get(sh);
       if (pm && sm) {
-        if (sm.kind === 'vertex') pm.vertexIndex = sm.index;
-        if (sm.kind === 'fragment') pm.fragmentIndex = sm.index;
+        if (!pm.canvasId) pm.canvasId = sm.canvasId || getGlCanvasId(this);
+        if (sm.kind === 'vertex') {
+          pm.vertexShader = sh;
+          if (sm.index != null) pm.vertexIndex = sm.index;
+        }
+        if (sm.kind === 'fragment') {
+          pm.fragmentShader = sh;
+          if (sm.index != null) pm.fragmentIndex = sm.index;
+        }
       }
       return origAttachShader.call(this, prog, sh);
     };
+
+    const resolveProgramShaders = (pm, gl) => {
+      if (!pm) return;
+      if (!pm.canvasId && gl) pm.canvasId = getGlCanvasId(gl);
+      if (pm.vertexShader) {
+        const sm = shaderMeta.get(pm.vertexShader);
+        if (sm?.index != null) pm.vertexIndex = sm.index;
+      }
+      if (pm.fragmentShader) {
+        const sm = shaderMeta.get(pm.fragmentShader);
+        if (sm?.index != null) pm.fragmentIndex = sm.index;
+      }
+    };
+
+    const origLinkProgram = proto.linkProgram;
+    if (origLinkProgram) {
+      proto.linkProgram = function patchedLinkProgram(prog) {
+        const pm = programMeta.get(prog);
+        resolveProgramShaders(pm, this);
+        return origLinkProgram.call(this, prog);
+      };
+    }
 
     const origUseProgram = proto.useProgram;
     proto.useProgram = function patchedUseProgram(prog) {
@@ -189,7 +353,15 @@ function installGpuHook() {
     const origCreateTexture = proto.createTexture;
     proto.createTexture = function patchedCreateTex() {
       const tex = origCreateTexture.call(this);
-      if (tex) texMeta.set(tex, { id: `TEX#${++texSeq}`, width: 0, height: 0, isFboAttachment: false });
+      if (tex) {
+        texMeta.set(tex, {
+          id: `TEX#${++texSeq}`,
+          canvasId: getGlCanvasId(this),
+          width: 0,
+          height: 0,
+          isFboAttachment: false,
+        });
+      }
       return tex;
     };
 
@@ -222,33 +394,55 @@ function installGpuHook() {
         const st = getState(this);
         const tex = st.boundTextures[st.activeUnit];
         const tm = tex ? texMeta.get(tex) : null;
+        const canvasId = tm?.canvasId || getGlCanvasId(this);
         if (args.length === 6) {
           const src = args[5];
           const w = src?.naturalWidth || src?.width || 0;
           const h = src?.naturalHeight || src?.height || 0;
-          if (tm) { tm.width = w; tm.height = h; }
-          if (w > 0 && h > 0 && w <= 512 && h <= 512 && textures.length < 6 && !textures.some((t) => t.texId === tm?.id)) {
+          if (tm) {
+            tm.width = w;
+            tm.height = h;
+          }
+          if (
+            w > 0 &&
+            h > 0 &&
+            w <= 512 &&
+            h <= 512 &&
+            textures.length < 6 &&
+            !textures.some((t) => t.texId === tm?.id)
+          ) {
             const c = document.createElement('canvas');
-            c.width = w; c.height = h;
+            c.width = w;
+            c.height = h;
             const ctx2 = c.getContext('2d');
             if (ctx2) {
               if (src instanceof ImageData) ctx2.putImageData(src, 0, 0);
               else ctx2.drawImage(src, 0, 0, w, h);
-              textures.push({ texId: tm?.id || `TEX#${textures.length + 1}`, width: w, height: h, dataUrl: c.toDataURL('image/png') });
+              textures.push({
+                texId: tm?.id || `TEX#${textures.length + 1}`,
+                canvasId,
+                width: w,
+                height: h,
+                dataUrl: c.toDataURL('image/png'),
+              });
             }
           }
         } else if (args.length >= 9) {
-          if (tm) { tm.width = Number(args[3]) || 0; tm.height = Number(args[4]) || 0; }
+          if (tm) {
+            tm.width = Number(args[3]) || 0;
+            tm.height = Number(args[4]) || 0;
+          }
         }
       } catch {}
       return origTexImage2D.apply(this, args);
     };
 
-    const recordDraw = (gl, mode, count, callName) => {
-      if (!recordingPasses && bootPasses.length >= 24) return;
-      if (recordingPasses && recordedPasses.length >= 24) return;
+    const recordDraw = (gl, mode, count, callName, extra = null) => {
+      if (!recordingPasses && bootPasses.length >= 32) return;
+      if (recordingPasses && recordedPasses.length >= 32) return;
       const st = getState(gl);
       const pm = st.program ? programMeta.get(st.program) : null;
+      resolveProgramShaders(pm, gl);
       const fm = st.fbo ? fboMeta.get(st.fbo) : null;
       const boundIds = Object.entries(st.boundTextures)
         .filter(([, t]) => Boolean(t))
@@ -258,27 +452,63 @@ function installGpuHook() {
         call: callName,
         mode,
         count,
+        canvasId: pm?.canvasId || getGlCanvasId(gl),
         programId: pm?.id || null,
         vertexIndex: pm?.vertexIndex || null,
         fragmentIndex: pm?.fragmentIndex || null,
         target: fm ? fm.id : 'screen',
         textures: boundIds,
+        ...(extra || {}),
       };
       if (recordingPasses) recordedPasses.push(entry);
       else bootPasses.push(entry);
     };
 
     const origDrawArrays = proto.drawArrays;
-    proto.drawArrays = function patchedDrawArrays(mode, first, count) {
-      recordDraw(this, mode, count, 'drawArrays');
-      return origDrawArrays.call(this, mode, first, count);
-    };
+    if (origDrawArrays) {
+      proto.drawArrays = function patchedDrawArrays(mode, first, count) {
+        recordDraw(this, mode, count, 'drawArrays');
+        return origDrawArrays.call(this, mode, first, count);
+      };
+    }
 
     const origDrawElements = proto.drawElements;
-    proto.drawElements = function patchedDrawElements(mode, count, type, offset) {
-      recordDraw(this, mode, count, 'drawElements');
-      return origDrawElements.call(this, mode, count, type, offset);
-    };
+    if (origDrawElements) {
+      proto.drawElements = function patchedDrawElements(mode, count, type, offset) {
+        recordDraw(this, mode, count, 'drawElements');
+        return origDrawElements.call(this, mode, count, type, offset);
+      };
+    }
+
+    const origDrawArraysInstanced = proto.drawArraysInstanced;
+    if (origDrawArraysInstanced) {
+      proto.drawArraysInstanced = function patchedDrawArraysInstanced(mode, first, count, instanceCount) {
+        recordDraw(this, mode, count, 'drawArraysInstanced', { instanceCount });
+        return origDrawArraysInstanced.call(this, mode, first, count, instanceCount);
+      };
+    }
+
+    const origDrawElementsInstanced = proto.drawElementsInstanced;
+    if (origDrawElementsInstanced) {
+      proto.drawElementsInstanced = function patchedDrawElementsInstanced(
+        mode,
+        count,
+        type,
+        offset,
+        instanceCount,
+      ) {
+        recordDraw(this, mode, count, 'drawElementsInstanced', { instanceCount });
+        return origDrawElementsInstanced.call(this, mode, count, type, offset, instanceCount);
+      };
+    }
+
+    const origDrawRangeElements = proto.drawRangeElements;
+    if (origDrawRangeElements) {
+      proto.drawRangeElements = function patchedDrawRangeElements(mode, start, end, count, type, offset) {
+        recordDraw(this, mode, count, 'drawRangeElements', { start, end });
+        return origDrawRangeElements.call(this, mode, start, end, count, type, offset);
+      };
+    }
 
     const origGetUniform = proto.getUniformLocation;
     proto.getUniformLocation = function patchedGetUniform(program, name) {
@@ -286,7 +516,12 @@ function installGpuHook() {
       if (name) uniforms.add(String(name));
       if (loc && name) {
         try {
-          uniformLocNames.set(loc, String(name));
+          const pm = program ? programMeta.get(program) : null;
+          uniformLocMeta.set(loc, {
+            name: String(name),
+            programId: pm?.id || 0,
+            canvasId: pm?.canvasId || getGlCanvasId(this),
+          });
         } catch {}
       }
       return loc;
@@ -294,8 +529,20 @@ function installGpuHook() {
 
     const recordUniform = (loc, val) => {
       if (!loc) return;
-      const name = uniformLocNames.get(loc);
-      if (name && (name in uniformSamples || Object.keys(uniformSamples).length < 64)) {
+      const meta = uniformLocMeta.get(loc);
+      if (!meta) return;
+      const { name, programId, canvasId } = meta;
+      const scopedKey = `${programId}:${name}`;
+      if (scopedKey in scopedUniformSamples || Object.keys(scopedUniformSamples).length < 160) {
+        scopedUniformSamples[scopedKey] = { programId, canvasId, name, value: val };
+      }
+      if (canvasId) {
+        if (!uniformSamplesByCanvas[canvasId]) uniformSamplesByCanvas[canvasId] = {};
+        if (name in uniformSamplesByCanvas[canvasId] || Object.keys(uniformSamplesByCanvas[canvasId]).length < 64) {
+          uniformSamplesByCanvas[canvasId][name] = val;
+        }
+      }
+      if (name in uniformSamples || Object.keys(uniformSamples).length < 64) {
         uniformSamples[name] = val;
       }
     };
@@ -310,7 +557,9 @@ function installGpuHook() {
       const orig = proto[fn];
       if (!orig) continue;
       proto[fn] = function patchedUniform(loc, ...rest) {
-        const vals = rest.slice(0, arity).map((n) => (typeof n === 'number' ? Math.round(n * 10000) / 10000 : n));
+        const vals = rest
+          .slice(0, arity)
+          .map((n) => (typeof n === 'number' ? Math.round(n * 10000) / 10000 : n));
         recordUniform(loc, arity === 1 ? vals[0] : vals);
         return orig.call(this, loc, ...rest);
       };
@@ -326,7 +575,9 @@ function installGpuHook() {
       if (!orig) continue;
       proto[fn] = function patchedUniformV(loc, arr, ...rest) {
         if (arr && typeof arr.length === 'number') {
-          const slice = Array.from(arr).slice(0, maxLen).map((n) => Math.round(Number(n) * 10000) / 10000);
+          const slice = Array.from(arr)
+            .slice(0, maxLen)
+            .map((n) => Math.round(Number(n) * 10000) / 10000);
           recordUniform(loc, slice.length === 1 ? slice[0] : slice);
         }
         return orig.call(this, loc, arr, ...rest);
@@ -351,7 +602,16 @@ function installGpuHook() {
     if (origCreateMod) {
       GPUDevice.prototype.createShaderModule = function patchedWgsl(desc) {
         if (desc?.code && !webgpuShaders.some((s) => s.source === desc.code)) {
-          webgpuShaders.push({ index: webgpuShaders.length + 1, api: 'webgpu', kind: 'wgsl', label: desc.label || null, source: String(desc.code) });
+          const webgpuCtxs = contexts.filter((c) => /webgpu/i.test(c.type));
+          const inferredCanvasId = webgpuCtxs.length === 1 ? webgpuCtxs[0].canvasId : null;
+          webgpuShaders.push({
+            index: webgpuShaders.length + 1,
+            api: 'webgpu',
+            kind: 'wgsl',
+            canvasId: inferredCanvasId,
+            label: desc.label || null,
+            source: String(desc.code),
+          });
         }
         return origCreateMod.call(this, desc);
       };
@@ -359,8 +619,25 @@ function installGpuHook() {
   }
 
   window.__uuiForensics = {
-    snapshotUniforms() {
-      return JSON.parse(JSON.stringify(uniformSamples));
+    snapshotUniforms(targetCanvasIds = null) {
+      if (Array.isArray(targetCanvasIds)) {
+        const allowed = new Set(targetCanvasIds);
+        const flat = {};
+        const byProgram = {};
+        for (const [k, entry] of Object.entries(scopedUniformSamples)) {
+          if (entry.canvasId && allowed.has(entry.canvasId)) {
+            byProgram[k] = entry.value;
+            flat[entry.name] = entry.value;
+          }
+        }
+        return JSON.parse(JSON.stringify({ flat, byProgram }));
+      }
+      return JSON.parse(
+        JSON.stringify({
+          flat: uniformSamples,
+          byProgram: Object.fromEntries(Object.entries(scopedUniformSamples).map(([k, v]) => [k, v.value])),
+        }),
+      );
     },
     async captureRenderGraph() {
       recordedPasses.length = 0;
@@ -368,13 +645,15 @@ function installGpuHook() {
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       recordingPasses = false;
       const list = recordedPasses.length > 0 ? recordedPasses : bootPasses;
-      return { passes: list.slice(0, 24) };
+      return { passes: list.slice(0, 32) };
     },
     dump() {
       const canvases = [...document.querySelectorAll('canvas')].map((c) => {
         const r = c.getBoundingClientRect();
         const st = getComputedStyle(c);
+        const cid = c.getAttribute('data-uui-canvas-id') || canvasIds.get(c) || null;
         return {
+          canvasId: cid,
           id: c.id || null,
           className: typeof c.className === 'string' ? c.className : '',
           cssW: Math.round(r.width),
@@ -385,15 +664,29 @@ function installGpuHook() {
           position: st.position,
           zIndex: st.zIndex,
           pointerEvents: st.pointerEvents,
+          rect: {
+            left: Math.round(r.left * 10) / 10,
+            top: Math.round(r.top * 10) / 10,
+            right: Math.round(r.right * 10) / 10,
+            bottom: Math.round(r.bottom * 10) / 10,
+            width: Math.round(r.width * 10) / 10,
+            height: Math.round(r.height * 10) / 10,
+          },
         };
       });
 
       const libs = [];
-      const check = (name, fn) => { try { if (fn()) libs.push(name); } catch {} };
+      const check = (name, fn) => {
+        try {
+          if (fn()) libs.push(name);
+        } catch {}
+      };
       const has = (sel) => !!document.querySelector(sel);
       check('Three.js', () => !!window.THREE);
       check('GSAP', () => !!window.gsap || !!window.TweenMax);
-      check('Motion (Framer Motion)', () => has('[data-projection-id], [data-framer-appear-id], [data-framer-name]'));
+      check('Motion (Framer Motion)', () =>
+        has('[data-projection-id], [data-framer-appear-id], [data-framer-name]'),
+      );
       check('PixiJS', () => !!window.PIXI);
       check('Matter.js', () => !!window.Matter);
       check('Lottie', () => !!window.lottie || has('lottie-player, dotlottie-player'));
@@ -407,6 +700,8 @@ function installGpuHook() {
         webgpuShaders,
         uniforms: [...uniforms],
         uniformSamples: JSON.parse(JSON.stringify(uniformSamples)),
+        scopedUniformSamples: JSON.parse(JSON.stringify(scopedUniformSamples)),
+        uniformSamplesByCanvas: JSON.parse(JSON.stringify(uniformSamplesByCanvas)),
         textures,
         clearColors,
         libraries: libs,
@@ -415,7 +710,7 @@ function installGpuHook() {
   };
 }
 
-/** Infer uniform causality from idle/hover/press/pointerSweep/drag snapshots. */
+/** Infer uniform causality from idle/hover/press/pointerSweep/drag snapshots (target-scoped). */
 function analyzeUniformCausality(trace) {
   const names = new Set();
   for (const snap of Object.values(trace)) {
@@ -435,15 +730,16 @@ function analyzeUniformCausality(trace) {
     const idle1 = trace.idle1?.uniforms?.[name];
     const hover = trace.hover?.uniforms?.[name];
     const press = trace.press?.uniforms?.[name];
+    const drag = trace.drag?.uniforms?.[name];
     const sweep = (trace.sweep || []).map((s) => s.uniforms?.[name]).filter((v) => v !== undefined);
-    const firstVal = idle0 ?? idle1 ?? hover ?? sweep[0];
+    const firstVal = idle0 ?? idle1 ?? hover ?? sweep[0] ?? drag;
 
     if (/res(olution)?|size|viewport|dpr/i.test(name)) {
       causality[name] = { binding: 'resolution', value: firstVal };
       continue;
     }
 
-    // Check monotonic clock between idle0 and idle1, or event-driven clock during sweep/press.
+    // Check monotonic clock between idle0 and idle1, or event-driven clock during sweep/press/drag.
     if (typeof idle0 === 'number' && typeof idle1 === 'number' && trace.idle1.t > trace.idle0.t) {
       const dt = (trace.idle1.t - trace.idle0.t) / 1000;
       const diff = idle1 - idle0;
@@ -451,10 +747,24 @@ function analyzeUniformCausality(trace) {
         causality[name] = { binding: 'clock', rate: round(diff / dt, 3), sample: idle1 };
         continue;
       }
-      if (/time|tick|frame|clock|phase/i.test(name) && sweep.length >= 2 && new Set(sweep.map(String)).size >= 2) {
-        causality[name] = { binding: 'event_driven_clock', sample: sweep[sweep.length - 1] };
+      if (
+        /time|tick|frame|clock|phase/i.test(name) &&
+        ((sweep.length >= 2 && new Set(sweep.map(String)).size >= 2) ||
+          (drag !== undefined && !eq(drag, idle1)))
+      ) {
+        causality[name] = { binding: 'event_driven_clock', sample: sweep[sweep.length - 1] ?? drag };
         continue;
       }
+    }
+
+    // Check drag-specific uniforms before generic pointer/const fallback.
+    if (
+      drag !== undefined &&
+      ((press !== undefined && !eq(drag, press)) || (idle1 !== undefined && !eq(drag, idle1))) &&
+      /drag|pan|offset|grab|delta/i.test(name)
+    ) {
+      causality[name] = { binding: 'drag_reactive', from: press ?? idle1, to: drag };
+      continue;
     }
 
     // Check pointer sweep sensitivity.
@@ -471,6 +781,19 @@ function analyzeUniformCausality(trace) {
 
     if (hover !== undefined && idle1 !== undefined && !eq(hover, idle1) && /hover|focus|enter/i.test(name)) {
       causality[name] = { binding: 'hover_reactive', from: idle1, to: hover };
+      continue;
+    }
+
+    // Drag reactivity fallback: constant during idle/hover/sweep, changes only on drag.
+    if (
+      drag !== undefined &&
+      idle1 !== undefined &&
+      eq(idle0 ?? idle1, idle1) &&
+      (hover === undefined || eq(hover, idle1)) &&
+      uniqueSweep.size <= 1 &&
+      !eq(drag, press ?? idle1)
+    ) {
+      causality[name] = { binding: 'drag_reactive', from: press ?? idle1, to: drag };
       continue;
     }
 
@@ -512,6 +835,18 @@ function sliceScriptSource(source, lineNumber, columnNumber, maxChars = 2400) {
   return snippet.slice(0, maxChars);
 }
 
+/** Picks a viewport coordinate guaranteed to be outside the target component bounding box. */
+function pickOutsidePoint(clipX, clipY, clipW, clipH, vp) {
+  const margin = 12;
+  const clampX = (x) => Math.min(vp.width - 2, Math.max(2, Math.round(x)));
+  const clampY = (y) => Math.min(vp.height - 2, Math.max(2, Math.round(y)));
+  if (clipX >= margin + 4) return { x: clampX(clipX - margin), y: clampY(clipY + 4) };
+  if (clipX + clipW <= vp.width - margin - 4) return { x: clampX(clipX + clipW + margin), y: clampY(clipY + 4) };
+  if (clipY >= margin + 4) return { x: clampX(clipX + 4), y: clampY(clipY - margin) };
+  if (clipY + clipH <= vp.height - margin - 4) return { x: clampX(clipX + 4), y: clampY(clipY + clipH + margin) };
+  return { x: 1, y: 1 };
+}
+
 await mkdir(outDir, { recursive: true });
 const browser = await launchBrowser();
 const context = await browser.newContext({
@@ -533,8 +868,21 @@ await cdp.send('DOM.enable');
 let blueprint;
 let runtimeForensics;
 let renderGraph = { passes: [] };
+let targetCanvasIds = [];
 let uniformTrace = { idle0: null, idle1: null, hover: null, press: null, sweep: [], drag: null };
-let probeReport = { hover: [], press: [], pointerSweep: [], drag: null, widgets: [], animations: [] };
+let capturedStates = {};
+let probeReport = {
+  idleBaseline: null,
+  hover: [],
+  focus: [],
+  press: [],
+  pointerSweep: [],
+  drag: null,
+  widgets: [],
+  animations: [],
+  waapiAnimations: [],
+  states: {},
+};
 const extractedHandlers = [];
 
 try {
@@ -546,40 +894,92 @@ try {
     fail(`${target.href} returned HTTP ${resp.status()}. Do not bypass auth, paywalls, or bot challenges.`);
   }
   await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
-  await sleep(waitMs);
+  if (waitMs > 0) await sleep(waitMs);
 
+  // Explicit --selector safety: NEVER silently fall back to document.body if selector doesn't match.
   if (values.selector) {
-    const count = await page.locator(values.selector).count();
+    let count = 0;
+    try {
+      count = await page.locator(values.selector).count();
+    } catch (err) {
+      fail(`invalid --selector "${values.selector}": ${err.message.split('\n')[0]}`);
+    }
     if (count === 0) fail(`--selector "${values.selector}" matched no elements on ${target.href}`);
     await page.locator(values.selector).first().scrollIntoViewIfNeeded().catch(() => {});
-    await sleep(180);
+    await sleep(160);
+  } else {
+    // Auto-scroll auto-detected priority-tiered root into view before computing bounding boxes.
+    const scrollInfo = await page.evaluate(browserResolveAndScrollRoot);
+    if (scrollInfo?.scrolled) await sleep(160);
   }
-
-  // Record idle0 -> idle1 uniform evolution & 2-frame WebGL Render-Pass DAG.
-  uniformTrace.idle0 = { t: Date.now(), uniforms: await page.evaluate(() => window.__uuiForensics?.snapshotUniforms() ?? {}) };
-  renderGraph = await page.evaluate(() => window.__uuiForensics?.captureRenderGraph?.() ?? { passes: [] });
-  await sleep(220);
-  uniformTrace.idle1 = { t: Date.now(), uniforms: await page.evaluate(() => window.__uuiForensics?.snapshotUniforms() ?? {}) };
 
   blueprint = await page.evaluate(browserExtractComponentBlueprint, {
     selector: values.selector ?? null,
     maxElements: 80,
+    strictSelector: Boolean(values.selector),
   });
+  if (blueprint?.notFound) {
+    fail(`--selector "${values.selector}" matched no elements on ${target.href}`);
+  }
 
+  const activeSel = values.selector || blueprint.root.selector;
   const rect = blueprint.root.rect;
   const clipX = Math.max(0, Math.floor(rect.viewportX));
   const clipY = Math.max(0, Math.floor(rect.viewportY));
   const clipW = Math.max(2, Math.min(viewport.width - clipX, Math.ceil(rect.width)));
   const clipH = Math.max(2, Math.min(viewport.height - clipY, Math.ceil(rect.height)));
 
-  await page.screenshot({
+  // Partition canvases into target-scoped vs background canvases right after root bbox resolution.
+  const classifyTargetCanvases = async () =>
+    page.evaluate((sel) => {
+      const root = document.querySelector(sel);
+      if (!root) return [];
+      const rr = root.getBoundingClientRect();
+      const rootArea = Math.max(1, rr.width * rr.height);
+      const ids = [];
+      for (const c of [...document.querySelectorAll('canvas')]) {
+        const cid = c.getAttribute('data-uui-canvas-id');
+        if (!cid) continue;
+        const insideTarget = root.contains(c);
+        const cr = c.getBoundingClientRect();
+        const canvasArea = Math.max(1, cr.width * cr.height);
+        const ix = Math.max(0, Math.min(cr.right, rr.right) - Math.max(cr.left, rr.left));
+        const iy = Math.max(0, Math.min(cr.bottom, rr.bottom) - Math.max(cr.top, rr.top));
+        const interArea = ix * iy;
+        const overlapOfTarget = interArea / rootArea;
+        const overlapOfCanvas = interArea / canvasArea;
+        const st = getComputedStyle(c);
+        const isFullViewportBackdrop =
+          !insideTarget &&
+          cr.width >= window.innerWidth * 0.85 &&
+          cr.height >= window.innerHeight * 0.85 &&
+          rootArea < canvasArea * 0.5;
+        const isBackgroundZ =
+          !insideTarget && st.zIndex !== 'auto' && Number(st.zIndex) < 0 && overlapOfCanvas < 0.5;
+        const isTarget =
+          insideTarget ||
+          (!isFullViewportBackdrop && !isBackgroundZ && overlapOfTarget >= 0.4 && overlapOfCanvas >= 0.35);
+        if (isTarget) ids.push(cid);
+      }
+      return ids;
+    }, activeSel);
+
+  targetCanvasIds = await classifyTargetCanvases();
+
+  const snapshotTargetUniforms = async () =>
+    page.evaluate((cids) => {
+      const snap = window.__uuiForensics?.snapshotUniforms?.(cids);
+      return snap?.flat ?? {};
+    }, targetCanvasIds);
+
+  // Take component.png & context.png
+  const componentShot = await page.screenshot({
     path: join(outDir, 'component.png'),
     clip: { x: clipX, y: clipY, width: clipW, height: clipH },
     type: 'png',
   });
 
-  // Detect DOM occlusion over the target (e.g. hidden/background Canvas2D behind overlay text)
-  // and dump direct canvas pixel buffer if target is a <canvas>.
+  // Detect DOM occlusion over the target and dump direct canvas pixel buffer if target owns a <canvas>.
   const occlusionAndCanvas = await page.evaluate((sel) => {
     const el = document.querySelector(sel);
     if (!el) return { occludedByDom: false, canvasDataUrl: null };
@@ -589,10 +989,12 @@ try {
     let canvasDataUrl = null;
     const canvas = el.tagName === 'CANVAS' ? el : el.querySelector('canvas');
     if (canvas) {
-      try { canvasDataUrl = canvas.toDataURL('image/png'); } catch {}
+      try {
+        canvasDataUrl = canvas.toDataURL('image/png');
+      } catch {}
     }
     return { occludedByDom, topTag: topEl?.tagName?.toLowerCase() || null, canvasDataUrl };
-  }, values.selector || blueprint.root.selector);
+  }, activeSel);
   if (occlusionAndCanvas.canvasDataUrl) {
     const b64 = occlusionAndCanvas.canvasDataUrl.split(',')[1];
     if (b64) await writeFile(join(outDir, 'canvas-raw.png'), Buffer.from(b64, 'base64'));
@@ -610,10 +1012,158 @@ try {
     type: 'png',
   });
 
+  // Passive WAAPI collection — ALWAYS runs even when --no-interact / --passive is set!
+  probeReport.animations = await page.evaluate((sel) => {
+    const root = document.querySelector(sel);
+    if (!root) return [];
+    let anims = [];
+    try {
+      anims = document.getAnimations();
+    } catch {
+      return [];
+    }
+    return anims
+      .filter((a) => a.effect?.target instanceof Element && root.contains(a.effect.target))
+      .slice(0, 16)
+      .map((a) => {
+        const t = a.effect.getComputedTiming();
+        let keyframes = [];
+        try {
+          keyframes = a.effect
+            .getKeyframes()
+            .slice(0, 16)
+            .map((kf) => {
+              const clean = {};
+              for (const [k, v] of Object.entries(kf)) {
+                if (v !== null && v !== undefined && (typeof v === 'string' || typeof v === 'number')) {
+                  clean[k] = v;
+                }
+              }
+              return clean;
+            });
+        } catch {}
+        return {
+          name: a.animationName || a.transitionProperty || a.id || 'script',
+          tag: a.effect.target.tagName.toLowerCase(),
+          pseudoElement: a.effect.pseudoElement || null,
+          durationMs: typeof t.duration === 'number' ? Math.round(t.duration) : Number(t.duration) || 0,
+          iterations: t.iterations === Infinity ? 'infinite' : t.iterations,
+          easing: t.easing || 'linear',
+          playState: a.playState || 'running',
+          keyframes,
+        };
+      });
+  }, activeSel);
+  probeReport.waapiAnimations = probeReport.animations;
+
+  const snapNode = (sel) =>
+    page.evaluate((s) => {
+      const el = document.querySelector(s);
+      if (!el) return null;
+      const c = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      const vars = {};
+      const inline = el.getAttribute('style') || '';
+      for (const m of inline.matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g)) vars[m[1]] = m[2].trim();
+      return {
+        color: c.color,
+        backgroundColor: c.backgroundColor,
+        backgroundImage: c.backgroundImage,
+        borderColor: c.borderTopColor,
+        borderBottomColor: c.borderBottomColor,
+        borderWidth: c.borderTopWidth,
+        boxShadow: c.boxShadow,
+        outline: c.outline,
+        outlineColor: c.outlineColor,
+        outlineWidth: c.outlineWidth,
+        transform: c.transform,
+        opacity: c.opacity,
+        filter: c.filter,
+        backdropFilter: c.backdropFilter || c.webkitBackdropFilter,
+        textDecoration: c.textDecorationLine,
+        fontWeight: c.fontWeight,
+        x: Math.round(r.left * 10) / 10,
+        y: Math.round(r.top * 10) / 10,
+        cx: Math.round((r.left + r.width / 2) * 10) / 10,
+        cy: Math.round((r.top + r.height / 2) * 10) / 10,
+        width: Math.round(r.width * 10) / 10,
+        height: Math.round(r.height * 10) / 10,
+        scrollLeft: el.scrollLeft || 0,
+        scrollTop: el.scrollTop || 0,
+        vars,
+      };
+    }, sel);
+
+  const diffSnaps = (a, b) => {
+    if (!a || !b) return {};
+    const out = {};
+    for (const k of [
+      'color',
+      'backgroundColor',
+      'backgroundImage',
+      'borderColor',
+      'borderBottomColor',
+      'borderWidth',
+      'boxShadow',
+      'outline',
+      'outlineColor',
+      'outlineWidth',
+      'transform',
+      'opacity',
+      'filter',
+      'backdropFilter',
+      'textDecoration',
+      'fontWeight',
+    ]) {
+      if (a[k] !== b[k]) out[k] = { from: a[k], to: b[k] };
+    }
+    if (Math.abs(a.cx - b.cx) > 1 || Math.abs(a.cy - b.cy) > 1) {
+      out.position = { dx: round(b.cx - a.cx, 1), dy: round(b.cy - a.cy, 1) };
+    }
+    if (JSON.stringify(a.vars) !== JSON.stringify(b.vars)) {
+      out.cssVars = { from: a.vars, to: b.vars };
+    }
+    return out;
+  };
+
+  const diffToStateMap = (diffObj) => {
+    const out = {};
+    for (const [k, v] of Object.entries(diffObj || {})) {
+      if (k === 'position' || k === 'cssVars') continue;
+      if (v && typeof v === 'object' && 'to' in v) out[k] = v.to;
+    }
+    return out;
+  };
+
+  // 2-frame idle baseline (160ms apart) BEFORE pointer/drag probing + 2-rAF Render-Pass DAG.
+  const idleSnap0 = await snapNode(activeSel);
+  uniformTrace.idle0 = { t: Date.now(), uniforms: await snapshotTargetUniforms() };
+  renderGraph = await page.evaluate(() => window.__uuiForensics?.captureRenderGraph?.() ?? { passes: [] });
+  await sleep(160);
+  const idleShot1 = await page.screenshot({
+    clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+    type: 'png',
+  });
+  const idleSnap1 = await snapNode(activeSel);
+  uniformTrace.idle1 = { t: Date.now(), uniforms: await snapshotTargetUniforms() };
+
+  const idleDiff = await comparePngBuffers(componentShot, idleShot1);
+  const idleStyleDiff = diffSnaps(idleSnap0, idleSnap1);
+  const idleVaries =
+    idleDiff.meanAbsDiff > 0.002 ||
+    idleDiff.changedPixelRatio > 0.005 ||
+    Object.keys(idleStyleDiff).length > 0;
+  probeReport.idleBaseline = {
+    idleVaries,
+    meanAbsDiff: round(idleDiff.meanAbsDiff, 5),
+    changedPixelRatio: round(idleDiff.changedPixelRatio, 5),
+  };
+
   // Slice attached event listeners via CDP DOMDebugger.getEventListeners.
-  const selArg = JSON.stringify(values.selector || blueprint.root.selector);
+  const selArg = JSON.stringify(activeSel);
   const targetExpr = `(() => {
-    const root = document.querySelector(${selArg}) || document.body;
+    const root = document.querySelector(${selArg});
+    if (!root) return [];
     const list = [root, ...root.querySelectorAll('canvas, button, a, input, [role="tab"], [role="button"], [role="switch"], [data-interactive]')];
     return [...new Set(list)].slice(0, 12);
   })()`;
@@ -689,101 +1239,166 @@ try {
     }
   }
 
-  // Probe component interactions + capture uniform causality at each state.
-  if (!values['no-interact']) {
+  // Probe component interactions + capture real state styles & PNGs when not passive.
+  if (!isPassive) {
+    // Block all non-GET requests during active probing.
     await page.route('**/*', (route) => {
       if (route.request().method() !== 'GET') return route.abort();
       return route.continue();
     });
 
-    const activeSel = values.selector || blueprint.root.selector;
-
-    // 1. Active Web Animations inside component (including getKeyframes!).
-    probeReport.animations = await page.evaluate((sel) => {
-      const root = document.querySelector(sel) || document.body;
-      return document
-        .getAnimations()
-        .filter((a) => a.effect?.target instanceof Element && root.contains(a.effect.target))
-        .slice(0, 12)
-        .map((a) => {
-          const t = a.effect.getComputedTiming();
-          let keyframes = [];
-          try {
-            keyframes = a.effect.getKeyframes().slice(0, 6);
-          } catch {}
-          return {
-            name: a.animationName || a.transitionProperty || a.id || 'script',
-            tag: a.effect.target.tagName.toLowerCase(),
-            durationMs: typeof t.duration === 'number' ? Math.round(t.duration) : String(t.duration),
-            iterations: t.iterations === Infinity ? 'infinite' : t.iterations,
-            easing: t.easing,
-            keyframes,
-          };
-        });
-    }, activeSel);
-
-    const snapNode = (sel) =>
-      page.evaluate((s) => {
-        const el = document.querySelector(s);
-        if (!el) return null;
-        const c = getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        const vars = {};
-        const inline = el.getAttribute('style') || '';
-        for (const m of inline.matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g)) vars[m[1]] = m[2].trim();
-        return {
-          transform: c.transform,
-          opacity: c.opacity,
-          boxShadow: c.boxShadow,
-          backgroundColor: c.backgroundColor,
-          filter: c.filter,
-          backdropFilter: c.backdropFilter || c.webkitBackdropFilter,
-          borderColor: c.borderTopColor,
-          x: Math.round(r.left * 10) / 10,
-          y: Math.round(r.top * 10) / 10,
-          vars,
-        };
-      }, sel);
-
-    const diffSnaps = (a, b) => {
-      if (!a || !b) return {};
-      const out = {};
-      for (const k of ['transform', 'opacity', 'boxShadow', 'backgroundColor', 'filter', 'backdropFilter', 'borderColor']) {
-        if (a[k] !== b[k]) out[k] = { from: a[k], to: b[k] };
+    // Guard against form submissions and anchor navigation during probing.
+    await page.evaluate(() => {
+      if (window.__uuiNavGuardInstalled) {
+        window.__uuiGuardActive = true;
+        return;
       }
-      if (Math.abs(a.x - b.x) > 1 || Math.abs(a.y - b.y) > 1) {
-        out.position = { dx: round(b.x - a.x, 1), dy: round(b.y - a.y, 1) };
-      }
-      if (JSON.stringify(a.vars) !== JSON.stringify(b.vars)) {
-        out.cssVars = { from: a.vars, to: b.vars };
-      }
-      return out;
-    };
+      window.__uuiNavGuardInstalled = true;
+      window.__uuiGuardActive = true;
+      document.addEventListener(
+        'submit',
+        (e) => {
+          if (window.__uuiGuardActive) e.preventDefault();
+        },
+        true,
+      );
+      document.addEventListener(
+        'click',
+        (e) => {
+          if (!window.__uuiGuardActive) return;
+          const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+          if (a) {
+            const href = (a.getAttribute('href') || '').trim();
+            if (href && !href.startsWith('#')) e.preventDefault();
+          }
+        },
+        true,
+      );
+    });
 
+    const outPt = pickOutsidePoint(clipX, clipY, clipW, clipH, viewport);
     const centerX = clipX + clipW / 2;
     const centerY = clipY + clipH / 2;
 
-    // 2. Hover + Press on root component.
-    await page.mouse.move(2, 2);
+    // 1. Hover + Active (Press) on root component.
+    await page.mouse.move(outPt.x, outPt.y);
     await sleep(120);
     const restSnap = await snapNode(activeSel);
     await page.mouse.move(centerX, centerY, { steps: 6 });
     await sleep(220);
     const hoverSnap = await snapNode(activeSel);
-    uniformTrace.hover = { t: Date.now(), uniforms: await page.evaluate(() => window.__uuiForensics?.snapshotUniforms() ?? {}) };
+    uniformTrace.hover = { t: Date.now(), uniforms: await snapshotTargetUniforms() };
     const hoverChanges = diffSnaps(restSnap, hoverSnap);
-    probeReport.hover.push({ selector: activeSel, changed: Object.keys(hoverChanges).length > 0, changes: hoverChanges });
+    const rootHoverChanged = Object.keys(hoverChanges).length > 0;
+    probeReport.hover.push({ selector: activeSel, changed: rootHoverChanged, changes: hoverChanges });
+
+    if (rootHoverChanged) {
+      capturedStates.hover = diffToStateMap(hoverChanges);
+      await page.screenshot({
+        path: join(outDir, 'hover.png'),
+        clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+        type: 'png',
+      });
+    }
 
     await page.mouse.down();
     await sleep(150);
     const pressSnap = await snapNode(activeSel);
-    uniformTrace.press = { t: Date.now(), uniforms: await page.evaluate(() => window.__uuiForensics?.snapshotUniforms() ?? {}) };
+    uniformTrace.press = { t: Date.now(), uniforms: await snapshotTargetUniforms() };
     const pressChanges = diffSnaps(hoverSnap, pressSnap);
+    const rootPressChanged = Object.keys(pressChanges).length > 0;
+    if (rootPressChanged) {
+      capturedStates.active = diffToStateMap(pressChanges);
+      await page.screenshot({
+        path: join(outDir, 'press.png'),
+        clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+        type: 'png',
+      });
+    }
     await page.mouse.up();
     await sleep(120);
-    probeReport.press.push({ selector: activeSel, changed: Object.keys(pressChanges).length > 0, changes: pressChanges });
+    probeReport.press.push({ selector: activeSel, changed: rootPressChanged, changes: pressChanges });
 
-    // 3. 5-point pointer-sweep across the component.
+    // If root itself had no hover diff, check hover on first interactive child control (e.g., unselected tab/button).
+    if (!rootHoverChanged) {
+      const hoverTarget = await page.evaluate((sel) => {
+        const root = document.querySelector(sel);
+        if (!root) return null;
+        const el =
+          root.querySelector('[role="tab"][aria-selected="false"], [role="tab"]:not([aria-selected="true"])') ||
+          root.querySelector('button, [role="button"], [role="switch"], a[href]');
+        if (!el) return null;
+        el.setAttribute('data-uui-hover-probe', '1');
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      }, activeSel);
+      if (hoverTarget) {
+        await page.mouse.move(outPt.x, outPt.y);
+        await sleep(100);
+        const childRest = await snapNode('[data-uui-hover-probe="1"]');
+        await page.mouse.move(hoverTarget.x, hoverTarget.y, { steps: 4 });
+        await sleep(180);
+        const childHover = await snapNode('[data-uui-hover-probe="1"]');
+        const childDiff = diffSnaps(childRest, childHover);
+        if (Object.keys(childDiff).length > 0) {
+          capturedStates.hover = diffToStateMap(childDiff);
+          probeReport.hover.push({ selector: '[data-uui-hover-probe="1"]', changed: true, changes: childDiff });
+          await page.screenshot({
+            path: join(outDir, 'hover.png'),
+            clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+            type: 'png',
+          });
+        }
+        await page.evaluate(() => {
+          document.querySelector('[data-uui-hover-probe="1"]')?.removeAttribute('data-uui-hover-probe');
+        });
+      }
+    }
+
+    // 2. Focus state probe.
+    await page.mouse.move(outPt.x, outPt.y);
+    await sleep(100);
+    const focusSel = await page.evaluate((sel) => {
+      const root = document.querySelector(sel);
+      if (!root) return null;
+      const focusable =
+        (root.matches('button, a[href], input, select, textarea, [tabindex]') ? root : null) ||
+        root.querySelector('button, [role="tab"], [role="switch"], a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+      if (!focusable) return null;
+      focusable.setAttribute('data-uui-focus-probe', '1');
+      return '[data-uui-focus-probe="1"]';
+    }, activeSel);
+
+    if (focusSel) {
+      const beforeFocus = await snapNode(focusSel);
+      await page.evaluate((s) => {
+        const el = document.querySelector(s);
+        if (el && typeof el.focus === 'function') el.focus({ preventScroll: true });
+      }, focusSel);
+      await sleep(120);
+      const afterFocus = await snapNode(focusSel);
+      const focusDiff = diffSnaps(beforeFocus, afterFocus);
+      const focusChanged = Object.keys(focusDiff).length > 0;
+      probeReport.focus.push({ selector: focusSel, changed: focusChanged, changes: focusDiff });
+      if (focusChanged) {
+        capturedStates.focus = diffToStateMap(focusDiff);
+        await page.screenshot({
+          path: join(outDir, 'focus.png'),
+          clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+          type: 'png',
+        });
+      }
+      await page.evaluate((s) => {
+        const el = document.querySelector(s);
+        if (el && typeof el.blur === 'function') el.blur();
+        el?.removeAttribute('data-uui-focus-probe');
+      }, focusSel);
+      await sleep(60);
+    }
+
+    // 3. 5-point pointer-sweep across the component (calibrated against idle baseline).
+    await page.mouse.move(outPt.x, outPt.y);
+    await sleep(100);
     const points = [
       [0.15, 0.2],
       [0.85, 0.2],
@@ -793,95 +1408,347 @@ try {
     ];
     const sweepTransforms = new Set();
     const sweepVars = new Set();
-    const sweepHashes = new Set();
+    const sweepStyleSigs = new Set();
+    const sweepShots = [];
     for (const [fx, fy] of points) {
       await page.mouse.move(clipX + clipW * fx, clipY + clipH * fy, { steps: 5 });
       await sleep(140);
       const s = await snapNode(activeSel);
       if (s?.transform) sweepTransforms.add(s.transform);
       if (s?.vars && Object.keys(s.vars).length) sweepVars.add(JSON.stringify(s.vars));
-      uniformTrace.sweep.push({
-        fx,
-        fy,
-        uniforms: await page.evaluate(() => window.__uuiForensics?.snapshotUniforms() ?? {}),
-      });
+      if (s) {
+        sweepStyleSigs.add(
+          JSON.stringify([s.transform, s.boxShadow, s.backgroundColor, s.filter, s.opacity]),
+        );
+      }
+      const uSnap = await snapshotTargetUniforms();
+      uniformTrace.sweep.push({ fx, fy, uniforms: uSnap });
       const shot = await page.screenshot({
         clip: { x: clipX, y: clipY, width: clipW, height: clipH },
         type: 'png',
       });
-      sweepHashes.add(createHash('sha1').update(shot).digest('hex'));
+      sweepShots.push(shot);
     }
+
+    let maxSweepPixelDiff = 0;
+    for (let i = 1; i < sweepShots.length; i += 1) {
+      const d = await comparePngBuffers(sweepShots[0], sweepShots[i]);
+      if (d.meanAbsDiff > maxSweepPixelDiff) maxSweepPixelDiff = d.meanAbsDiff;
+    }
+
+    // Check if any target-scoped non-clock uniform varied across the sweep.
+    const idle0U = uniformTrace.idle0?.uniforms || {};
+    const idle1U = uniformTrace.idle1?.uniforms || {};
+    const sweepUniformNames = new Set(uniformTrace.sweep.flatMap((s) => Object.keys(s.uniforms || {})));
+    let uniformsVary = false;
+    for (const uName of sweepUniformNames) {
+      if (/time|tick|frame|clock|phase/i.test(uName) && JSON.stringify(idle0U[uName]) !== JSON.stringify(idle1U[uName])) {
+        continue; // autonomous clock uniform
+      }
+      const idleWasSteady = JSON.stringify(idle0U[uName]) === JSON.stringify(idle1U[uName]);
+      const vals = new Set(uniformTrace.sweep.map((s) => JSON.stringify(s.uniforms?.[uName])));
+      if (vals.size >= 2 && (idleWasSteady || /mouse|pointer|cursor|vel|tilt/i.test(uName))) {
+        uniformsVary = true;
+        break;
+      }
+    }
+
     const transformVaries = sweepTransforms.size > 1;
     const cssVarsVary = sweepVars.size > 1;
-    const pixelsVary = sweepHashes.size > 1;
+    const stylesVary = sweepStyleSigs.size > 1;
+    const pixelsVaryBeyondIdle = idleVaries
+      ? maxSweepPixelDiff > Math.max(0.02, idleDiff.meanAbsDiff * 2.5)
+      : maxSweepPixelDiff > 0.004;
+
     probeReport.pointerSweep.push({
       selector: activeSel,
       transformVaries,
       cssVarsVary,
-      pixelsVary,
-      changed: transformVaries || cssVarsVary || pixelsVary,
+      stylesVary,
+      uniformsVary,
+      pixelsVary: pixelsVaryBeyondIdle,
+      maxSweepPixelDiff: round(maxSweepPixelDiff, 5),
+      idlePixelDiff: round(idleDiff.meanAbsDiff, 5),
+      changed: transformVaries || cssVarsVary || stylesVary || uniformsVary || pixelsVaryBeyondIdle,
       sampleTransforms: [...sweepTransforms].slice(0, 3),
     });
 
-    // 4. Drag probe.
+    // 4. Drag probe — require actual position/layout shift or pointer-correlated translation!
     await page.mouse.move(centerX, centerY);
     await sleep(80);
     const beforeDrag = await snapNode(activeSel);
-    const beforeDragShot = createHash('sha1')
-      .update(await page.screenshot({ clip: { x: ctxX, y: ctxY, width: ctxW, height: ctxH }, type: 'png' }))
-      .digest('hex');
-    await page.mouse.down();
-    await page.mouse.move(Math.min(viewport.width - 10, centerX + 56), Math.min(viewport.height - 10, centerY + 28), {
-      steps: 8,
+    const beforeDragShot = await page.screenshot({
+      clip: { x: ctxX, y: ctxY, width: ctxW, height: ctxH },
+      type: 'png',
     });
+
+    const dragTargetX = centerX + 56 <= viewport.width - 10 ? centerX + 56 : Math.max(10, centerX - 56);
+    const dragTargetY = centerY + 28 <= viewport.height - 10 ? centerY + 28 : Math.max(10, centerY - 28);
+    const dragDx = dragTargetX - centerX;
+    const dragDy = dragTargetY - centerY;
+    const dragLen = Math.max(1, Math.hypot(dragDx, dragDy));
+
+    await page.mouse.down();
+    await page.mouse.move(dragTargetX, dragTargetY, { steps: 8 });
     await sleep(160);
     const duringDrag = await snapNode(activeSel);
-    uniformTrace.drag = { t: Date.now(), uniforms: await page.evaluate(() => window.__uuiForensics?.snapshotUniforms() ?? {}) };
-    const duringDragShot = createHash('sha1')
-      .update(await page.screenshot({ clip: { x: ctxX, y: ctxY, width: ctxW, height: ctxH }, type: 'png' }))
-      .digest('hex');
+    uniformTrace.drag = { t: Date.now(), uniforms: await snapshotTargetUniforms() };
+    const duringDragShot = await page.screenshot({
+      clip: { x: ctxX, y: ctxY, width: ctxW, height: ctxH },
+      type: 'png',
+    });
     await page.mouse.up();
     await sleep(120);
+
     const dragDelta = diffSnaps(beforeDrag, duringDrag);
+    const centerDx = beforeDrag && duringDrag ? duringDrag.cx - beforeDrag.cx : 0;
+    const centerDy = beforeDrag && duringDrag ? duringDrag.cy - beforeDrag.cy : 0;
+    const posDist = Math.hypot(centerDx, centerDy);
+    const posDot = (centerDx * dragDx + centerDy * dragDy) / dragLen;
+
+    const txBefore = parseTransformTranslation(beforeDrag?.transform);
+    const txDuring = parseTransformTranslation(duringDrag?.transform);
+    const txDx = txDuring.tx - txBefore.tx;
+    const txDy = txDuring.ty - txBefore.ty;
+    const txDist = Math.hypot(txDx, txDy);
+    const txDot = (txDx * dragDx + txDy * dragDy) / dragLen;
+
+    const scrollDist =
+      beforeDrag && duringDrag
+        ? Math.hypot(duringDrag.scrollLeft - beforeDrag.scrollLeft, duringDrag.scrollTop - beforeDrag.scrollTop)
+        : 0;
+
+    const dragShotDiff = await comparePngBuffers(beforeDragShot, duringDragShot);
+    const moved =
+      (posDist >= 8 && posDot >= 6) ||
+      (txDist >= 8 && txDot >= 6) ||
+      scrollDist >= 8;
+
     probeReport.drag = {
       selector: activeSel,
-      moved: Boolean(dragDelta.position || dragDelta.transform || beforeDragShot !== duringDragShot),
+      moved,
       delta: dragDelta,
-      pixelsChanged: beforeDragShot !== duringDragShot,
+      positionShiftPx: round(posDist, 1),
+      translationShiftPx: round(txDist, 1),
+      alignedProjectionPx: round(Math.max(posDot, txDot), 1),
+      pixelsChanged: dragShotDiff.meanAbsDiff > 0.004,
     };
 
-    // 5. Interactive child controls.
-    const controlSelectors = await page.evaluate((sel) => {
-      const root = document.querySelector(sel) || document.body;
-      return [...root.querySelectorAll('button, [role="tab"], [role="switch"], summary')]
-        .slice(0, 6)
-        .map((el, i) => {
-          el.setAttribute('data-uui-ctl', String(i));
-          return {
-            idx: i,
-            tag: el.tagName.toLowerCase(),
-            role: el.getAttribute('role'),
-            label: (el.getAttribute('aria-label') || el.innerText || '').trim().slice(0, 40),
-          };
-        });
+    // 5. Safe interactive control state capture (tabs, toggles, accordions, buttons) + restore!
+    const controlMeta = await page.evaluate((sel) => {
+      const root = document.querySelector(sel);
+      if (!root) return { controls: [], initialSelectedStyles: null, initialUnselectedStyles: null };
+
+      const readControlStyles = (el) => {
+        const c = getComputedStyle(el);
+        const side = (w, st, col) => (w && w !== '0px' && st && st !== 'none' ? `${w} ${st} ${col}` : 'none');
+        return {
+          backgroundColor: c.backgroundColor,
+          color: c.color,
+          border: side(c.borderTopWidth, c.borderTopStyle, c.borderTopColor),
+          borderBottom: side(c.borderBottomWidth, c.borderBottomStyle, c.borderBottomColor),
+          borderRadius: c.borderRadius,
+          boxShadow: c.boxShadow,
+          fontWeight: c.fontWeight,
+          opacity: c.opacity,
+          padding: c.padding,
+          textDecoration: c.textDecorationLine,
+        };
+      };
+
+      const isSelected = (el) =>
+        el.getAttribute('aria-selected') === 'true' ||
+        el.getAttribute('aria-checked') === 'true' ||
+        el.getAttribute('aria-pressed') === 'true' ||
+        el.getAttribute('aria-expanded') === 'true' ||
+        el.getAttribute('data-state') === 'active' ||
+        el.getAttribute('data-active') === 'true' ||
+        (el.tagName === 'INPUT' && Boolean(el.checked)) ||
+        el.classList.contains('active') ||
+        el.classList.contains('selected');
+
+      const els = [
+        ...root.querySelectorAll('[role="tab"], [role="switch"], button, summary, input[type="checkbox"], input[type="radio"]'),
+      ].slice(0, 6);
+
+      let initialSelectedStyles = null;
+      let initialUnselectedStyles = null;
+      let initialSelectedIdx = -1;
+
+      const controls = els.map((el, i) => {
+        el.setAttribute('data-uui-ctl', String(i));
+        const selected = isSelected(el);
+        const styles = readControlStyles(el);
+        if (selected && !initialSelectedStyles) {
+          initialSelectedStyles = styles;
+          initialSelectedIdx = i;
+        }
+        if (!selected && !initialUnselectedStyles) {
+          initialUnselectedStyles = styles;
+        }
+        return {
+          idx: i,
+          tag: el.tagName.toLowerCase(),
+          role: el.getAttribute('role'),
+          label: (el.getAttribute('aria-label') || el.innerText || '').trim().slice(0, 40),
+          initiallySelected: selected,
+          initialStyles: styles,
+        };
+      });
+
+      return { controls, initialSelectedStyles, initialUnselectedStyles, initialSelectedIdx };
     }, activeSel);
 
-    for (const ctl of controlSelectors) {
+    if (controlMeta.initialSelectedStyles) {
+      capturedStates.selectedControl = controlMeta.initialSelectedStyles;
+    }
+    if (controlMeta.initialUnselectedStyles) {
+      capturedStates.unselectedControl = controlMeta.initialUnselectedStyles;
+    }
+    if (controlMeta.initialSelectedStyles && controlMeta.initialUnselectedStyles) {
+      const selDiff = {};
+      for (const [k, v] of Object.entries(controlMeta.initialSelectedStyles)) {
+        if (controlMeta.initialUnselectedStyles[k] !== v) selDiff[k] = v;
+      }
+      if (Object.keys(selDiff).length > 0) capturedStates.selected = selDiff;
+    }
+
+    // Probe unselected controls first so clicking produces a real state transition.
+    const orderedControls = [
+      ...controlMeta.controls.filter((c) => !c.initiallySelected),
+      ...controlMeta.controls.filter((c) => c.initiallySelected),
+    ];
+
+    let capturedSelectedShot = false;
+    for (const ctl of orderedControls) {
       const loc = page.locator(`[data-uui-ctl="${ctl.idx}"]`).first();
-      const before = await page.evaluate((sel) => (document.querySelector(sel)?.innerText || '').slice(0, 200), activeSel);
-      const beforeAria = await loc.getAttribute('aria-selected').catch(() => null);
-      const beforeChecked = await loc.getAttribute('aria-checked').catch(() => null);
+      const before = await page.evaluate((sel) => (document.querySelector(sel)?.innerText || '').slice(0, 240), activeSel);
+      const beforeAttrs = await page.evaluate((idx) => {
+        const el = document.querySelector(`[data-uui-ctl="${idx}"]`);
+        if (!el) return null;
+        const c = getComputedStyle(el);
+        return {
+          ariaSelected: el.getAttribute('aria-selected'),
+          ariaChecked: el.getAttribute('aria-checked'),
+          ariaPressed: el.getAttribute('aria-pressed'),
+          ariaExpanded: el.getAttribute('aria-expanded'),
+          dataState: el.getAttribute('data-state'),
+          checked: el.tagName === 'INPUT' ? Boolean(el.checked) : null,
+          bg: c.backgroundColor,
+          color: c.color,
+          borderBottom: `${c.borderBottomWidth} ${c.borderBottomStyle} ${c.borderBottomColor}`,
+          boxShadow: c.boxShadow,
+          fontWeight: c.fontWeight,
+        };
+      }, ctl.idx);
+
       await loc.click({ timeout: 2000 }).catch(() => {});
       await sleep(140);
-      const after = await page.evaluate((sel) => (document.querySelector(sel)?.innerText || '').slice(0, 200), activeSel);
-      const afterAria = await loc.getAttribute('aria-selected').catch(() => null);
-      const afterChecked = await loc.getAttribute('aria-checked').catch(() => null);
+
+      const after = await page.evaluate((sel) => (document.querySelector(sel)?.innerText || '').slice(0, 240), activeSel);
+      const afterAttrs = await page.evaluate((idx) => {
+        const el = document.querySelector(`[data-uui-ctl="${idx}"]`);
+        if (!el) return null;
+        const c = getComputedStyle(el);
+        const side = (w, st, col) => (w && w !== '0px' && st && st !== 'none' ? `${w} ${st} ${col}` : 'none');
+        return {
+          ariaSelected: el.getAttribute('aria-selected'),
+          ariaChecked: el.getAttribute('aria-checked'),
+          ariaPressed: el.getAttribute('aria-pressed'),
+          ariaExpanded: el.getAttribute('aria-expanded'),
+          dataState: el.getAttribute('data-state'),
+          checked: el.tagName === 'INPUT' ? Boolean(el.checked) : null,
+          bg: c.backgroundColor,
+          color: c.color,
+          borderBottom: `${c.borderBottomWidth} ${c.borderBottomStyle} ${c.borderBottomColor}`,
+          boxShadow: c.boxShadow,
+          fontWeight: c.fontWeight,
+          fullStyles: {
+            backgroundColor: c.backgroundColor,
+            color: c.color,
+            border: side(c.borderTopWidth, c.borderTopStyle, c.borderTopColor),
+            borderBottom: side(c.borderBottomWidth, c.borderBottomStyle, c.borderBottomColor),
+            borderRadius: c.borderRadius,
+            boxShadow: c.boxShadow,
+            fontWeight: c.fontWeight,
+            opacity: c.opacity,
+            padding: c.padding,
+            textDecoration: c.textDecorationLine,
+          },
+        };
+      }, ctl.idx);
+
+      const responded =
+        before !== after ||
+        beforeAttrs?.ariaSelected !== afterAttrs?.ariaSelected ||
+        beforeAttrs?.ariaChecked !== afterAttrs?.ariaChecked ||
+        beforeAttrs?.ariaPressed !== afterAttrs?.ariaPressed ||
+        beforeAttrs?.ariaExpanded !== afterAttrs?.ariaExpanded ||
+        beforeAttrs?.dataState !== afterAttrs?.dataState ||
+        beforeAttrs?.checked !== afterAttrs?.checked ||
+        beforeAttrs?.bg !== afterAttrs?.bg ||
+        beforeAttrs?.color !== afterAttrs?.color;
+
       probeReport.widgets.push({
-        ...ctl,
-        responded: before !== after || beforeAria !== afterAria || beforeChecked !== afterChecked,
+        idx: ctl.idx,
+        tag: ctl.tag,
+        role: ctl.role,
+        label: ctl.label,
+        responded,
       });
+
+      if (responded && !capturedSelectedShot) {
+        capturedSelectedShot = true;
+        if (afterAttrs?.fullStyles) {
+          if (!capturedStates.selectedControl) capturedStates.selectedControl = afterAttrs.fullStyles;
+          if (!capturedStates.unselectedControl) capturedStates.unselectedControl = ctl.initialStyles;
+          const transitionDiff = {};
+          for (const [k, v] of Object.entries(afterAttrs.fullStyles)) {
+            if (ctl.initialStyles?.[k] !== v) transitionDiff[k] = v;
+          }
+          if (Object.keys(transitionDiff).length > 0) {
+            capturedStates.selected = { ...(capturedStates.selected || {}), ...transitionDiff };
+          }
+        }
+        await page.screenshot({
+          path: join(outDir, 'selected.png'),
+          clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+          type: 'png',
+        });
+
+        // Restore original control state cleanly.
+        if (controlMeta.initialSelectedIdx >= 0 && controlMeta.initialSelectedIdx !== ctl.idx) {
+          await page
+            .locator(`[data-uui-ctl="${controlMeta.initialSelectedIdx}"]`)
+            .first()
+            .click({ timeout: 2000 })
+            .catch(() => {});
+          await sleep(100);
+        } else if (
+          ctl.role === 'switch' ||
+          ctl.tag === 'summary' ||
+          beforeAttrs?.ariaPressed !== afterAttrs?.ariaPressed ||
+          beforeAttrs?.ariaChecked !== afterAttrs?.ariaChecked ||
+          beforeAttrs?.ariaExpanded !== afterAttrs?.ariaExpanded
+        ) {
+          await loc.click({ timeout: 2000 }).catch(() => {});
+          await sleep(100);
+        }
+      }
     }
+
+    // Clean up temporary probe attributes and disable navigation guard.
+    await page.evaluate(() => {
+      window.__uuiGuardActive = false;
+      for (const el of document.querySelectorAll('[data-uui-ctl]')) {
+        el.removeAttribute('data-uui-ctl');
+      }
+    });
   }
+
+  // Re-check target canvases before final dump (in case any canvas initialized lazily).
+  const finalTargetCanvasIds = await classifyTargetCanvases();
+  targetCanvasIds = [...new Set([...targetCanvasIds, ...finalTargetCanvasIds])];
 
   runtimeForensics = await page.evaluate(() => window.__uuiForensics?.dump() ?? null);
   console.log('done');
@@ -889,12 +1756,15 @@ try {
   await browser.close();
 }
 
+const targetCanvasIdSet = new Set(targetCanvasIds);
+
 // Save raw + de-bloated GLSL & WGSL shaders to disk.
 const shadersDir = join(outDir, 'shaders');
 const savedShaders = [];
 const savedWebgpuShaders = [];
 const shaderSources = [];
 const shaderFileByIndex = new Map();
+const shaderSourceByIndex = new Map();
 
 if (runtimeForensics?.shaders?.length) {
   await mkdir(shadersDir, { recursive: true });
@@ -909,6 +1779,7 @@ if (runtimeForensics?.shaders?.length) {
       index: sh.index,
       api: sh.api,
       kind: sh.kind,
+      canvasIds: Array.isArray(sh.canvasIds) ? sh.canvasIds : [],
       file: `shaders/${file}`,
       cleanFile: `shaders/${cleanFile}`,
       lines: debloated.lineCountRaw,
@@ -918,6 +1789,7 @@ if (runtimeForensics?.shaders?.length) {
       features: debloated.features,
     });
     shaderFileByIndex.set(sh.index, `shaders/${cleanFile}`);
+    shaderSourceByIndex.set(sh.index, debloated.cleanSource);
     shaderSources.push(debloated.cleanSource);
   }
 }
@@ -930,6 +1802,7 @@ if (runtimeForensics?.webgpuShaders?.length) {
     await writeFile(join(shadersDir, file), `${sh.source.trim()}\n`, 'utf8');
     savedWebgpuShaders.push({
       index: sh.index,
+      canvasId: sh.canvasId || null,
       label: sh.label,
       file: `shaders/${file}`,
       lines: debloated.lineCountRaw,
@@ -951,18 +1824,61 @@ if (runtimeForensics?.textures?.length) {
     if (!b64) continue;
     const file = `tex-${String(i + 1).padStart(2, '0')}-${slugify(t.texId, 16)}.png`;
     await writeFile(join(texDir, file), Buffer.from(b64, 'base64'));
-    savedTextures.push({ texId: t.texId, width: t.width, height: t.height, file: `textures/${file}` });
+    savedTextures.push({
+      texId: t.texId,
+      canvasId: t.canvasId || null,
+      width: t.width,
+      height: t.height,
+      file: `textures/${file}`,
+    });
   }
 }
 
-// Resolve renderGraph shader filenames.
-const resolvedPasses = (renderGraph?.passes || []).map((p) => ({
-  ...p,
-  vertexFile: p.vertexIndex ? shaderFileByIndex.get(p.vertexIndex) || null : null,
-  fragmentFile: p.fragmentIndex ? shaderFileByIndex.get(p.fragmentIndex) || null : null,
-}));
+// Build program-scoped and flat target uniform samples.
+const allScopedUniforms = runtimeForensics?.scopedUniformSamples || {};
+const targetProgramUniformSamples = {};
+const targetFlatUniformSamples = {};
+const uniformsByProgramId = new Map();
 
-// Save SVG filters to disk.
+for (const [key, entry] of Object.entries(allScopedUniforms)) {
+  if (!entry || !entry.canvasId || !targetCanvasIdSet.has(entry.canvasId)) continue;
+  targetProgramUniformSamples[key] = entry.value;
+  targetFlatUniformSamples[entry.name] = entry.value;
+  if (entry.programId) {
+    if (!uniformsByProgramId.has(entry.programId)) uniformsByProgramId.set(entry.programId, {});
+    uniformsByProgramId.get(entry.programId)[entry.name] = entry.value;
+  }
+}
+
+// Resolve renderGraph shader filenames and attach per-pass measured uniforms.
+const resolvedPasses = (renderGraph?.passes || []).map((p) => {
+  const passUniforms = p.programId ? uniformsByProgramId.get(p.programId) : null;
+  return {
+    ...p,
+    vertexFile: p.vertexIndex ? shaderFileByIndex.get(p.vertexIndex) || null : null,
+    fragmentFile: p.fragmentIndex ? shaderFileByIndex.get(p.fragmentIndex) || null : null,
+    ...(passUniforms && Object.keys(passUniforms).length > 0 ? { measuredUniforms: passUniforms } : {}),
+  };
+});
+
+// Partition GPU forensics strictly into target-scoped vs backgroundCanvases!
+const allWebglContexts = (runtimeForensics?.contexts ?? []).filter((c) => /webgl/i.test(c.type));
+const allWebgpuContexts = (runtimeForensics?.contexts ?? []).filter((c) => /webgpu/i.test(c.type));
+const targetContexts = allWebglContexts.filter((c) => c.canvasId && targetCanvasIdSet.has(c.canvasId));
+const targetWebgpuContexts = allWebgpuContexts.filter((c) => c.canvasId && targetCanvasIdSet.has(c.canvasId));
+const targetShaders = savedShaders.filter((s) => (s.canvasIds || []).some((cid) => targetCanvasIdSet.has(cid)));
+const targetShaderSources = targetShaders.map((s) => shaderSourceByIndex.get(s.index)).filter(Boolean);
+const targetWebgpuShaders = savedWebgpuShaders.filter((s) =>
+  s.canvasId ? targetCanvasIdSet.has(s.canvasId) : targetWebgpuContexts.length > 0,
+);
+const targetRenderGraph = {
+  passes: resolvedPasses.filter((p) => p.canvasId && targetCanvasIdSet.has(p.canvasId)),
+};
+const backgroundCanvases = (runtimeForensics?.canvases ?? []).filter(
+  (c) => !c.canvasId || !targetCanvasIdSet.has(c.canvasId),
+);
+
+// Save target-scoped SVG filters to disk (intact XML, never sliced mid-tag!).
 const svgFilterDir = join(outDir, 'svg-filters');
 const savedSvgFilters = [];
 if (blueprint.svgFilters?.length) {
@@ -970,45 +1886,89 @@ if (blueprint.svgFilters?.length) {
   for (let i = 0; i < blueprint.svgFilters.length; i += 1) {
     const f = blueprint.svgFilters[i];
     const file = `filter-${String(i + 1).padStart(2, '0')}-${slugify(f.id || 'svg', 24)}.svg`;
-    await writeFile(join(svgFilterDir, file), `<svg xmlns="http://www.w3.org/2000/svg"><defs>${f.outerHTML}</defs></svg>\n`, 'utf8');
-    savedSvgFilters.push({ id: f.id, file: `svg-filters/${file}`, primitives: f.primitives });
+    const filterXml = f.outerHTML || f.markup || '';
+    await writeFile(
+      join(svgFilterDir, file),
+      `<svg xmlns="http://www.w3.org/2000/svg"><defs>${filterXml}</defs></svg>\n`,
+      'utf8',
+    );
+    savedSvgFilters.push({
+      id: f.id,
+      file: `svg-filters/${file}`,
+      displacementScale: f.displacementScale ?? null,
+      hasFeImage: Boolean(f.hasFeImage),
+      primitives: f.primitives,
+      markup: filterXml,
+    });
   }
 }
 
 const uniformCausality = analyzeUniformCausality(uniformTrace);
 const tokens = extractComponentTokens(blueprint);
+
+// Combine target flat aliases + program-keyed uniform entries (so target constants are always accessible both ways).
+const targetUniformSamples = {
+  ...targetFlatUniformSamples,
+  ...targetProgramUniformSamples,
+};
+
 const forensicsReport = {
   url: target.href,
   selector: values.selector || blueprint.root.selector,
   capturedAt: new Date().toISOString(),
   libraries: runtimeForensics?.libraries ?? [],
   canvases: runtimeForensics?.canvases ?? [],
-  webglContexts: (runtimeForensics?.contexts ?? []).filter((c) => /webgl/i.test(c.type)),
+  targetCanvasIds,
+  backgroundCanvases,
+  webglContexts: allWebglContexts,
+  targetContexts,
   shaders: savedShaders,
+  targetShaders,
   webgpuShaders: savedWebgpuShaders,
+  targetWebgpuShaders,
   renderGraph: { passes: resolvedPasses },
+  targetRenderGraph,
   textures: savedTextures,
-  uniforms: runtimeForensics?.uniforms ?? [],
-  uniformSamples: runtimeForensics?.uniformSamples ?? {},
+  uniforms: Object.keys(targetFlatUniformSamples).length
+    ? Object.keys(targetFlatUniformSamples)
+    : targetContexts.length > 0
+      ? runtimeForensics?.uniforms ?? []
+      : [],
+  uniformSamples: targetUniformSamples,
+  targetUniformSamples,
   uniformCausality,
   clearColors: runtimeForensics?.clearColors ?? [],
   svgFilters: savedSvgFilters,
   eventHandlers: extractedHandlers,
 };
 
+probeReport.states = capturedStates;
+blueprint.states = capturedStates;
+
 const materialReport = classifyUrlMaterial({
   blueprint,
-  forensics: { ...forensicsReport, shaderSources },
+  forensics: {
+    ...forensicsReport,
+    targetShaderSources,
+    shaderSources,
+  },
   probe: probeReport,
 });
 
-const compactBlueprint = { ...blueprint, svgFilters: savedSvgFilters };
+const compactBlueprint = {
+  ...blueprint,
+  states: capturedStates,
+  svgFilters: savedSvgFilters,
+  targetSvgFilters: savedSvgFilters,
+};
+
 const componentIr = buildIrFromUrl({
   blueprint: compactBlueprint,
   tokens,
   forensics: forensicsReport,
   probe: probeReport,
   material: materialReport,
+  states: capturedStates,
 });
 
 await writeJson(join(outDir, 'blueprint.json'), compactBlueprint);
@@ -1019,8 +1979,14 @@ await writeJson(join(outDir, 'material.json'), materialReport);
 await writeJson(irOutPath, componentIr);
 
 console.log(`Saved URL component artifacts to ${outDir}/ and IR to ${irOutPath}`);
-console.log(`- Root: ${blueprint.root.selector} (${blueprint.root.rect.width}x${blueprint.root.rect.height}px) | Archetype: ${componentIr.archetype}`);
+console.log(
+  `- Root: ${blueprint.root.selector} (${blueprint.root.rect.width}x${blueprint.root.rect.height}px) | Archetype: ${componentIr.archetype}`,
+);
 console.log(`- Material hint: ${materialReport.materialHint}`);
-console.log(`- Shaders: ${savedShaders.length} GLSL + ${savedWebgpuShaders.length} WGSL | Passes: ${resolvedPasses.length} | Textures: ${savedTextures.length} | SVG filters: ${savedSvgFilters.length} | Handlers: ${extractedHandlers.length}`);
-console.log(`- Interactions: hover=${materialReport.hoverChanged}, pointerSweep=${materialReport.pointerReactive}, drag=${materialReport.draggable}`);
+console.log(
+  `- Target GPU: ${targetShaders.length} GLSL + ${targetWebgpuShaders.length} WGSL (${savedShaders.length} page total, ${backgroundCanvases.length} bg canvases) | Target passes: ${targetRenderGraph.passes.length} | Textures: ${savedTextures.length} | SVG filters: ${savedSvgFilters.length} | Handlers: ${extractedHandlers.length}`,
+);
+console.log(
+  `- Interactions: hover=${materialReport.hoverChanged}, pointerSweep=${materialReport.pointerReactive}, drag=${materialReport.draggable}, states=[${Object.keys(capturedStates).join(', ')}]`,
+);
 console.log('Next: node autotune.mjs && node inspect.mjs ir | graph | style | shaders');

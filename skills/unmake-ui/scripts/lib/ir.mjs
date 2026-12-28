@@ -1,17 +1,55 @@
-// Unified Component IR v2.0 Schema, Validation, Builders & Compact Formatter
-// for unmake-ui v2.0 (by Pranav / @pranavk429).
+// Universal Component IR v3.0 Schema, Validation, Builders & Compact Formatter
+// for unmake-ui v3.0 (by Pranav / @pranavk429).
 import { round, slugify } from './common.mjs';
 import { parsePx, rgbToHex } from './style-utils.mjs';
 
 export const IR_ARCHETYPES = [
+  'interactive-dom',
+  'kinetic-dom',
+  'css-backdrop',
+  'svg-glass',
   'liquid-glass',
   'liquid-metal',
   'fluid-sim',
   'aurora-mesh',
   'holo-card-3d',
-  'kinetic-dom',
+  'captured-shader',
   'custom-shader',
+  'custom',
 ];
+
+export const IR_STRATEGIES = [
+  'dom-css',
+  'dom-motion',
+  'svg-filter',
+  'canvas-2d',
+  'webgl-shader',
+  'hybrid',
+  'custom',
+];
+
+export const IR_RENDER_MODES = ['dom', 'svg-displacement', 'canvas2d', 'webgl2', 'hybrid'];
+
+const VALID_PROVENANCE = new Set(['measured', 'inferred', 'default', 'autotuned']);
+const VALID_PASS_KINDS = new Set([
+  'dom-css',
+  'dom-motion',
+  'svg-displacement',
+  'archetype',
+  'captured-glsl',
+  'canvas2d',
+]);
+
+const DOM_ARCHETYPES = new Set(['interactive-dom', 'kinetic-dom', 'css-backdrop']);
+const SHADER_ARCHETYPES = new Set([
+  'liquid-glass',
+  'liquid-metal',
+  'fluid-sim',
+  'aurora-mesh',
+  'holo-card-3d',
+  'captured-shader',
+  'custom-shader',
+]);
 
 const clamp = (v, lo, hi, fallback) => {
   const n = Number(v);
@@ -50,59 +88,492 @@ export function rgbNormToHex(rgb, fallback = '#ebf5ff') {
     .join('')}`;
 }
 
-export function defaultPropsForArchetype(archetype) {
+function defaultStrategyForArchetype(archetype, renderModeHint) {
   switch (archetype) {
-    case 'liquid-glass':
-      return ['refraction', 'dispersion', 'bevel', 'radius', 'tint', 'interactive', 'children'];
-    case 'liquid-metal':
-      return ['metalness', 'iridescence', 'speed', 'rippleScale', 'tint', 'interactive', 'children'];
-    case 'fluid-sim':
-      return ['speed', 'viscosity', 'curl', 'palette', 'interactive', 'children'];
-    case 'aurora-mesh':
-      return ['speed', 'bloom', 'grain', 'palette', 'interactive', 'children'];
-    case 'holo-card-3d':
-      return ['tiltDegrees', 'iridescence', 'glitter', 'radius', 'interactive', 'children'];
+    case 'interactive-dom':
+      return {
+        primary: 'dom-css',
+        renderMode: 'dom',
+        confidence: 0.85,
+        rationale: 'Semantic DOM structure with CSS styling and interactive states.',
+      };
+    case 'css-backdrop':
+      return {
+        primary: 'dom-css',
+        renderMode: 'dom',
+        confidence: 0.85,
+        rationale: 'CSS backdrop-filter translucent surface rendered in native DOM.',
+      };
     case 'kinetic-dom':
-      return ['stiffness', 'damping', 'tiltDegrees', 'magnetStrength', 'reducedMotion', 'children'];
+      return {
+        primary: 'dom-motion',
+        renderMode: 'dom',
+        confidence: 0.82,
+        rationale: 'DOM elements animated via measured CSS/WAAPI or trajectory kinematics.',
+      };
+    case 'svg-glass':
+      return {
+        primary: 'svg-filter',
+        renderMode: 'svg-displacement',
+        confidence: 0.86,
+        rationale: 'SVG <filter> displacement optics applied to DOM surface.',
+      };
+    case 'captured-shader':
+    case 'custom-shader':
+      return {
+        primary: 'webgl-shader',
+        renderMode: renderModeHint && IR_RENDER_MODES.includes(renderModeHint) ? renderModeHint : 'webgl2',
+        confidence: 0.88,
+        rationale: 'Target-scoped captured GLSL shader program.',
+      };
+    case 'liquid-glass':
+    case 'liquid-metal':
+    case 'fluid-sim':
+    case 'aurora-mesh':
+    case 'holo-card-3d':
+      return {
+        primary: renderModeHint === 'svg-displacement' ? 'svg-filter' : renderModeHint === 'dom' ? 'dom-css' : 'webgl-shader',
+        renderMode: renderModeHint && IR_RENDER_MODES.includes(renderModeHint) ? renderModeHint : 'webgl2',
+        confidence: 0.8,
+        rationale: `Procedural ${archetype} optical surface.`,
+      };
     default:
-      return ['speed', 'tint', 'interactive', 'children'];
+      return {
+        primary: 'custom',
+        renderMode: renderModeHint && IR_RENDER_MODES.includes(renderModeHint) ? renderModeHint : 'dom',
+        confidence: 0.65,
+        rationale: 'Custom component reconstruction.',
+      };
   }
+}
+
+function defaultPassKindForStrategy(strategyPrimary, renderMode, archetype) {
+  if (renderMode === 'svg-displacement' || strategyPrimary === 'svg-filter') return 'svg-displacement';
+  if (renderMode === 'canvas2d' || strategyPrimary === 'canvas-2d') return 'canvas2d';
+  if (strategyPrimary === 'dom-motion' || archetype === 'kinetic-dom') return 'dom-motion';
+  if (strategyPrimary === 'dom-css' || renderMode === 'dom') return 'dom-css';
+  if (archetype === 'captured-shader' || archetype === 'custom-shader') return 'captured-glsl';
+  return 'archetype';
+}
+
+export function defaultPropsForArchetype(archetype, context = {}) {
+  const controls = Array.isArray(context.controls) ? context.controls : [];
+  const primaryControl = controls[0];
+
+  switch (archetype) {
+    case 'interactive-dom': {
+      if (primaryControl?.kind === 'tabs' || primaryControl?.kind === 'segmented') {
+        return [
+          {
+            name: 'items',
+            type: 'string[]',
+            defaultValue: primaryControl.labels?.length ? primaryControl.labels : ['Tab 1', 'Tab 2', 'Tab 3'],
+            description: 'Ordered labels for interactive tab/segmented items.',
+          },
+          {
+            name: 'activeIndex',
+            type: 'number',
+            defaultValue: primaryControl.activeIndex ?? 0,
+            min: 0,
+            max: Math.max(0, (primaryControl.labels?.length || 3) - 1),
+            step: 1,
+            description: 'Currently active tab index.',
+          },
+          {
+            name: 'onChange',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked when the selected tab index changes.',
+          },
+          {
+            name: 'disabled',
+            type: 'boolean',
+            defaultValue: false,
+            description: 'Disables interactive pointer and keyboard input.',
+          },
+        ];
+      }
+      if (primaryControl?.kind === 'toggle') {
+        return [
+          {
+            name: 'checked',
+            type: 'boolean',
+            defaultValue: Boolean(primaryControl.checked),
+            description: 'Controlled toggle state.',
+          },
+          {
+            name: 'onChange',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked when toggle state changes.',
+          },
+          {
+            name: 'label',
+            type: 'string',
+            defaultValue: primaryControl.labels?.[0] || context.title || 'Toggle',
+            description: 'Accessible label for the toggle control.',
+          },
+          {
+            name: 'disabled',
+            type: 'boolean',
+            defaultValue: false,
+            description: 'Disables toggle interaction.',
+          },
+        ];
+      }
+      if (primaryControl?.kind === 'slider') {
+        return [
+          {
+            name: 'value',
+            type: 'number',
+            defaultValue: 50,
+            min: 0,
+            max: 100,
+            step: 1,
+            description: 'Current slider value.',
+          },
+          {
+            name: 'onChange',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked when slider value changes.',
+          },
+          {
+            name: 'disabled',
+            type: 'boolean',
+            defaultValue: false,
+            description: 'Disables slider interaction.',
+          },
+        ];
+      }
+      return [
+        {
+          name: 'title',
+          type: 'string',
+          defaultValue: context.title || '',
+          description: 'Primary heading or label text.',
+        },
+        {
+          name: 'subtitle',
+          type: 'string',
+          defaultValue: context.subtitle || '',
+          description: 'Secondary supporting copy.',
+        },
+        {
+          name: 'interactive',
+          type: 'boolean',
+          defaultValue: true,
+          description: 'Enables hover, focus, and active states.',
+        },
+        {
+          name: 'onAction',
+          type: 'callback',
+          defaultValue: null,
+          description: 'Callback fired on primary control activation.',
+        },
+      ];
+    }
+    case 'css-backdrop':
+      return [
+        { name: 'title', type: 'string', defaultValue: context.title || '', description: 'Surface heading text.' },
+        { name: 'radius', type: 'number', defaultValue: context.radius ?? 20, min: 0, max: 120, step: 1, description: 'Corner radius in px.' },
+        { name: 'interactive', type: 'boolean', defaultValue: true, description: 'Enables hover and focus states.' },
+      ];
+    case 'svg-glass':
+      return [
+        { name: 'displacementScale', type: 'number', defaultValue: context.svgDisplacementScale ?? 28, min: 0, max: 120, step: 1, description: 'SVG feDisplacementMap distortion scale.' },
+        { name: 'radius', type: 'number', defaultValue: context.radius ?? 24, min: 0, max: 120, step: 1, description: 'Corner radius in px.' },
+        { name: 'interactive', type: 'boolean', defaultValue: true, description: 'Enables pointer/hover interaction.' },
+      ];
+    case 'liquid-glass':
+      return [
+        { name: 'refraction', type: 'number', defaultValue: 0.045, min: 0, max: 0.25, step: 0.005, description: 'Optical refraction index offset.' },
+        { name: 'dispersion', type: 'number', defaultValue: 0.18, min: 0, max: 0.6, step: 0.01, description: 'Chromatic RGB dispersion intensity.' },
+        { name: 'bevel', type: 'number', defaultValue: 22, min: 2, max: 64, step: 1, description: 'Edge bevel width in px.' },
+        { name: 'radius', type: 'number', defaultValue: 28, min: 0, max: 120, step: 1, description: 'Corner radius in px.' },
+        { name: 'tint', type: 'color', defaultValue: '#ebf5ff', description: 'Glass surface tint color.' },
+        { name: 'interactive', type: 'boolean', defaultValue: true, description: 'Enables pointer-reactive specular highlight.' },
+      ];
+    case 'liquid-metal':
+      return [
+        { name: 'metalness', type: 'number', defaultValue: 1.0, min: 0, max: 1.5, step: 0.05, description: 'Metallic reflectance weight.' },
+        { name: 'iridescence', type: 'number', defaultValue: 0.0, min: 0, max: 1.2, step: 0.05, description: 'Thin-film spectral iridescence.' },
+        { name: 'speed', type: 'number', defaultValue: 1.0, min: 0, max: 4, step: 0.1, description: 'Animation speed multiplier.' },
+        { name: 'rippleScale', type: 'number', defaultValue: 4.5, min: 0.5, max: 16, step: 0.25, description: 'Surface domain-warp ripple frequency.' },
+        { name: 'tint', type: 'color', defaultValue: '#e2e8f0', description: 'Metallic base tint.' },
+        { name: 'interactive', type: 'boolean', defaultValue: true, description: 'Enables pointer displacement.' },
+      ];
+    case 'fluid-sim':
+      return [
+        { name: 'speed', type: 'number', defaultValue: 1.0, min: 0, max: 4, step: 0.1, description: 'Advection speed multiplier.' },
+        { name: 'viscosity', type: 'number', defaultValue: 3.5, min: 0.1, max: 10, step: 0.1, description: 'Fluid viscosity damping.' },
+        { name: 'curl', type: 'number', defaultValue: 1.35, min: 0.1, max: 4, step: 0.05, description: 'Vorticity curl strength.' },
+        { name: 'interactive', type: 'boolean', defaultValue: true, description: 'Enables pointer splat forces.' },
+      ];
+    case 'aurora-mesh':
+      return [
+        { name: 'speed', type: 'number', defaultValue: 1.0, min: 0, max: 4, step: 0.1, description: 'Mesh flow speed.' },
+        { name: 'bloom', type: 'number', defaultValue: 0.22, min: 0, max: 1.5, step: 0.05, description: 'Bloom glow intensity.' },
+        { name: 'grain', type: 'number', defaultValue: 0.03, min: 0, max: 0.2, step: 0.01, description: 'Film grain intensity.' },
+        { name: 'interactive', type: 'boolean', defaultValue: true, description: 'Enables pointer parallax.' },
+      ];
+    case 'holo-card-3d':
+      return [
+        { name: 'tiltDegrees', type: 'number', defaultValue: 10, min: 0, max: 35, step: 1, description: 'Maximum 3D tilt angle in degrees.' },
+        { name: 'iridescence', type: 'number', defaultValue: 0.65, min: 0, max: 1.2, step: 0.05, description: 'Holographic foil intensity.' },
+        { name: 'glitter', type: 'number', defaultValue: 0.35, min: 0, max: 1.5, step: 0.05, description: 'Micro-glitter sparkle strength.' },
+        { name: 'radius', type: 'number', defaultValue: 20, min: 0, max: 80, step: 1, description: 'Card corner radius in px.' },
+        { name: 'interactive', type: 'boolean', defaultValue: true, description: 'Enables pointer 3D tilt.' },
+      ];
+    case 'kinetic-dom':
+      return [
+        { name: 'stiffness', type: 'number', defaultValue: 260, min: 20, max: 1800, step: 10, description: 'Spring stiffness coefficient.' },
+        { name: 'damping', type: 'number', defaultValue: 22, min: 1, max: 200, step: 1, description: 'Spring damping coefficient.' },
+        { name: 'durationS', type: 'number', defaultValue: 0.45, min: 0.05, max: 10, step: 0.05, description: 'Transition/cycle duration in seconds.' },
+        { name: 'loop', type: 'boolean', defaultValue: false, description: 'Loops the motion choreography continuously.' },
+        { name: 'reducedMotion', type: 'boolean', defaultValue: false, description: 'Forces reduced-motion static state.' },
+      ];
+    case 'captured-shader':
+    case 'custom-shader':
+    default:
+      return [
+        { name: 'speed', type: 'number', defaultValue: 1.0, min: 0, max: 4, step: 0.1, description: 'Time uniform rate multiplier.' },
+        { name: 'interactive', type: 'boolean', defaultValue: true, description: 'Enables pointer reactivity.' },
+      ];
+  }
+}
+
+function sanitizeProvenance(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [key, val] of Object.entries(raw)) {
+    if (VALID_PROVENANCE.has(val)) out[key] = val;
+  }
+  return out;
+}
+
+function sanitizeCssBackgroundImage(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'none') return '';
+  if (/url\s*\(\s*['"]?\s*(?:javascript|vbscript)\s*:/i.test(trimmed)) return '';
+  if (/(?:^|[\s,(])(?:javascript|vbscript)\s*:/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+function sanitizeCssBackdropFilter(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'none') return '';
+  if (/url\s*\(\s*['"]?\s*(?:javascript|vbscript)\s*:/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+function defaultPaletteForArchetype(archetype) {
+  if (DOM_ARCHETYPES.has(archetype) || archetype === 'svg-glass') return [];
+  if (archetype === 'aurora-mesh' || archetype === 'fluid-sim') {
+    return ['#0b1020', '#38bdf8', '#a855f7', '#f472b6'];
+  }
+  if (archetype === 'liquid-metal') return ['#0f172a', '#cbd5e1'];
+  return ['#0b1020', '#e2e8f0'];
 }
 
 export function createDefaultIr(partial = {}) {
   const archetype = IR_ARCHETYPES.includes(partial.archetype) ? partial.archetype : 'liquid-glass';
-  const width = Math.round(clamp(partial.geometry?.width, 32, 2400, 320));
-  const height = Math.round(clamp(partial.geometry?.height, 32, 2400, 200));
+  const width = Math.round(clamp(partial.geometry?.width, 16, 4096, 320));
+  const height = Math.round(clamp(partial.geometry?.height, 16, 4096, 200));
   const minDim = Math.min(width, height);
   const radius = round(clamp(partial.geometry?.radius, 0, minDim / 2, Math.min(28, minDim * 0.18)), 1);
+  const borderRadiusCss = String(partial.geometry?.borderRadiusCss || `${radius}px`);
+
+  const stratDefaults = defaultStrategyForArchetype(
+    archetype,
+    partial.strategy?.renderMode || partial.optics?.renderMode,
+  );
+  const strategyPrimary = IR_STRATEGIES.includes(partial.strategy?.primary)
+    ? partial.strategy.primary
+    : stratDefaults.primary;
+  const strategyRenderMode = IR_RENDER_MODES.includes(partial.strategy?.renderMode)
+    ? partial.strategy.renderMode
+    : IR_RENDER_MODES.includes(partial.optics?.renderMode)
+      ? partial.optics.renderMode
+      : stratDefaults.renderMode;
+
+  const sourceKind =
+    partial.source?.kind === 'video' || partial.source?.kind === 'custom'
+      ? partial.source.kind
+      : 'url';
+
+  // Preserve explicitly supplied palette (even 1-2 monochrome colors or []) without neon padding.
+  const palette = Array.isArray(partial.optics?.palette)
+    ? partial.optics.palette.filter((c) => typeof c === 'string' && c.trim()).slice(0, 6)
+    : defaultPaletteForArchetype(archetype);
+
+  const defaultPassKind = defaultPassKindForStrategy(strategyPrimary, strategyRenderMode, archetype);
+
+  const structure = {
+    rootTag: String(partial.structure?.rootTag || 'div'),
+    role: partial.structure?.role || null,
+    ariaLabel: partial.structure?.ariaLabel || null,
+    layout: {
+      display: String(partial.structure?.layout?.display || 'flex'),
+      flexDirection: String(partial.structure?.layout?.flexDirection || 'column'),
+      alignItems: String(partial.structure?.layout?.alignItems || 'stretch'),
+      justifyContent: String(partial.structure?.layout?.justifyContent || 'flex-start'),
+      gap: String(partial.structure?.layout?.gap || '0px'),
+      padding: String(partial.structure?.layout?.padding || '0px'),
+      gridTemplateColumns: String(partial.structure?.layout?.gridTemplateColumns || 'none'),
+      position: String(partial.structure?.layout?.position || 'relative'),
+    },
+    controls: Array.isArray(partial.structure?.controls) ? partial.structure.controls.slice(0, 24) : [],
+    nodes: Array.isArray(partial.structure?.nodes) ? partial.structure.nodes.slice(0, 80) : [],
+    states:
+      partial.structure?.states && typeof partial.structure.states === 'object'
+        ? { ...partial.structure.states }
+        : {},
+    svgFilters: Array.isArray(partial.structure?.svgFilters)
+      ? partial.structure.svgFilters.slice(0, 12)
+      : [],
+    rootPseudoBefore:
+      partial.structure?.rootPseudoBefore &&
+      typeof partial.structure.rootPseudoBefore === 'object' &&
+      !Array.isArray(partial.structure.rootPseudoBefore)
+        ? { ...partial.structure.rootPseudoBefore }
+        : null,
+    rootPseudoAfter:
+      partial.structure?.rootPseudoAfter &&
+      typeof partial.structure.rootPseudoAfter === 'object' &&
+      !Array.isArray(partial.structure.rootPseudoAfter)
+        ? { ...partial.structure.rootPseudoAfter }
+        : null,
+  };
+
+  const domSlots = {
+    title: String(partial.domSlots?.title || ''),
+    subtitle: String(partial.domSlots?.subtitle || ''),
+    background: String(partial.domSlots?.background || '#0b1020'),
+    backgroundImage: sanitizeCssBackgroundImage(partial.domSlots?.backgroundImage),
+    surfaceBg: String(partial.domSlots?.surfaceBg || 'rgba(255,255,255,0.08)'),
+    surfaceBackgroundImage: sanitizeCssBackgroundImage(partial.domSlots?.surfaceBackgroundImage),
+    backdropFilter: sanitizeCssBackdropFilter(partial.domSlots?.backdropFilter),
+    textColor: String(partial.domSlots?.textColor || '#f8fafc'),
+    mutedTextColor: String(partial.domSlots?.mutedTextColor || 'rgba(248,250,252,0.72)'),
+    accentColor: String(partial.domSlots?.accentColor || ''),
+    fontFamily: String(partial.domSlots?.fontFamily || 'Inter, system-ui, -apple-system, sans-serif'),
+    fontSize: String(partial.domSlots?.fontSize || '14px'),
+    fontWeight: String(partial.domSlots?.fontWeight || '500'),
+    border: partial.domSlots?.border !== undefined ? String(partial.domSlots.border) : '1px solid rgba(255,255,255,0.16)',
+    boxShadow: partial.domSlots?.boxShadow !== undefined ? String(partial.domSlots.boxShadow) : '0 18px 50px rgba(0,0,0,0.35)',
+    elements: Array.isArray(partial.domSlots?.elements) ? partial.domSlots.elements.slice(0, 16) : [],
+  };
+
+  const defaultName =
+    archetype === 'liquid-metal'
+      ? 'LiquidMetalSurface'
+      : archetype === 'liquid-glass'
+        ? 'LiquidGlassCard'
+        : archetype === 'svg-glass'
+          ? 'SvgGlassSurface'
+          : archetype === 'css-backdrop'
+            ? 'GlassBackdropCard'
+            : archetype === 'interactive-dom'
+              ? 'InteractiveComponent'
+              : archetype === 'kinetic-dom'
+                ? 'KineticComponent'
+                : 'UnmadeComponent';
+
+  const baseProvenance = {
+    geometry: 'default',
+    optics: 'default',
+    kinematics: 'default',
+    palette: palette.length ? 'default' : 'default',
+  };
+
+  const geometryObj = {
+    width,
+    height,
+    radius,
+    borderRadiusCss,
+    squircleN: round(clamp(partial.geometry?.squircleN, 2.0, 8.0, 2.0), 2),
+    bevelWidth: round(clamp(partial.geometry?.bevelWidth, 2, Math.max(2, minDim * 0.45), Math.min(22, minDim * 0.14)), 1),
+    aspect: round(width / Math.max(1, height), 3),
+    metaball: Boolean(partial.geometry?.metaball),
+  };
+  if (Number.isFinite(Number(partial.geometry?.stageWidth))) {
+    geometryObj.stageWidth = Math.round(clamp(partial.geometry.stageWidth, 16, 4096, width));
+  }
+  if (Number.isFinite(Number(partial.geometry?.stageHeight))) {
+    geometryObj.stageHeight = Math.round(clamp(partial.geometry.stageHeight, 16, 4096, height));
+  }
+
+  const sourceObj = {
+    kind: sourceKind,
+    ref: String(partial.source?.ref || ''),
+    selector: partial.source?.selector || null,
+  };
+  if (partial.source?.fps !== undefined) sourceObj.fps = partial.source.fps;
+  if (partial.source?.frameCount !== undefined) sourceObj.frameCount = partial.source.frameCount;
+  if (partial.source?.durationSec !== undefined) sourceObj.durationSec = partial.source.durationSec;
+
+  const passes =
+    Array.isArray(partial.passes) && partial.passes.length > 0
+      ? partial.passes.map((p, idx) => ({
+          id: String(p?.id || `pass-${idx}`),
+          kind: VALID_PASS_KINDS.has(p?.kind) ? p.kind : defaultPassKind,
+          fragmentFile: p?.fragmentFile || null,
+          vertexFile: p?.vertexFile || null,
+          inputs: Array.isArray(p?.inputs) ? p.inputs : [],
+          output: String(p?.output || 'screen'),
+          ...(p?.measuredUniforms && typeof p.measuredUniforms === 'object'
+            ? { measuredUniforms: p.measuredUniforms }
+            : {}),
+          ...(p?.isMultiPassUnsupported ? { isMultiPassUnsupported: true } : {}),
+        }))
+      : [
+          {
+            id: 'main',
+            kind: defaultPassKind,
+            fragmentFile: null,
+            vertexFile: null,
+            inputs: [],
+            output: 'screen',
+          },
+        ];
+
+  const svgDisplacementScale = round(clamp(partial.optics?.svgDisplacementScale, 0, 120, 28), 1);
 
   return {
-    version: '2.0',
-    name: pascalCase(partial.name, archetype === 'liquid-metal' ? 'LiquidMetalSurface' : archetype === 'liquid-glass' ? 'LiquidGlassCard' : 'UnmadeComponent'),
-    source: {
-      kind: partial.source?.kind === 'video' ? 'video' : 'url',
-      ref: String(partial.source?.ref || ''),
-      selector: partial.source?.selector || null,
+    version: '3.0',
+    name: pascalCase(partial.name, defaultName),
+    source: sourceObj,
+    strategy: {
+      primary: strategyPrimary,
+      renderMode: strategyRenderMode,
+      confidence: round(clamp(partial.strategy?.confidence, 0, 1, stratDefaults.confidence), 2),
+      rationale: String(partial.strategy?.rationale || stratDefaults.rationale),
+      requiresAgentRefinement: Boolean(partial.strategy?.requiresAgentRefinement),
+      limitations: Array.isArray(partial.strategy?.limitations)
+        ? partial.strategy.limitations.map(String).slice(0, 12)
+        : [],
     },
     archetype,
-    geometry: {
-      width,
-      height,
-      radius,
-      squircleN: round(clamp(partial.geometry?.squircleN, 2.0, 8.0, 2.0), 2),
-      bevelWidth: round(clamp(partial.geometry?.bevelWidth, 2, minDim * 0.45, Math.min(22, minDim * 0.14)), 1),
-      aspect: round(width / Math.max(1, height), 3),
-      metaball: Boolean(partial.geometry?.metaball),
+    provenance: {
+      ...baseProvenance,
+      ...sanitizeProvenance(partial.provenance),
     },
+    geometry: geometryObj,
+    structure,
     optics: {
+      renderMode: strategyRenderMode,
       refraction: round(clamp(partial.optics?.refraction, 0.0, 0.25, 0.045), 4),
       dispersion: round(clamp(partial.optics?.dispersion, 0.0, 0.6, 0.18), 4),
       bevelExponent: round(clamp(partial.optics?.bevelExponent, 0.5, 4.0, 1.6), 3),
       fresnelPower: round(clamp(partial.optics?.fresnelPower, 1.0, 6.0, 3.0), 3),
       rimIntensity: round(clamp(partial.optics?.rimIntensity, 0.0, 1.5, 0.45), 3),
-      tint: Array.isArray(partial.optics?.tint) && partial.optics.tint.length >= 3
-        ? partial.optics.tint.slice(0, 3).map((v) => round(clamp(v, 0, 1, 0.95), 3))
-        : [0.92, 0.96, 1.0],
+      tint:
+        Array.isArray(partial.optics?.tint) && partial.optics.tint.length >= 3
+          ? partial.optics.tint.slice(0, 3).map((v) => round(clamp(v, 0, 1, 0.95), 3))
+          : [0.92, 0.96, 1.0],
       metalness: round(clamp(partial.optics?.metalness, 0.0, 1.5, 1.0), 3),
       iridescence: round(clamp(partial.optics?.iridescence, 0.0, 1.2, 0.0), 3),
       rippleScale: round(clamp(partial.optics?.rippleScale, 0.5, 24.0, 4.5), 3),
@@ -116,58 +587,73 @@ export function createDefaultIr(partial = {}) {
       glitter: round(clamp(partial.optics?.glitter, 0.0, 1.5, 0.35), 3),
       curl: round(clamp(partial.optics?.curl, 0.1, 4.0, 1.35), 3),
       viscosity: round(clamp(partial.optics?.viscosity, 0.1, 10.0, 3.5), 3),
-      palette: Array.isArray(partial.optics?.palette) && partial.optics.palette.length >= 2
-        ? partial.optics.palette.slice(0, 4)
-        : ['#0b1020', '#38bdf8', '#a855f7', '#f472b6'],
-      svgDisplacementScale: round(clamp(partial.optics?.svgDisplacementScale, 0, 120, 28), 1),
-      renderMode: partial.optics?.renderMode || (archetype === 'liquid-glass' ? 'webgl2' : archetype === 'kinetic-dom' ? 'dom' : 'webgl2'),
+      palette,
+      svgDisplacementScale,
     },
     kinematics: {
-      motionType: partial.kinematics?.motionType || 'underdamped',
+      motionType: String(partial.kinematics?.motionType || (DOM_ARCHETYPES.has(archetype) ? 'static' : 'underdamped')),
       stiffness: round(clamp(partial.kinematics?.stiffness, 20, 1800, 260), 2),
       damping: round(clamp(partial.kinematics?.damping, 1, 200, 22), 2),
       mass: round(clamp(partial.kinematics?.mass, 0.1, 10, 1.0), 2),
-      bezier: Array.isArray(partial.kinematics?.bezier) && partial.kinematics.bezier.length === 4
-        ? partial.kinematics.bezier.map((v) => round(clamp(v, -2, 3, 0.25), 3))
-        : [0.22, 1.0, 0.36, 1.0],
-      durationS: round(clamp(partial.kinematics?.durationS, 0.05, 10.0, 0.45), 3),
+      zeta: partial.kinematics?.zeta != null && Number.isFinite(Number(partial.kinematics.zeta))
+        ? round(Number(partial.kinematics.zeta), 4)
+        : null,
+      omega: partial.kinematics?.omega != null && Number.isFinite(Number(partial.kinematics.omega))
+        ? round(Number(partial.kinematics.omega), 4)
+        : null,
+      bezier:
+        Array.isArray(partial.kinematics?.bezier) && partial.kinematics.bezier.length === 4
+          ? partial.kinematics.bezier.map((v) => round(clamp(v, -2, 3, 0.25), 3))
+          : [0.22, 1.0, 0.36, 1.0],
+      durationS: round(clamp(partial.kinematics?.durationS, 0.05, 30.0, 0.45), 3),
+      r2: partial.kinematics?.r2 != null && Number.isFinite(Number(partial.kinematics.r2))
+        ? round(clamp(partial.kinematics.r2, -10, 1, 0), 4)
+        : null,
+      rmsePx: partial.kinematics?.rmsePx != null && Number.isFinite(Number(partial.kinematics.rmsePx))
+        ? round(Math.max(0, Number(partial.kinematics.rmsePx)), 3)
+        : null,
       flowHz: round(clamp(partial.kinematics?.flowHz, -20, 20, 0.0), 3),
-      pointerReactive: partial.kinematics?.pointerReactive !== undefined ? Boolean(partial.kinematics.pointerReactive) : true,
+      pointerReactive:
+        partial.kinematics?.pointerReactive !== undefined
+          ? Boolean(partial.kinematics.pointerReactive)
+          : SHADER_ARCHETYPES.has(archetype),
       draggable: Boolean(partial.kinematics?.draggable),
-      tiltDegrees: round(clamp(partial.kinematics?.tiltDegrees, 0, 35, 8), 1),
+      tiltDegrees: round(clamp(partial.kinematics?.tiltDegrees, 0, 35, archetype === 'holo-card-3d' ? 12 : 6), 1),
       magnetStrength: round(clamp(partial.kinematics?.magnetStrength, 0, 1, 0.25), 2),
-      phases: Array.isArray(partial.kinematics?.phases) ? partial.kinematics.phases.slice(0, 6) : [],
+      loop: Boolean(partial.kinematics?.loop),
+      phases: Array.isArray(partial.kinematics?.phases) ? partial.kinematics.phases.slice(0, 12) : [],
+      trajectories: Array.isArray(partial.kinematics?.trajectories)
+        ? partial.kinematics.trajectories.slice(0, 24)
+        : [],
+      cssAnimations: Array.isArray(partial.kinematics?.cssAnimations)
+        ? partial.kinematics.cssAnimations.slice(0, 24)
+        : [],
     },
-    passes: Array.isArray(partial.passes) && partial.passes.length > 0
-      ? partial.passes
-      : [
-          {
-            id: 'main',
-            kind: archetype === 'kinetic-dom' ? 'dom-css' : 'archetype',
-            fragmentFile: null,
-            vertexFile: null,
-            inputs: [],
-            output: 'screen',
-          },
-        ],
-    uniforms: partial.uniforms && typeof partial.uniforms === 'object' ? partial.uniforms : {
-      uTime: { binding: 'clock', rate: 1.0 },
-      uPointer: { binding: 'pointer_spring', stiffness: 240, damping: 22 },
-    },
-    domSlots: {
-      title: String(partial.domSlots?.title || ''),
-      subtitle: String(partial.domSlots?.subtitle || ''),
-      background: String(partial.domSlots?.background || '#0b1020'),
-      surfaceBg: String(partial.domSlots?.surfaceBg || 'rgba(255,255,255,0.08)'),
-      textColor: String(partial.domSlots?.textColor || '#f8fafc'),
-      fontFamily: String(partial.domSlots?.fontFamily || 'Inter, system-ui, -apple-system, sans-serif'),
-      border: partial.domSlots?.border || '1px solid rgba(255,255,255,0.16)',
-      boxShadow: partial.domSlots?.boxShadow || '0 18px 50px rgba(0,0,0,0.35)',
-      elements: Array.isArray(partial.domSlots?.elements) ? partial.domSlots.elements.slice(0, 12) : [],
-    },
-    props: Array.isArray(partial.props) && partial.props.length > 0 ? partial.props : defaultPropsForArchetype(archetype),
+    passes,
+    uniforms:
+      partial.uniforms && typeof partial.uniforms === 'object'
+        ? partial.uniforms
+        : SHADER_ARCHETYPES.has(archetype)
+          ? {
+              uTime: { binding: 'clock', rate: 1.0 },
+              uPointer: { binding: 'pointer_spring', stiffness: 240, damping: 22 },
+            }
+          : {},
+    domSlots,
+    props:
+      Array.isArray(partial.props) && partial.props.length > 0
+        ? partial.props
+        : defaultPropsForArchetype(archetype, {
+            controls: structure.controls,
+            title: domSlots.title,
+            subtitle: domSlots.subtitle,
+            radius,
+            svgDisplacementScale,
+          }),
     autotune: {
       ran: Boolean(partial.autotune?.ran),
+      keptResult: Boolean(partial.autotune?.keptResult),
+      ...(partial.autotune?.reason !== undefined ? { reason: String(partial.autotune.reason) } : {}),
       lossBefore: partial.autotune?.lossBefore ?? null,
       lossAfter: partial.autotune?.lossAfter ?? null,
       evals: Number(partial.autotune?.evals || 0),
@@ -179,85 +665,491 @@ export function createDefaultIr(partial = {}) {
 export function validateIr(ir) {
   const errors = [];
   if (!ir || typeof ir !== 'object') return { valid: false, errors: ['IR must be an object'] };
-  if (ir.version !== '2.0') errors.push(`unsupported version "${ir.version}"`);
-  if (!IR_ARCHETYPES.includes(ir.archetype)) errors.push(`invalid archetype "${ir.archetype}"`);
-  if (!ir.geometry || !Number.isFinite(ir.geometry.width) || ir.geometry.width < 16) errors.push('invalid geometry.width');
-  if (!ir.geometry || !Number.isFinite(ir.geometry.height) || ir.geometry.height < 16) errors.push('invalid geometry.height');
-  if (!ir.optics || typeof ir.optics !== 'object') errors.push('missing optics');
-  if (!ir.kinematics || typeof ir.kinematics !== 'object') errors.push('missing kinematics');
-  if (!Array.isArray(ir.passes) || ir.passes.length === 0) errors.push('passes must be a non-empty array');
+
+  if (ir.version !== '3.0') {
+    errors.push(`unsupported version "${ir.version}" (expected "3.0")`);
+  }
+
+  if (!ir.source || typeof ir.source !== 'object') {
+    errors.push('missing source');
+  } else if (!['url', 'video', 'custom'].includes(ir.source.kind)) {
+    errors.push(`invalid source.kind "${ir.source.kind}"`);
+  }
+
+  if (!ir.strategy || typeof ir.strategy !== 'object') {
+    errors.push('missing strategy');
+  } else {
+    if (!IR_STRATEGIES.includes(ir.strategy.primary)) {
+      errors.push(`invalid strategy.primary "${ir.strategy.primary}"`);
+    }
+    if (!IR_RENDER_MODES.includes(ir.strategy.renderMode)) {
+      errors.push(`invalid strategy.renderMode "${ir.strategy.renderMode}"`);
+    }
+    if (!Number.isFinite(ir.strategy.confidence) || ir.strategy.confidence < 0 || ir.strategy.confidence > 1) {
+      errors.push('strategy.confidence must be between 0 and 1');
+    }
+  }
+
+  if (!IR_ARCHETYPES.includes(ir.archetype)) {
+    errors.push(`invalid archetype "${ir.archetype}"`);
+  }
+
+  if (!ir.geometry || typeof ir.geometry !== 'object') {
+    errors.push('missing geometry');
+  } else {
+    if (!Number.isFinite(ir.geometry.width) || ir.geometry.width < 16 || ir.geometry.width > 8192) {
+      errors.push('invalid geometry.width');
+    }
+    if (!Number.isFinite(ir.geometry.height) || ir.geometry.height < 16 || ir.geometry.height > 8192) {
+      errors.push('invalid geometry.height');
+    }
+    if (!Number.isFinite(ir.geometry.radius) || ir.geometry.radius < 0) {
+      errors.push('invalid geometry.radius');
+    }
+  }
+
+  if (!ir.optics || typeof ir.optics !== 'object') {
+    errors.push('missing optics');
+  } else {
+    if (ir.optics.refraction !== undefined && (!Number.isFinite(ir.optics.refraction) || ir.optics.refraction < 0 || ir.optics.refraction > 1)) {
+      errors.push('invalid optics.refraction');
+    }
+    if (ir.optics.speed !== undefined && (!Number.isFinite(ir.optics.speed) || ir.optics.speed < 0 || ir.optics.speed > 20)) {
+      errors.push('invalid optics.speed');
+    }
+  }
+
+  if (!ir.kinematics || typeof ir.kinematics !== 'object') {
+    errors.push('missing kinematics');
+  } else {
+    if (!Number.isFinite(ir.kinematics.durationS) || ir.kinematics.durationS <= 0 || ir.kinematics.durationS > 120) {
+      errors.push('invalid kinematics.durationS');
+    }
+    if (!Number.isFinite(ir.kinematics.stiffness) || ir.kinematics.stiffness < 0) {
+      errors.push('invalid kinematics.stiffness');
+    }
+    if (!Number.isFinite(ir.kinematics.damping) || ir.kinematics.damping < 0) {
+      errors.push('invalid kinematics.damping');
+    }
+  }
+
+  if (!Array.isArray(ir.passes) || ir.passes.length === 0) {
+    errors.push('passes must be a non-empty array');
+  } else {
+    ir.passes.forEach((p, idx) => {
+      if (!p || typeof p !== 'object') {
+        errors.push(`passes[${idx}] must be an object`);
+        return;
+      }
+      if (!p.id || typeof p.id !== 'string') errors.push(`passes[${idx}].id must be a non-empty string`);
+      if (!VALID_PASS_KINDS.has(p.kind)) errors.push(`passes[${idx}].kind "${p.kind}" is invalid`);
+      if (!p.output || typeof p.output !== 'string') errors.push(`passes[${idx}].output must be a string`);
+    });
+  }
+
+  if (ir.structure && typeof ir.structure === 'object') {
+    for (const pseudoKey of ['rootPseudoBefore', 'rootPseudoAfter']) {
+      const ps = ir.structure[pseudoKey];
+      if (ps !== undefined && ps !== null && (typeof ps !== 'object' || Array.isArray(ps))) {
+        errors.push(`structure.${pseudoKey} must be an object or null`);
+      }
+    }
+  }
+
+  if (ir.domSlots && typeof ir.domSlots === 'object') {
+    for (const cssKey of ['backgroundImage', 'surfaceBackgroundImage', 'backdropFilter']) {
+      const v = ir.domSlots[cssKey];
+      if (v !== undefined && typeof v !== 'string') {
+        errors.push(`domSlots.${cssKey} must be a string`);
+      }
+    }
+  }
+
   return { valid: errors.length === 0, errors };
 }
 
-function mapMaterialHintToArchetype(hint, forensics = {}) {
+function parseBorderRadiusPx(rawBorderRadius, width, height) {
+  const token = String(rawBorderRadius || '').trim().split(/\s+/)[0];
+  if (!token) return null;
+  const minDim = Math.min(width, height);
+  if (token.endsWith('%')) {
+    const pct = parseFloat(token.slice(0, -1));
+    if (!Number.isFinite(pct) || pct < 0) return null;
+    return round(Math.min(minDim / 2, (pct / 100) * minDim), 1);
+  }
+  const px = parsePx(token);
+  if (px !== null && Number.isFinite(px) && px >= 0) {
+    return round(Math.min(minDim / 2, px), 1);
+  }
+  return null;
+}
+
+function parseCssDurationS(raw) {
+  const s = String(raw || '').trim();
+  const ms = /^([\d.]+)ms$/i.exec(s);
+  if (ms) return Number(ms[1]) / 1000;
+  const sec = /^([\d.]+)s$/i.exec(s);
+  if (sec) return Number(sec[1]);
+  return null;
+}
+
+function parseCssEasing(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  const cb = /cubic-bezier\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/.exec(s);
+  if (cb) return [Number(cb[1]), Number(cb[2]), Number(cb[3]), Number(cb[4])];
+  if (s === 'linear') return [0, 0, 1, 1];
+  if (s === 'ease-in') return [0.42, 0, 1, 1];
+  if (s === 'ease-out') return [0, 0, 0.58, 1];
+  if (s === 'ease-in-out') return [0.42, 0, 0.58, 1];
+  if (s === 'ease') return [0.25, 0.1, 0.25, 1];
+  return null;
+}
+
+function extractCssAnimationsAndTransitions(blueprint, tokens, probe) {
+  const cssAnimations = [];
+  const seenAnim = new Set();
+  let measuredDurationS = null;
+  let measuredBezier = null;
+  let hasInfiniteLoop = false;
+
+  // 1. WAAPI animations captured by probe or blueprint
+  const waapi = [...(probe?.waapiAnimations || []), ...(blueprint?.waapiAnimations || [])];
+  for (const a of waapi) {
+    const name = String(a?.name || a?.animationName || a?.id || 'waapi-anim');
+    const durationMs = Number(a?.durationMs ?? a?.duration ?? 0);
+    const easing = String(a?.easing || 'ease');
+    const iterations = a?.iterations ?? 1;
+    if (iterations === Infinity || iterations === 'infinite') hasInfiniteLoop = true;
+    const key = `${name}|${durationMs}|${easing}`;
+    if (!seenAnim.has(key)) {
+      seenAnim.add(key);
+      cssAnimations.push({
+        name,
+        durationMs: Number.isFinite(durationMs) ? durationMs : 0,
+        easing,
+        iterations: iterations === Infinity ? 'infinite' : iterations,
+        pseudoElement: a?.pseudoElement || null,
+        keyframes: Array.isArray(a?.keyframes) ? a.keyframes.slice(0, 12) : undefined,
+      });
+    }
+    if (measuredDurationS === null && durationMs > 0) measuredDurationS = durationMs / 1000;
+    if (!measuredBezier) measuredBezier = parseCssEasing(easing);
+  }
+
+  // 2. CSS @keyframes matched with element styles.animation
+  const kfByName = new Map();
+  for (const kf of [...(tokens?.cssKeyframes || []), ...(blueprint?.cssKeyframes || [])]) {
+    if (kf?.name) kfByName.set(kf.name, kf.stops || kf.keyframes || []);
+  }
+
+  const styledNodes = [blueprint?.root, ...(blueprint?.elements || [])].filter(Boolean);
+  for (const el of styledNodes) {
+    const animStr = el?.styles?.animation;
+    if (animStr && animStr !== 'none') {
+      const tokensArr = animStr.trim().split(/\s+/);
+      const name = tokensArr[0] || 'css-anim';
+      const durS = tokensArr.map(parseCssDurationS).find((v) => v !== null) ?? 0;
+      const easing =
+        /cubic-bezier\([^)]*\)/i.exec(animStr)?.[0] ||
+        tokensArr.find((t) => /ease|linear|steps/i.test(t)) ||
+        'ease';
+      const isInf = /\binfinite\b/i.test(animStr);
+      if (isInf) hasInfiniteLoop = true;
+      const key = `${name}|${Math.round(durS * 1000)}|${easing}`;
+      if (!seenAnim.has(key)) {
+        seenAnim.add(key);
+        const stops = kfByName.get(name);
+        cssAnimations.push({
+          name,
+          durationMs: Math.round(durS * 1000),
+          easing,
+          iterations: isInf ? 'infinite' : 1,
+          pseudoElement: null,
+          ...(stops?.length ? { keyframes: stops } : {}),
+        });
+      }
+      if (measuredDurationS === null && durS > 0) measuredDurationS = durS;
+      if (!measuredBezier) measuredBezier = parseCssEasing(easing);
+    }
+
+    const transStr = el?.styles?.transition;
+    if (transStr && transStr !== 'none') {
+      // Split transitions on top-level commas (outside cubic-bezier(...) parentheses).
+      const firstTrans = transStr.replace(/cubic-bezier\([^)]*\)/gi, (m) => m.replace(/,/g, ';')).split(',')[0];
+      const parts = firstTrans.trim().split(/\s+/);
+      const durS = parts.map(parseCssDurationS).find((v) => v !== null);
+      if (measuredDurationS === null && durS !== null && durS > 0) measuredDurationS = durS;
+      if (!measuredBezier) {
+        const bez = parseCssEasing(transStr);
+        if (bez) measuredBezier = bez;
+      }
+    }
+  }
+
+  // 3. Any standalone @keyframes not yet added
+  for (const [name, stops] of kfByName.entries()) {
+    if (!cssAnimations.some((a) => a.name === name)) {
+      cssAnimations.push({
+        name,
+        durationMs: 1000,
+        easing: 'ease',
+        iterations: 'infinite',
+        pseudoElement: null,
+        keyframes: stops,
+      });
+    }
+  }
+
+  return {
+    cssAnimations: cssAnimations.slice(0, 24),
+    measuredDurationS,
+    measuredBezier,
+    hasInfiniteLoop,
+  };
+}
+
+function inferControlsFromBlueprint(blueprint) {
+  if (Array.isArray(blueprint?.controls) && blueprint.controls.length > 0) {
+    return blueprint.controls.slice(0, 24);
+  }
+  const elements = blueprint?.elements || [];
+  const controls = [];
+
+  const tabs = elements.filter((e) => e.role === 'tab');
+  if (tabs.length >= 2) {
+    const activeIdx = Math.max(
+      0,
+      tabs.findIndex((t) => t.ariaSelected === true || t.ariaSelected === 'true'),
+    );
+    controls.push({
+      kind: 'tabs',
+      labels: tabs.map((t, i) => t.text || t.ariaLabel || `Tab ${i + 1}`).slice(0, 12),
+      activeIndex: activeIdx,
+      keyboardPattern: 'arrow-horizontal',
+    });
+  }
+
+  const switches = elements.filter(
+    (e) => e.role === 'switch' || (e.tag === 'input' && e.inputType === 'checkbox'),
+  );
+  if (switches.length > 0) {
+    const sw = switches[0];
+    controls.push({
+      kind: 'toggle',
+      labels: [sw.text || sw.ariaLabel || 'Toggle'],
+      activeIndex: 0,
+      checked: Boolean(sw.ariaChecked === true || sw.ariaChecked === 'true' || sw.checked),
+      keyboardPattern: 'space-enter',
+    });
+  }
+
+  const sliders = elements.filter(
+    (e) => e.role === 'slider' || (e.tag === 'input' && e.inputType === 'range'),
+  );
+  if (sliders.length > 0) {
+    controls.push({
+      kind: 'slider',
+      labels: [sliders[0].ariaLabel || 'Slider'],
+      activeIndex: 0,
+      keyboardPattern: 'arrow-horizontal',
+    });
+  }
+
+  const accordions = elements.filter(
+    (e) => e.tag === 'summary' || e.tag === 'details' || e.ariaExpanded !== undefined && e.ariaExpanded !== null,
+  );
+  if (accordions.length > 0 && tabs.length === 0) {
+    controls.push({
+      kind: 'accordion',
+      labels: accordions.map((a, i) => a.text || a.ariaLabel || `Section ${i + 1}`).slice(0, 12),
+      activeIndex: Math.max(0, accordions.findIndex((a) => a.ariaExpanded === true || a.ariaExpanded === 'true')),
+      keyboardPattern: 'space-enter',
+    });
+  }
+
+  if (controls.length === 0) {
+    const buttons = elements.filter((e) => e.tag === 'button' || e.role === 'button');
+    if (buttons.length >= 2) {
+      const pressedIdx = buttons.findIndex((b) => b.ariaPressed === true || b.ariaPressed === 'true');
+      controls.push({
+        kind: pressedIdx >= 0 ? 'segmented' : 'button',
+        labels: buttons.map((b, i) => b.text || b.ariaLabel || `Button ${i + 1}`).slice(0, 12),
+        activeIndex: Math.max(0, pressedIdx),
+        keyboardPattern: pressedIdx >= 0 ? 'arrow-horizontal' : 'space-enter',
+      });
+    } else if (buttons.length === 1) {
+      controls.push({
+        kind: 'button',
+        labels: [buttons[0].text || buttons[0].ariaLabel || 'Action'],
+        activeIndex: 0,
+        keyboardPattern: 'space-enter',
+      });
+    }
+  }
+
+  return controls;
+}
+
+function getTargetScopedSvgFilters(blueprint, material) {
+  if (Array.isArray(blueprint?.targetSvgFilters)) {
+    return blueprint.targetSvgFilters;
+  }
+  const allFilters = blueprint?.svgFilters || [];
+  if (allFilters.length === 0) return [];
+
+  // Scope to filter IDs referenced by target elements' filter or backdropFilter CSS.
+  const referencedIds = new Set();
+  for (const el of blueprint?.elements || []) {
+    for (const prop of [el?.styles?.filter, el?.styles?.backdropFilter]) {
+      if (!prop) continue;
+      for (const m of String(prop).matchAll(/url\(\s*['"]?#([^'")\s]+)['"]?\s*\)/gi)) {
+        referencedIds.add(m[1]);
+      }
+    }
+  }
+
+  if (referencedIds.size > 0) {
+    return allFilters.filter((f) => f.id && referencedIds.has(f.id));
+  }
+  if (material?.hasSvgDisplacement) {
+    return allFilters.filter((f) =>
+      (f.primitives || []).some((p) => String(p.tag || p).toLowerCase() === 'fedisplacementmap'),
+    );
+  }
+  return [];
+}
+
+function mapMaterialHintToArchetype(hint, targetShaders = [], material = {}, hasCssMotion = false) {
   const h = String(hint || '').toLowerCase();
-  if (h.startsWith('liquid-glass') || h === 'frosted-glass') return 'liquid-glass';
+  const hasTargetWebGL = targetShaders.length > 0 || Boolean(material?.hasTargetWebGL);
+
+  if (h === 'svg-glass' || (material?.hasSvgDisplacement && !hasTargetWebGL)) return 'svg-glass';
+  if (h === 'css-backdrop' || (h === 'frosted-glass' && !hasTargetWebGL && !material?.hasSvgDisplacement)) {
+    return 'css-backdrop';
+  }
+  if (h.startsWith('liquid-glass')) {
+    return hasTargetWebGL ? 'liquid-glass' : material?.hasSvgDisplacement ? 'svg-glass' : 'css-backdrop';
+  }
   if (h.startsWith('liquid-metal')) return 'liquid-metal';
   if (h.includes('fluid')) return 'fluid-sim';
   if (h.includes('aurora') || h.includes('mesh')) return 'aurora-mesh';
   if (h.includes('holo') || h.includes('3d')) return 'holo-card-3d';
+  if (h === 'captured-shader') return 'captured-shader';
   if (h === 'shader-surface') {
-    const allClean = (forensics.shaders || []).map((s) => JSON.stringify(s.features || {})).join(' ');
-    if (/"hasFluid":true/.test(allClean)) return 'fluid-sim';
-    if (/"hasAurora":true/.test(allClean)) return 'aurora-mesh';
-    if (/"hasRefraction":true/.test(allClean)) return 'liquid-glass';
-    if (/"hasIridescence":true/.test(allClean)) return 'liquid-metal';
-    return forensics.shaders?.length ? 'custom-shader' : 'aurora-mesh';
+    const allFeatures = targetShaders.map((s) => JSON.stringify(s.features || {})).join(' ');
+    if (/"hasFluid":true/.test(allFeatures)) return 'fluid-sim';
+    if (/"hasAurora":true/.test(allFeatures)) return 'aurora-mesh';
+    if (/"hasRefraction":true/.test(allFeatures)) return 'liquid-glass';
+    if (/"hasIridescence":true/.test(allFeatures)) return 'liquid-metal';
+    return targetShaders.length > 0 ? 'captured-shader' : 'interactive-dom';
   }
-  return 'kinetic-dom';
+  if (h === 'kinetic-dom') return 'kinetic-dom';
+  if (h === 'interactive-dom' || h === 'interactive-ui') {
+    return hasCssMotion ? 'kinetic-dom' : 'interactive-dom';
+  }
+  return hasCssMotion ? 'kinetic-dom' : 'interactive-dom';
 }
 
 export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }) {
-  const archetype = mapMaterialHintToArchetype(material?.materialHint, forensics);
+  // Prefer target-scoped GPU forensics when available; fall back to global only when target* keys are absent.
+  const targetShaders = Array.isArray(forensics?.targetShaders)
+    ? forensics.targetShaders
+    : forensics?.shaders || [];
+  const targetRenderGraph =
+    forensics?.targetRenderGraph !== undefined ? forensics.targetRenderGraph : forensics?.renderGraph;
+
+  const { cssAnimations, measuredDurationS, measuredBezier, hasInfiniteLoop } =
+    extractCssAnimationsAndTransitions(blueprint, tokens, probe);
+  const hasCssMotion = cssAnimations.length > 0;
+
+  const archetype = mapMaterialHintToArchetype(
+    material?.materialHint,
+    targetShaders,
+    material,
+    hasCssMotion,
+  );
+
   const rootRect = blueprint?.root?.rect || { width: 320, height: 200 };
+  const width = Math.round(clamp(rootRect.width, 16, 4096, 320));
+  const height = Math.round(clamp(rootRect.height, 16, 4096, 200));
   const rootStyles = blueprint?.root?.styles || {};
-  const parsedRadius = parsePx(String(rootStyles.borderRadius || '').split(' ')[0]);
+  const parsedRadius = parseBorderRadiusPx(rootStyles.borderRadius, width, height);
   const rootName = slugify(blueprint?.root?.selector || blueprint?.title || archetype, 28);
 
   const primaryText = (blueprint?.elements || []).find((e) => e.text && e.text.length >= 2);
-  const secondaryText = (blueprint?.elements || []).find((e) => e.text && e.text !== primaryText?.text && e.text.length >= 2);
+  const secondaryText = (blueprint?.elements || []).find(
+    (e) => e.text && e.text !== primaryText?.text && e.text.length >= 2,
+  );
 
-  const bgPalette = [
+  // Measure palette strictly from extracted colors — NEVER pad monochrome/minimalist palettes with fake neon.
+  const measuredColors = [
     tokens?.pageBackground,
     ...(tokens?.backgrounds || []).map((b) => b.value),
     ...(tokens?.textColors || []).map((c) => c.value),
   ]
     .map((c) => rgbToHex(c))
     .filter((c) => c && /^#[0-9a-f]{6}$/i.test(c));
+  const uniquePalette = [...new Set(measuredColors)].slice(0, 6);
 
-  const uniquePalette = [...new Set(bgPalette)].slice(0, 4);
-  while (uniquePalette.length < 4) {
-    uniquePalette.push(['#0b1020', '#38bdf8', '#a855f7', '#f472b6'][uniquePalette.length]);
+  const samples = forensics?.targetUniformSamples || forensics?.uniformSamples || {};
+  const numSample = (key) => {
+    const v = samples[key];
+    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+  };
+  const vec3Sample = (key) => {
+    const v = samples[key];
+    return Array.isArray(v) && v.length >= 3 && v.slice(0, 3).every((n) => Number.isFinite(Number(n)))
+      ? v.slice(0, 3).map((n) => Number(n))
+      : null;
+  };
+  const flatMeasuredUniforms = {};
+  for (const [k, v] of Object.entries(samples)) {
+    if (!k.includes(':') && (typeof v === 'number' || Array.isArray(v))) {
+      flatMeasuredUniforms[k] = v;
+    }
   }
-
-  const samples = forensics?.uniformSamples || {};
   const iridescenceVal =
-    typeof samples.uIridescence === 'number'
-      ? samples.uIridescence
+    numSample('uIridescence') !== null
+      ? numSample('uIridescence')
       : material?.materialHint === 'liquid-metal-iridescent'
         ? 0.5
         : 0.0;
 
+  const targetSvgFilters = getTargetScopedSvgFilters(blueprint, material);
+  const hasTargetShader = targetShaders.some((s) => s.kind === 'fragment');
+
   const passes = [];
-  if (forensics?.renderGraph?.passes?.length) {
-    for (const p of forensics.renderGraph.passes.slice(0, 6)) {
+  if (targetRenderGraph?.passes?.length && SHADER_ARCHETYPES.has(archetype)) {
+    const multiPass = targetRenderGraph.passes.length > 1;
+    for (const p of targetRenderGraph.passes.slice(0, 6)) {
       passes.push({
-        id: `pass-${p.index}`,
+        id: `pass-${p.index ?? passes.length}`,
         kind: p.fragmentFile ? 'captured-glsl' : 'archetype',
         fragmentFile: p.fragmentFile || null,
         vertexFile: p.vertexFile || null,
         inputs: p.textures || [],
         output: p.target || 'screen',
+        ...(p.measuredUniforms || Object.keys(flatMeasuredUniforms).length > 0
+          ? { measuredUniforms: { ...flatMeasuredUniforms, ...(p.measuredUniforms || {}) } }
+          : {}),
+        ...(multiPass && p.isMultiPassUnsupported ? { isMultiPassUnsupported: true } : {}),
       });
     }
-  } else if (material?.hasSvgDisplacement) {
-    passes.push({ id: 'svg-refract', kind: 'svg-displacement', fragmentFile: null, vertexFile: null, inputs: [], output: 'screen' });
-  } else if (forensics?.shaders?.some((s) => s.kind === 'fragment')) {
-    const frag = forensics.shaders.find((s) => s.kind === 'fragment');
-    const vert = forensics.shaders.find((s) => s.kind === 'vertex');
+  } else if (archetype === 'svg-glass' || (material?.hasSvgDisplacement && !hasTargetShader)) {
+    passes.push({
+      id: 'svg-refract',
+      kind: 'svg-displacement',
+      fragmentFile: null,
+      vertexFile: null,
+      inputs: [],
+      output: 'screen',
+    });
+  } else if (hasTargetShader && SHADER_ARCHETYPES.has(archetype)) {
+    const frag = targetShaders.find((s) => s.kind === 'fragment');
+    const vert = targetShaders.find((s) => s.kind === 'vertex');
     passes.push({
       id: 'main',
-      kind: archetype === 'custom-shader' ? 'captured-glsl' : 'archetype',
+      kind: archetype === 'captured-shader' || archetype === 'custom-shader' ? 'captured-glsl' : 'archetype',
       fragmentFile: frag?.cleanFile || frag?.file || null,
       vertexFile: vert?.cleanFile || vert?.file || null,
       inputs: [],
@@ -266,7 +1158,7 @@ export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }
   } else {
     passes.push({
       id: 'main',
-      kind: archetype === 'kinetic-dom' ? 'dom-css' : 'archetype',
+      kind: archetype === 'kinetic-dom' ? 'dom-motion' : DOM_ARCHETYPES.has(archetype) ? 'dom-css' : 'archetype',
       fragmentFile: null,
       vertexFile: null,
       inputs: [],
@@ -279,36 +1171,158 @@ export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }
   for (const [k, info] of Object.entries(causality)) {
     uniforms[k] = info;
   }
-  if (Object.keys(uniforms).length === 0) {
+  if (Object.keys(uniforms).length === 0 && SHADER_ARCHETYPES.has(archetype)) {
     uniforms.uTime = { binding: 'clock', rate: 1.0 };
-    if (material?.pointerReactive) uniforms.uPointer = { binding: 'pointer_spring', stiffness: 240, damping: 22 };
+    if (material?.pointerReactive) {
+      uniforms.uPointer = { binding: 'pointer_spring', stiffness: 240, damping: 22 };
+    }
   }
+
+  const controls = inferControlsFromBlueprint(blueprint);
+  const nodes = (blueprint?.elements || []).slice(0, 60).map((e, idx) => ({
+    id: String(e.id || `node-${e.index ?? idx}`),
+    tag: String(e.tag || 'div'),
+    role: e.role || null,
+    text: String(e.text || ''),
+    ariaSelected: e.ariaSelected ?? null,
+    ariaPressed: e.ariaPressed ?? null,
+    ariaExpanded: e.ariaExpanded ?? null,
+    ariaLabel: e.ariaLabel ?? null,
+    href: e.href ?? null,
+    inputType: e.inputType ?? null,
+    rect: {
+      x: round(e.rect?.x ?? 0, 1),
+      y: round(e.rect?.y ?? 0, 1),
+      w: round(e.rect?.width ?? e.rect?.w ?? 0, 1),
+      h: round(e.rect?.height ?? e.rect?.h ?? 0, 1),
+    },
+    styles: e.styles && typeof e.styles === 'object' ? e.styles : {},
+    pseudoBefore: e.pseudoBefore || null,
+    pseudoAfter: e.pseudoAfter || null,
+    svgMarkup: e.svgMarkup || null,
+  }));
+
+  const svgFilters = targetSvgFilters.slice(0, 12).map((f, idx) => {
+    const prims = (f.primitives || []).map((p) => (typeof p === 'string' ? p : p.tag));
+    const dispPrim = (f.primitives || []).find(
+      (p) => typeof p === 'object' && String(p.tag || '').toLowerCase() === 'fedisplacementmap',
+    );
+    const dispScale = dispPrim ? Number(dispPrim.attrs?.scale) : null;
+    return {
+      id: String(f.id || `svg-filter-${idx}`),
+      displacementScale: Number.isFinite(dispScale) ? dispScale : null,
+      hasFeImage: prims.some((t) => String(t).toLowerCase() === 'feimage'),
+      primitives: prims,
+      markup: String(f.outerHTML || f.markup || '').slice(0, 12000),
+    };
+  });
+
+  const renderMode =
+    archetype === 'svg-glass'
+      ? 'svg-displacement'
+      : DOM_ARCHETYPES.has(archetype)
+        ? 'dom'
+        : archetype === 'holo-card-3d' && !hasTargetShader
+          ? 'dom'
+          : 'webgl2';
+
+  const stratDefaults = defaultStrategyForArchetype(archetype, renderMode);
+  const limitations = [];
+  if (passes.length > 1) limitations.push(`Multi-pass WebGL pipeline (${passes.length} passes) may need manual FBO wiring.`);
+  if (material?.hasWebGPU) limitations.push('Source uses WebGPU; emitted component targets WebGL2/DOM.');
+
+  const provenance = {
+    'geometry.size': rootRect.width && rootRect.height ? 'measured' : 'default',
+    'geometry.radius': parsedRadius !== null ? 'measured' : 'default',
+    'structure.nodes': nodes.length > 0 ? 'measured' : 'default',
+    'structure.controls': controls.length > 0 ? 'measured' : 'default',
+    'optics.palette': uniquePalette.length > 0 ? 'measured' : 'default',
+    'optics.tint': vec3Sample('uTint') ? 'measured' : 'default',
+    'optics.refraction': numSample('uRefraction') !== null ? 'measured' : 'default',
+    'optics.dispersion': numSample('uDispersion') !== null ? 'measured' : 'default',
+    'optics.metalness': numSample('uMetalness') !== null ? 'measured' : 'default',
+    'optics.iridescence': numSample('uIridescence') !== null ? 'measured' : iridescenceVal > 0 ? 'inferred' : 'default',
+    'optics.rippleScale': numSample('uRippleScale') !== null ? 'measured' : 'default',
+    'optics.speed': numSample('uSpeed') !== null ? 'measured' : 'default',
+    'optics.svgDisplacementScale': material?.displacementScales?.length ? 'measured' : 'default',
+    'kinematics.durationS': measuredDurationS !== null ? 'measured' : 'default',
+    'kinematics.bezier': measuredBezier !== null ? 'measured' : 'default',
+    'kinematics.cssAnimations': cssAnimations.length > 0 ? 'measured' : 'default',
+    'kinematics.pointerReactive': probe ? 'measured' : 'default',
+  };
 
   return createDefaultIr({
     name: rootName,
-    source: { kind: 'url', ref: forensics?.url || '', selector: forensics?.selector || blueprint?.root?.selector || null },
+    source: {
+      kind: 'url',
+      ref: forensics?.url || '',
+      selector: forensics?.selector || blueprint?.root?.selector || null,
+    },
+    strategy: {
+      ...stratDefaults,
+      renderMode,
+      requiresAgentRefinement: limitations.length > 0 || archetype === 'custom',
+      limitations,
+    },
     archetype,
+    provenance,
     geometry: {
-      width: rootRect.width || 320,
-      height: rootRect.height || 200,
-      radius: parsedRadius ?? Math.min(28, Math.min(rootRect.width || 320, rootRect.height || 200) * 0.16),
+      width,
+      height,
+      radius: parsedRadius ?? round(Math.min(28, Math.min(width, height) * 0.16), 1),
+      borderRadiusCss: String(rootStyles.borderRadius || (parsedRadius !== null ? `${parsedRadius}px` : '0px')),
       squircleN: 2.0,
-      bevelWidth: Math.min(24, Math.min(rootRect.width || 320, rootRect.height || 200) * 0.14),
+      bevelWidth: round(Math.min(24, Math.min(width, height) * 0.14), 1),
+    },
+    structure: {
+      rootTag: blueprint?.root?.tag || 'div',
+      role: blueprint?.root?.role || null,
+      ariaLabel: blueprint?.root?.ariaLabel || null,
+      layout: {
+        display: rootStyles.display || 'flex',
+        flexDirection: rootStyles.flexDirection || 'column',
+        alignItems: rootStyles.alignItems || 'stretch',
+        justifyContent: rootStyles.justifyContent || 'flex-start',
+        gap: rootStyles.gap || '0px',
+        padding: rootStyles.padding || '0px',
+        gridTemplateColumns: rootStyles.gridTemplateColumns || 'none',
+        position: rootStyles.position || 'relative',
+      },
+      controls,
+      nodes,
+      states: probe?.states || blueprint?.states || {},
+      svgFilters,
+      rootPseudoBefore: blueprint?.root?.pseudoBefore || null,
+      rootPseudoAfter: blueprint?.root?.pseudoAfter || null,
     },
     optics: {
-      renderMode: material?.hasSvgDisplacement && !material?.hasWebGL ? 'svg-displacement' : archetype === 'kinetic-dom' ? 'dom' : 'webgl2',
-      refraction: typeof samples.uRefraction === 'number' ? samples.uRefraction : 0.045,
-      dispersion: typeof samples.uDispersion === 'number' ? samples.uDispersion : 0.18,
+      renderMode,
+      refraction: numSample('uRefraction') ?? 0.045,
+      dispersion: numSample('uDispersion') ?? 0.18,
+      bevelExponent: numSample('uBevelExp') ?? 1.6,
+      fresnelPower: numSample('uFresnelPower') ?? 3.0,
+      rimIntensity: numSample('uRimIntensity') ?? 0.45,
+      ...(vec3Sample('uTint') ? { tint: vec3Sample('uTint') } : {}),
+      metalness: numSample('uMetalness') ?? 1.0,
       iridescence: iridescenceVal,
-      speed: typeof samples.uSpeed === 'number' ? samples.uSpeed : 1.0,
-      rippleScale: typeof samples.uRippleScale === 'number' ? samples.uRippleScale : 4.5,
-      svgDisplacementScale: material?.displacementScales?.[0] ?? 28,
+      rippleScale: numSample('uRippleScale') ?? 4.5,
+      speed: numSample('uSpeed') ?? 1.0,
+      darkHorizon: numSample('uDarkHorizon') ?? 0.82,
+      keyAngle: numSample('uKeyAngle') ?? 0.72,
+      keySharpness: numSample('uKeySharpness') ?? 7.5,
+      contrast: numSample('uContrast') ?? 1.0,
+      svgDisplacementScale: material?.displacementScales?.[0] ?? svgFilters[0]?.displacementScale ?? 28,
       palette: uniquePalette,
     },
     kinematics: {
+      motionType: cssAnimations.length > 0 ? 'css-keyframe' : measuredDurationS !== null ? 'css-transition' : 'static',
+      bezier: measuredBezier || [0.22, 1.0, 0.36, 1.0],
+      durationS: measuredDurationS ?? 0.45,
       pointerReactive: Boolean(material?.pointerReactive),
       draggable: Boolean(material?.draggable),
       tiltDegrees: probe?.pointerSweep?.some((p) => p.transformVaries) ? 10 : 6,
+      loop: hasInfiniteLoop,
+      cssAnimations,
     },
     passes,
     uniforms,
@@ -316,15 +1330,22 @@ export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }
       title: primaryText?.text?.slice(0, 60) || '',
       subtitle: secondaryText?.text?.slice(0, 90) || '',
       background: tokens?.pageBackground || '#0b1020',
-      surfaceBg: tokens?.backgrounds?.[0]?.value || 'rgba(255,255,255,0.08)',
-      textColor: tokens?.textColors?.[0]?.value || '#f8fafc',
-      fontFamily: tokens?.typography?.[0]?.fontFamily || 'Inter, system-ui, sans-serif',
-      border: rootStyles.border || '1px solid rgba(255,255,255,0.16)',
-      boxShadow: rootStyles.boxShadow || '0 18px 50px rgba(0,0,0,0.35)',
-      elements: (blueprint?.elements || []).slice(0, 10).map((e) => ({
+      backgroundImage: sanitizeCssBackgroundImage(tokens?.pageBackgroundImage ?? blueprint?.pageBackgroundImage),
+      surfaceBg: rootStyles.backgroundColor || tokens?.backgrounds?.[0]?.value || 'rgba(255,255,255,0.08)',
+      surfaceBackgroundImage: sanitizeCssBackgroundImage(rootStyles.backgroundImage),
+      backdropFilter: sanitizeCssBackdropFilter(rootStyles.backdropFilter),
+      textColor: rootStyles.color || tokens?.textColors?.[0]?.value || '#f8fafc',
+      mutedTextColor: tokens?.textColors?.[1]?.value || 'rgba(248,250,252,0.72)',
+      accentColor: tokens?.backgrounds?.[1]?.value || uniquePalette[1] || '',
+      fontFamily: tokens?.typography?.[0]?.fontFamily || rootStyles.fontFamily || 'Inter, system-ui, sans-serif',
+      fontSize: tokens?.typography?.[0]?.fontSize || rootStyles.fontSize || '14px',
+      fontWeight: tokens?.typography?.[0]?.fontWeight || rootStyles.fontWeight || '500',
+      border: rootStyles.border || 'none',
+      boxShadow: rootStyles.boxShadow || 'none',
+      elements: nodes.slice(0, 12).map((e) => ({
         tag: e.tag,
         text: e.text || '',
-        rect: { x: e.rect.x, y: e.rect.y, w: e.rect.width, h: e.rect.height },
+        rect: e.rect,
       })),
     },
   });
@@ -334,35 +1355,126 @@ export function formatIrSummary(ir) {
   const g = ir.geometry || {};
   const o = ir.optics || {};
   const k = ir.kinematics || {};
+  const s = ir.strategy || {};
+  const st = ir.structure || {};
+
+  const srcExtra =
+    ir.source?.kind === 'video' && ir.source?.durationSec
+      ? ` | ${ir.source.fps || '?'}fps ${ir.source.frameCount || '?'}f ${ir.source.durationSec}s`
+      : '';
+
   const lines = [
     `# Component IR v${ir.version} — ${ir.name} (${ir.archetype})`,
-    `Source: ${ir.source?.kind || 'unknown'} | ${ir.source?.ref || 'n/a'}${ir.source?.selector ? ` (${ir.source.selector})` : ''}`,
-    `Geometry: ${g.width}x${g.height}px | radius=${g.radius}px | squircleN=${g.squircleN} | bevel=${g.bevelWidth}px | metaball=${Boolean(g.metaball)}`,
-    `RenderMode: ${o.renderMode || 'webgl2'} | Passes: ${(ir.passes || []).map((p) => `${p.id}[${p.kind}]->${p.output}`).join(' -> ')}`,
-    `Optics:`,
-    `  refraction=${o.refraction} dispersion=${o.dispersion} bevelExp=${o.bevelExponent} fresnel=${o.fresnelPower} rim=${o.rimIntensity}`,
-    `  metalness=${o.metalness} iridescence=${o.iridescence} rippleScale=${o.rippleScale} speed=${o.speed} darkHorizon=${o.darkHorizon}`,
-    `  keyAngle=${o.keyAngle} keySharpness=${o.keySharpness} contrast=${o.contrast} bloom=${o.bloom} svgScale=${o.svgDisplacementScale}`,
-    `  tint=${rgbNormToHex(o.tint)} | palette=${(o.palette || []).join(', ')}`,
-    `Kinematics:`,
-    `  type=${k.motionType} stiffness=${k.stiffness} damping=${k.damping} bezier=${JSON.stringify(k.bezier)} dur=${k.durationS}s flowHz=${k.flowHz}`,
-    `  pointerReactive=${k.pointerReactive} draggable=${k.draggable} tiltDeg=${k.tiltDegrees} phases=${(k.phases || []).length}`,
+    `Source: ${ir.source?.kind || 'unknown'} | ${ir.source?.ref || 'n/a'}${ir.source?.selector ? ` (${ir.source.selector})` : ''}${srcExtra}`,
+    `Strategy: ${s.primary || 'unknown'} | renderMode=${s.renderMode || o.renderMode || 'dom'} | conf=${s.confidence ?? 'n/a'}${s.requiresAgentRefinement ? ' | needs-refinement' : ''}`,
+    `  rationale: ${s.rationale || 'n/a'}`,
   ];
+
+  // Provenance highlights
+  const provEntries = Object.entries(ir.provenance || {});
+  if (provEntries.length) {
+    const byTag = { measured: [], autotuned: [], inferred: [], default: [] };
+    for (const [key, tag] of provEntries) {
+      if (byTag[tag]) byTag[tag].push(key);
+    }
+    const parts = [];
+    if (byTag.measured.length) parts.push(`measured(${byTag.measured.length}): ${byTag.measured.slice(0, 5).join(', ')}`);
+    if (byTag.autotuned.length) parts.push(`autotuned(${byTag.autotuned.length}): ${byTag.autotuned.slice(0, 4).join(', ')}`);
+    if (byTag.inferred.length) parts.push(`inferred(${byTag.inferred.length}): ${byTag.inferred.slice(0, 3).join(', ')}`);
+    if (parts.length) lines.push(`Provenance: ${parts.join(' | ')}`);
+  }
+
+  lines.push(
+    `Geometry: ${g.width}x${g.height}px | radius=${g.radius}px (${g.borderRadiusCss || `${g.radius}px`}) | squircleN=${g.squircleN} | bevel=${g.bevelWidth}px | metaball=${Boolean(g.metaball)}`,
+  );
+
+  // Structure & controls
+  const controlsDesc = (st.controls || []).map((c) => `${c.kind}(${(c.labels || []).length})`).join(', ');
+  const stateKeys = Object.keys(st.states || {}).filter((key) => st.states[key] && Object.keys(st.states[key]).length > 0);
+  const rootPseudos = [st.rootPseudoBefore ? '::before' : '', st.rootPseudoAfter ? '::after' : ''].filter(Boolean);
+  lines.push(
+    `Structure: <${st.rootTag || 'div'}>${st.role ? `[role=${st.role}]` : ''} | display=${st.layout?.display || 'flex'} | nodes=${(st.nodes || []).length} | controls=${controlsDesc || 'none'} | states=${stateKeys.join(',') || 'none'} | svgFilters=${(st.svgFilters || []).length}${rootPseudos.length ? ` | rootPseudo=${rootPseudos.join(',')}` : ''}`,
+  );
+
+  lines.push(
+    `Passes: ${(ir.passes || []).map((p) => `${p.id}[${p.kind}]->${p.output}`).join(' -> ')}`,
+  );
+
+  if (SHADER_ARCHETYPES.has(ir.archetype) || s.renderMode === 'webgl2' || s.renderMode === 'svg-displacement') {
+    lines.push(
+      `Optics: refract=${o.refraction} disp=${o.dispersion} fresnel=${o.fresnelPower} rim=${o.rimIntensity} metal=${o.metalness} irid=${o.iridescence} speed=${o.speed} svgScale=${o.svgDisplacementScale}`,
+    );
+    lines.push(
+      `  tint=${rgbNormToHex(o.tint)} | palette=${(o.palette || []).length ? o.palette.join(', ') : '(none)'}`,
+    );
+  } else {
+    lines.push(
+      `Palette: ${(o.palette || []).length ? o.palette.join(', ') : '(none measured)'}`,
+    );
+  }
+
+  const fitInfo = k.r2 != null ? ` r2=${k.r2}` : '';
+  const rmseInfo = k.rmsePx != null ? ` rmse=${k.rmsePx}px` : '';
+  const springExtra = k.zeta != null ? ` zeta=${k.zeta} omega=${k.omega}` : '';
+  lines.push(
+    `Kinematics: type=${k.motionType} dur=${k.durationS}s bezier=${JSON.stringify(k.bezier)} stiff=${k.stiffness} damp=${k.damping}${springExtra}${fitInfo}${rmseInfo}`,
+  );
+  lines.push(
+    `  pointer=${k.pointerReactive} drag=${k.draggable} loop=${Boolean(k.loop)} phases=${(k.phases || []).length} trajectories=${(k.trajectories || []).length} cssAnims=${(k.cssAnimations || []).length}`,
+  );
+
+  if (Array.isArray(k.trajectories) && k.trajectories.length > 0) {
+    for (const tr of k.trajectories.slice(0, 4)) {
+      const kfCount = (tr.keyframes || []).length;
+      lines.push(
+        `  traj[${tr.id}]: ${tr.label || tr.shape} ${tr.width}x${tr.height} (${tr.startX},${tr.startY})->(${tr.endX},${tr.endY}) kfs=${kfCount}${tr.fit?.model ? ` fit=${tr.fit.model}(r2=${tr.fit.r2})` : ''}`,
+      );
+    }
+  }
+
   const uEntries = Object.entries(ir.uniforms || {});
   if (uEntries.length) {
     lines.push(`Uniforms (${uEntries.length}):`);
-    for (const [name, u] of uEntries.slice(0, 10)) {
-      lines.push(`  - ${name}: ${u.binding}${u.rate !== undefined ? ` rate=${u.rate}` : ''}${u.value !== undefined ? ` val=${JSON.stringify(u.value)}` : ''}`);
+    for (const [name, u] of uEntries.slice(0, 6)) {
+      lines.push(
+        `  - ${name}: ${u.binding}${u.rate !== undefined ? ` rate=${u.rate}` : ''}${u.value !== undefined ? ` val=${JSON.stringify(u.value)}` : ''}`,
+      );
     }
   }
-  if (ir.domSlots?.title || ir.domSlots?.subtitle) {
-    lines.push(`DOM Slots: title="${ir.domSlots.title}" | subtitle="${ir.domSlots.subtitle}" | bg=${ir.domSlots.background}`);
+
+  if (
+    ir.domSlots?.title ||
+    ir.domSlots?.subtitle ||
+    ir.domSlots?.backgroundImage ||
+    ir.domSlots?.surfaceBackgroundImage ||
+    ir.domSlots?.backdropFilter
+  ) {
+    const extra = [
+      ir.domSlots.backgroundImage ? 'bgImg=yes' : '',
+      ir.domSlots.surfaceBackgroundImage ? 'surfaceImg=yes' : '',
+      ir.domSlots.backdropFilter ? `backdrop=${ir.domSlots.backdropFilter.slice(0, 40)}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    lines.push(
+      `DOM Slots: title="${ir.domSlots.title || ''}" | subtitle="${ir.domSlots.subtitle || ''}" | bg=${ir.domSlots.background}${extra ? ` | ${extra}` : ''}`,
+    );
   }
+
+  if (Array.isArray(s.limitations) && s.limitations.length > 0) {
+    lines.push(`Limitations: ${s.limitations.join('; ')}`);
+  }
+
   if (ir.autotune?.ran) {
-    lines.push(`Autotune: loss ${ir.autotune.lossBefore} -> ${ir.autotune.lossAfter} (${ir.autotune.evals} evals in ${ir.autotune.elapsedMs}ms)`);
+    lines.push(
+      `Autotune: kept=${Boolean(ir.autotune.keptResult)} | loss ${ir.autotune.lossBefore} -> ${ir.autotune.lossAfter} (${ir.autotune.evals} evals in ${ir.autotune.elapsedMs}ms)${ir.autotune.reason ? ` | ${ir.autotune.reason}` : ''}`,
+    );
   } else {
-    lines.push(`Autotune: not run yet (run: node autotune.mjs)`);
+    lines.push(`Autotune: not run`);
   }
-  lines.push(`Props: ${(ir.props || []).join(', ')}`);
-  return lines.slice(0, 58).join('\n');
+
+  const propNames = (ir.props || []).map((p) => (typeof p === 'string' ? p : p?.name || 'prop'));
+  lines.push(`Props: ${propNames.join(', ')}`);
+
+  return lines.slice(0, 65).join('\n');
 }

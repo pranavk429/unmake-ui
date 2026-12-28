@@ -1,8 +1,10 @@
+> **Archived v2.0 Document** — Preserved for historical reference. Superseded by unmake-ui v3.0.
+
 # unmake-ui v2.0 Design Specification — Local Inverse-Graphics Compiler
 
 **Date:** 2026-12-23  
 **Author:** Pranav (@pranavk429) + Antigravity  
-**Status:** Approved for Implementation
+**Status:** Archived — Superseded by unmake-ui v3.0
 
 ---
 
@@ -212,7 +214,7 @@ Extends v1.0.0 using strictly `numpy`, `scipy`, `pillow`, and `ffmpeg`/`ffprobe`
   - Enriches `inspect.mjs diff` with zone breakdown + `nextFixes[]` while staying strictly <=80 lines.
 
 ### 4.8 Updated `SKILL.md` & References
-- Updates [SKILL.md](file:///Users/pranav1296/unmake-ui/skills/unmake-ui/SKILL.md) to the crisp 5-step v2.0 compiler workflow (`extract → autotune → inspect ir → emit → verify/iterate`), keeping total length lean (~115 lines) so even small-context flash models follow it with 100% precision.
+- Updates [SKILL.md](../../../skills/unmake-ui/SKILL.md) to the crisp 5-step v2.0 compiler workflow (`extract → autotune → inspect ir → emit → verify/iterate`), keeping total length lean (~115 lines) so even small-context flash models follow it with 100% precision.
 - Adds concise archetype guide `references/shader-archetypes.md` covering the 4 new archetypes (`fluid-sim`, `aurora-mesh`, `holo-card-3d`, `kinetic-dom`) and IR customization patterns.
 
 ---
@@ -228,9 +230,9 @@ Extends v1.0.0 using strictly `numpy`, `scipy`, `pillow`, and `ffmpeg`/`ffprobe`
      - `autotune.mjs` measurably reduces optical loss on synthetic video & URL fixtures in < 5 seconds using zero external APIs.
      - `emit.mjs` compiles IR to all 8 targets (`react`, `html`, `framer`, `vue`, `svelte`, `swiftui`, `rn-skia`, `flutter`) and the emitted `preview.html` passes `verify.mjs` with 0 errors and `READY` / `READY WITH SUBSTITUTIONS`.
      - `verify.mjs` v2 outputs zone-decomposed diagnostics (`zones`, `silhouetteIoU`, `nextFixes[]`) and `inspect.mjs ir` / `graph` / `diff` stay <=80 lines.
-2. **Real-World Flash Model Benchmark (`opencode-go/deepseek-v4.1-flash`)**:
-   - Sync v2.0 skill into `~/.agents/skills/unmake-ui` (symlinked by OpenCode).
+2. **Real-World Small-Context Model Benchmark**:
+   - Make the v2.0 skill available to the local agent runtime used for evaluation.
    - Pick real showcase component(s) from `https://recent.design`.
-   - Sub-agent 1 (URL test): Give `opencode-go/deepseek-v4.1-flash` a live URL + selector/component from `recent.design`.
-   - Sub-agent 2 (Video test): Record a real `.mp4` clip of a component from `recent.design` (or its live demo) and give `opencode-go/deepseek-v4.1-flash` ONLY the video file (no URL).
+   - Sub-agent 1 (URL test): Give a small-context agent a live URL + selector/component from `recent.design`.
+   - Sub-agent 2 (Video test): Record a real `.mp4` clip of a component from `recent.design` (or its live demo) and give the agent ONLY the video file (no URL).
    - Audit both outputs, iterate on any friction discovered, and re-verify.

@@ -1,13 +1,13 @@
 {
   "name": "unmake-ui-scripts",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "Local Playwright/CDP GPU render-graph capture, video/GIF 4-layer forensics, zero-token WebGL2 inverse solver, deterministic 8-target compiler, and zone-diagnostic verification for unmake-ui v2.0.",
+  "description": "Local Playwright/CDP extraction, video/GIF motion forensics, universal component compiler, GPU inverse solver, and strict verification for unmake-ui v3.0.",
   "author": "Pranav (@pranavk429)",
   "license": "MIT",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.9.0"
   },
   "scripts": {
     "doctor": "node doctor.mjs",
@@ -15,12 +15,22 @@
     "autotune": "node autotune.mjs",
     "emit": "node emit.mjs",
     "verify": "node verify.mjs",
+    "improve": "node improve.mjs",
     "inspect": "node inspect.mjs",
+    "detect-project": "node detect-project.mjs",
     "test": "node test/run-tests.mjs"
   },
   "dependencies": {
+    "esbuild": "^0.25.0",
     "pixelmatch": "^7.1.0",
     "playwright-core": "^1.50.0",
-    "sharp": "^0.34.0"
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.8.0"
   }
 }

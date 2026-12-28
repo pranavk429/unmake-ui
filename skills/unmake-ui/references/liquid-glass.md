@@ -2,14 +2,20 @@
 
 Never fake Liquid Glass with plain `backdrop-filter: blur()`. Real Liquid Glass bends background light across a curved glass bevel using a surface normal derived from a signed distance field (SDF), separates RGB channels via chromatic dispersion, adds a viewing-angle Fresnel specular rim, and optionally merges adjacent droplets with smooth-minimum (`smin`) metaballs.
 
+## v3.0 Pipeline Notes
+
+- **Target-scoped extraction**: `capture-url.mjs` scopes SVG `<filter>` chains and WebGL contexts to the selected target element, so unrelated page filters or canvases no longer contaminate `.uui/component.ir.json`.
+- **Clean strategy split**: IR v3 distinguishes `svg-glass` (`renderMode: 'svg-displacement'`, refracting live HTML DOM content) from `liquid-glass` (`renderMode: 'webgl2'`, SDF glass over a canvas/texture backdrop) and `captured-shader` (preserving a site's own captured GLSL and measured uniform constants verbatim—skip stock-archetype `autotune.mjs`).
+- **Multi-instance SVG filter ID safety**: Never hardcode a global `#liquid-glass-filter` ID inside reusable components. In React, generate a unique filter ID with `React.useId()` (sanitized for CSS `url(#...)`); in HTML/Vue/Svelte, use a per-instance counter so mounting two glass components on one page never collides.
+
 Choose the rendering path that matches the component:
-1. **WebGL2 SDF Glass Shader** — full-control curved refraction over a canvas/texture background, metaball merging, exact RGB dispersion, and Fresnel specular.
-2. **Real SVG `feDisplacementMap` Normal-Map DOM Refraction** — refracts live HTML/DOM content behind the element in Chromium/WebKit-compatible pipelines using a procedurally generated 2D displacement normal map (`R = dx`, `G = dy`).
-3. **SwiftUI `.metal` `layerEffect`** — native iOS/macOS Liquid Glass sampling the live SwiftUI layer.
+1. **WebGL2 SDF Glass Shader (`liquid-glass`)** — full-control curved refraction over a canvas/texture background, metaball merging, exact RGB dispersion, and Fresnel specular.
+2. **Real SVG `feDisplacementMap` Normal-Map DOM Refraction (`svg-glass`)** — refracts live HTML/DOM content behind the element using a procedurally generated 2D displacement normal map (`R = dx`, `G = dy`) and unique per-instance filter IDs.
+3. **SwiftUI `.metal` `layerEffect` (Experimental)** — native Apple source-generated Liquid Glass sampling the live SwiftUI layer.
 
 ## 1. Core Optical Math (Shared Across WebGL2, SVG, and Metal)
 
-- **Rounded-box SDF** (half-size `b`, corner radius `r`):
+- **Rounded-box / Squircle SDF** (half-size `b`, corner radius `r`):
   `sdRoundBox(p, b, r) = length(max(abs(p) - b + r, 0.0)) + min(max(q.x, q.y), 0.0) - r`
 - **Smooth-minimum metaball blend** (for merging liquid pills/droplets):
   `smin(a, b, k) = min(a, b) - pow(max(k - abs(a - b), 0.0), 2.0) / (4.0 * k)`
@@ -111,7 +117,7 @@ void main() {
 
 ## 3. Real SVG `feDisplacementMap` Normal-Map DOM Refraction
 
-For DOM elements sitting above arbitrary HTML text/images, generate an offscreen `<canvas>` normal-displacement map (R = X displacement centered at 128, G = Y displacement centered at 128) from the rounded-rect SDF bevel, encode it as a data-URI PNG inside `<feImage>`, and chain `<feDisplacementMap>` + chromatic channel shifts (`feColorMatrix` + `feBlend` or dual-offset displacement):
+For DOM elements sitting above arbitrary HTML text/images, generate an offscreen `<canvas>` normal-displacement map (R = X displacement centered at 128, G = Y displacement centered at 128) from the rounded-rect SDF bevel, encode it as a data-URI PNG inside `<feImage>`, and reference a **unique per-instance filter ID** (`useId()` in React):
 
 ```js
 export function buildLiquidGlassDisplacementUri(width, height, { radius = 28, bevel = 22 } = {}) {
@@ -157,23 +163,14 @@ export function buildLiquidGlassDisplacementUri(width, height, { radius = 28, be
 }
 ```
 
-Apply via SVG filter + `backdrop-filter: url(#liquid-glass-filter)` (with layered CSS specular rim `inset 0 1px 1px rgba(255,255,255,0.65)` and chromatic rim border gradient):
+Apply via a scoped `<svg>` + `backdrop-filter: url(#<uniqueFilterId>)` (with layered CSS specular rim `inset 0 1px 1px rgba(255,255,255,0.65)` and fallback `backdrop-filter: blur(...) saturate(...)` for browsers where `backdrop-filter: url(#...)` is unsupported):
 
-```html
-<svg width="0" height="0" style="position:absolute" aria-hidden="true">
-  <defs>
-    <filter id="liquid-glass-filter" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
-      <feImage id="lg-map" result="normalMap" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" />
-      <feDisplacementMap in="SourceGraphic" in2="normalMap" scale="28" xChannelSelector="R" yChannelSelector="G" result="refracted" />
-      <feColorMatrix in="refracted" type="saturate" values="1.25" result="vivid" />
-    </filter>
-  </defs>
-</svg>
+```tsx
+const filterId = `lg-${React.useId().replace(/:/g, '')}`;
+// Render <filter id={filterId} ...> and apply style={{ backdropFilter: `url(#${filterId})` }}
 ```
 
-Note: In browsers where `backdrop-filter: url(#svg-filter)` is unsupported (e.g., Firefox), provide a clean WebGL2 canvas backdrop or progressive fallback, and document the support matrix in the component comment.
-
-## 4. SwiftUI `.metal` `layerEffect` Equivalent
+## 4. SwiftUI `.metal` `layerEffect` Equivalent (Experimental)
 
 ```metal
 #include <metal_stdlib>

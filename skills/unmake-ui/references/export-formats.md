@@ -1,56 +1,62 @@
-# Export Formats & Plug-and-Play Contract
+# Export Formats, Support Matrix & Plug-and-Play Contract
 
-Every generated component must be self-contained, leak zero global CSS, avoid external image/font hotlinks, and expose ergonomic customization props matching the material/interaction class.
+Every emitted component is self-contained, scopes its styles cleanly, avoids external CDN/font/image hotlinks, and exposes customization props matching the component's IR v3 strategy.
 
-## Verification Scope by Platform
+## 1. Honest Support & Verification Matrix
 
-- **Web targets** (React + TypeScript + Tailwind, HTML/CSS/JS, Framer Code Component, Vue, Svelte): **pixel- and interaction-verified live in Chromium** via `verify.mjs` (`window.renderAt(t, params)` + hover/press/sweep/drag/reduced-motion audit).
-- **Mobile targets** (SwiftUI + `.metal`, React Native + Skia/Reanimated, Flutter `FragmentProgram`): **translated directly from the verified shader math, optical uniforms, and spring parameters**. First verify the optical/physics model in a local WebGL preview with `verify.mjs`, then emit clean native code and state explicitly in the final report that on-device simulator verification was not run in Chromium.
+Be transparent with users about what was actually compiled and runtime-verified versus source-generated:
 
-## Standard Plug-and-Play Props / Knobs
+| Tier | Targets | What Is Verified in v3.0 | Deliverable Notes |
+|---|---|---|---|
+| **Production-Ready & Verified** | `react`, `html` | Strict TypeScript compilation (`tsc --noEmit` for `react`), local ESM/esbuild bundling, live Chromium mount of the **exact delivered component**, ARIA/keyboard controls, reduced-motion stability, zero console/network/external errors, and pixel/region diff via `verify.mjs`. | `preview.html` runs the real delivered `Component.tsx` (bundled locally via `esbuild`) or `./Component.js` directly—never a separate mock renderer. |
+| **Experimental / Source-Generated** | `framer`, `vue`, `svelte` | Source-generated across DOM, motion, SVG, and WebGL strategies with Uniform Schema Manifest parity; accompanied by a Chromium `preview.html` harness for visual inspection of the underlying IR/shader, but not executed inside Framer canvas, Vue Vite, or SvelteKit runtimes by default. | Treat as clean starting code; test inside the host framework build before shipping. |
+| **Experimental / Native Source-Generated** | `swiftui`, `rn-skia`, `flutter` | Transpiled deterministically from the single-source Uniform Schema Manifest (`lib/shader-kernels.mjs`) for shader strategies, or emitted as native view scaffolds (tabs/cards/controls) for non-shader strategies. Marked with `// EXPERIMENTAL:` headers. **Not compiled or runtime-verified in Xcode, Android Studio, or Flutter.** | Verify the web preview in Chromium first, then compile and visually verify on a real simulator/device. |
 
-Expose sensible defaults derived from the measured reference:
-- **Liquid Glass**: `refraction`, `dispersion`, `bevel`, `radius`, `tint`, `interactive`, `children`
-- **Liquid Metal / Chrome / Foil**: `metalness`, `iridescence`, `speed`, `rippleScale`, `tint`, `interactive`, `children`
-- **Interactive UI / Kinematics**: `stiffness`, `damping`, `tiltDegrees` / `magnetStrength`, `activeIndex` / `onChange`, `reducedMotion`, `className`
+## 2. Single-Source Preview Workbench & Packaging
 
-## Target Templates
+- **React (`--target react`)**: Emits `<Name>.tsx`, `<Name>.css`, `Example.tsx`, `preview-entry.tsx`, `preview.bundle.js`, `preview.bundle.css`, `preview.html`, and `README.md`. Editing `<Name>.tsx` or `<Name>.css` and re-running `verify.mjs --serve ./output` automatically rebuilds `preview.bundle.js` via local `esbuild` (zero external CDN requests).
+- **HTML (`--target html`)**: Emits `<Name>.js` (ESM), `<Name>.css`, `preview.html`, and `README.md`. `preview.html` imports `./<Name>.js` and `./<Name>.css` directly.
+- **Clean stage isolation (`?bare=1`)**: Opening `preview.html?bare=1` hides the workbench controls and renders only the bare component stage with `[data-uui-target]` for exact pixel verification.
+- **Optional zip bundle (`--package`)**: Pass `--package` to `emit.mjs` to produce `component.zip` inside `--out` containing the deliverable component, stylesheet, preview files, and `README.md`.
 
-### 1. React + TypeScript + Tailwind (Default)
-- Single `.tsx` module with exported `interface <Name>Props`, named + default export, strict TypeScript (`no any`).
-- Scope WebGL lifecycle cleanly in `useEffect` (resize observer, `devicePixelRatio` clamped to `<= 2`, `gl.deleteProgram` / `cancelAnimationFrame` cleanup).
-- Inline SVG filters use `React.useId()` so multiple instances on one page never collide on `#filter-id`.
+## 3. Standard Customization Props
 
-### 2. Plain HTML / CSS / JS (ESM)
-- Export a custom element or factory (`export function mount<Name>(el, options)`) returning `{ update(nextOptions), renderAt(t, params), destroy() }`.
-- Scope CSS inside Shadow DOM or a unique `[data-uui-<name>]` prefix.
+Expose defaults directly from measured IR values rather than hardcoded guesses:
+- **Interactive DOM (`interactive-dom`, `css-backdrop`)**: `items` / `labels`, `activeIndex` / `defaultActiveIndex`, `checked` / `defaultChecked`, `onChange`, `title`, `subtitle`, `accentColor`, `className`
+- **Motion / Trajectories (`kinetic-dom`)**: `stiffness`, `damping`, `duration`, `loop`, `playing`, `reducedMotion`, `className`
+- **SVG Glass (`svg-glass`)**: `displacementScale`, `radius`, `bevelWidth`, `title`, `subtitle`, `children`, `className`
+- **WebGL Shaders (`liquid-glass`, `liquid-metal`, `fluid-sim`, `aurora-mesh`, `holo-card-3d`, `captured-shader`)**: strategy-appropriate optical knobs (`refraction`, `dispersion`, `bevelWidth`, `radius`, `tint`, `metalness`, `iridescence`, `speed`, `rippleScale`, `interactive`, `className`, `children`)
 
-### 3. Framer Code Component (`addPropertyControls`)
-- Export a React component plus `addPropertyControls(Component, { ... })` from `"framer"`:
-  ```tsx
-  import { addPropertyControls, ControlType } from "framer";
+## 4. Target Details
 
-  addPropertyControls(LiquidGlassCard, {
-    refraction: { type: ControlType.Number, title: "Refraction", defaultValue: 0.045, min: 0, max: 0.15, step: 0.005 },
-    dispersion: { type: ControlType.Number, title: "Dispersion", defaultValue: 0.18, min: 0, max: 0.5, step: 0.01 },
-    tint: { type: ControlType.Color, title: "Tint", defaultValue: "#ebf5ff" },
-    speed: { type: ControlType.Number, title: "Speed", defaultValue: 1, min: 0, max: 3, step: 0.1 },
-  });
-  ```
-- Avoid browser-only globals at module top-level so Framer SSR / canvas preview renders cleanly.
+### Production-Ready Targets
 
-### 4. Vue 3 (`<script setup lang="ts">`)
-- Single-file component `.vue` with `withDefaults(defineProps<Props>(), { ... })`, `<style scoped>`, `onMounted` / `onBeforeUnmount` cleanup, and unique filter IDs via a module counter.
+#### 1. React + TypeScript + CSS (`react`, Default)
+- Strict TypeScript (`no any`) with exported `interface <Name>Props`, named export, and default export.
+- Dedicated code paths for **Interactive DOM**, **Kinetic/Trajectory DOM**, **SVG Glass** (using `React.useId()` so multiple instances on one page never collide on `#filter-id`), and **WebGL2 / Captured Shaders** (`ResizeObserver`, DPR clamped `<= 2`, `cancelAnimationFrame` + `gl.deleteProgram` teardown, `prefers-reduced-motion` pause).
 
-### 5. Svelte 5 (`$props()`)
-- Single `.svelte` file using `let { refraction = 0.045, dispersion = 0.18, tint = '#ebf5ff', children }: Props = $props();`, `$effect` for WebGL/RAF teardown, and component-scoped `<style>`.
+#### 2. Plain HTML / CSS / ESM JS (`html`)
+- Exports `mount<Name>(container, options)` returning `{ update(nextOptions), renderAt(t, params), destroy() }`.
+- Styles are scoped with a unique `.uui-<kebab-name>` prefix so page typography and CSS custom properties compose cleanly without leaking global resets.
+- Dedicated DOM, Motion, SVG Glass (unique per-instance filter IDs), and WebGL2 implementations—never falls back to a shader canvas for ordinary controls.
 
-### 6. SwiftUI + `.metal` Shader
-- Output two paired files: `<Name>.metal` (`[[ stitchable ]] half4 ...` using `#include <SwiftUI/SwiftUI_Metal.h>`) and `<Name>View.swift` using `.layerEffect(ShaderLibrary.<fn>(...), maxSampleOffset: CGSize(width: 48, height: 48))` or `.colorEffect(...)` + `TimelineView(.animation)` (paused when `accessibilityReduceMotion` is true) + `.spring(response:dampingFraction:)`.
+### Experimental / Source-Generated Targets
 
-### 7. React Native + Skia (`@shopify/react-native-skia`) + Reanimated
-- Compile SkSL once via `Skia.RuntimeEffect.Make(SHADER_SOURCE)`.
-- Drive uniforms (`iTime`, `uPointer`, `uPointerVel`, `uRefraction`, `uDispersion`) from Reanimated `useSharedValue` + `useDerivedValue` (`withSpring(target, { stiffness, damping, mass: 1 })`) inside `<Canvas><Fill><Shader source={effect} uniforms={uniforms} /></Fill></Canvas>`.
+#### 3. Framer Code Component (`framer`)
+- Emits React TypeScript component plus `addPropertyControls(Component, { ... })` from `"framer"` mapped from the IR's prop schema.
+- Avoids browser-only globals at module top level so SSR/canvas import stays safe.
 
-### 8. Flutter `FragmentProgram`
-- Output `shaders/<name>.frag` (`#include <flutter/runtime_effect.glsl>`, `out vec4 fragColor;`) plus `<name>.dart` loading `FragmentProgram.fromAsset('shaders/<name>.frag')`, painting inside a `CustomPainter` with `paint.shader = shader`, and driving motion with `AnimationController` + `SpringSimulation(SpringDescription(mass: 1, stiffness: ..., damping: ...))`.
+#### 4. Vue 3 (`vue`) & 5. Svelte 5 (`svelte`)
+- Emits single-file `.vue` (`<script setup lang="ts">` + `<style scoped>`) or `.svelte` (`$props()` + `$effect` + scoped `<style>`) following the IR's actual strategy (DOM, motion, SVG glass, or WebGL2) with teardown hooks and unique per-instance filter IDs.
+
+#### 6. SwiftUI + `.metal` (`swiftui`)
+- **Shader strategies**: Transpiles the kernel via the Uniform Schema Manifest into `<Name>.metal` (`[[ stitchable ]] half4 ...`) and `<Name>View.swift` passing every non-sampler uniform in manifest order (`.float`, `.float2`, `.float3`, `.float4`) inside `TimelineView(.animation(paused: reduceMotion))`.
+- **Non-shader strategies**: Emits a clean SwiftUI view scaffold (e.g., interactive tab buttons or `.ultraThinMaterial` card) without emitting an unused `.metal` file.
+
+#### 7. React Native + Skia + Reanimated (`rn-skia`)
+- **Shader strategies**: Transpiles to SkSL (`Skia.RuntimeEffect.Make(...)`), binds every non-sampler manifest uniform via `useDerivedValue`, and drives a real Reanimated clock (`useSharedValue` + `withRepeat(withTiming(...))`) paused when `useReducedMotion()` is true.
+- **Non-shader strategies**: Emits React Native `View`/`Pressable`/`Text` scaffold with `accessibilityRole` and `accessibilityState`.
+
+#### 8. Flutter `FragmentProgram` (`flutter`)
+- **Shader strategies**: Transpiles to Flutter GLSL 460 (`shaders/<kebab>.frag`) and emits `<kebab>.dart` calling `shader.setFloat(idx, ...)` for every scalar and vector component using the exact `floatOffset` layout from the Uniform Schema Manifest, driven by `AnimationController` and paused when `MediaQuery.disableAnimationsOf(context)` is true.
+- **Non-shader strategies**: Emits a Flutter `StatefulWidget` / `StatelessWidget` scaffold (e.g., animated tabs or rounded container) without an unused `.frag` asset.

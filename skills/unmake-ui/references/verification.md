@@ -1,55 +1,51 @@
-# Verification & Honest Readiness Verdicts
+# Verification, Automated Improvement & Honest Verdicts (v3.0)
 
-Never declare a rebuilt component ready from code review alone. Always run `verify.mjs` against a real local preview in Chromium and inspect both numeric diffs and visual strips.
+Never declare a component ready from code review alone. Always run `verify.mjs` in Chromium against an explicit reference and inspect both numeric metrics (`inspect.mjs diff`) and the visual comparison strip (`.uui/verify/contact-sheet.png`).
 
-## 1. Deterministic `window.renderAt(t, params)` Contract
+## 1. Deterministic `window.renderAt(t, params)` & `?bare=1` Isolation
 
-Every web preview page must expose a deterministic seek function before `verify.mjs` runs:
-
-```js
-// Set exact animation/shader/physics state at timestamp t (in seconds)
-// and optional override params (e.g. { pointer: [0.65, 0.35] }).
-window.renderAt = (t, params = {}) => {
-  // 1. Pause live RAF loop while seeking so frame capture is 100% deterministic.
-  // 2. Evaluate closed-form spring/bezier/shader state at exact time t.
-  // 3. Render one frame synchronously (WebGL drawArrays / DOM style update).
-};
-```
-
-Why this matters: wall-clock `requestAnimationFrame` timestamps drift between Chromium runs. Deterministic `renderAt(t)` lets `verify.mjs` compare exact frame timestamps from `.uui/video/scene.json` or resting/interactive states from `.uui/url/` with reproducible MAE and pixelmatch heatmaps.
+- **`?bare=1` stage isolation**: `emit.mjs` builds an interactive preview workbench in `preview.html` (prop controls, code viewer, diff tab). When `verify.mjs --serve` opens the page, it loads `?bare=1` (or isolates `[data-uui-target]`) so workbench chrome never contaminates screenshots or bounding boxes.
+- **Deterministic seek (`window.renderAt(t, params)`)**: Wall-clock `requestAnimationFrame` timestamps drift between runs. Exposing `window.renderAt(t, params)` pauses live RAF during verification, evaluates exact spring/trajectory/shader state at timestamp `t` (seconds), and renders synchronously. `verify.mjs` also audits determinism by re-seeking and holding a timestamp to verify frames do not drift.
 
 ## 2. Running Verification
 
+Always use the built-in `--serve` flag so edited React components are auto-rebuilt via local `esbuild` and the temporary HTTP server shuts down cleanly:
+
 ```bash
 # Against a live URL capture (.uui/url/component.png):
-node "$SCRIPTS/verify.mjs" http://localhost:3000 --selector "[data-uui-target]" --ref-url .uui/url
+node "$SCRIPTS/verify.mjs" --serve ./output --ref-url .uui/url
 
-# Against a video/GIF analysis (.uui/video/scene.json):
-node "$SCRIPTS/verify.mjs" http://localhost:3000 --selector "[data-uui-target]" --ref-video .uui/video
+# Against a video/GIF analysis (.uui/video/scene.json + extracted frames):
+node "$SCRIPTS/verify.mjs" --serve ./output --ref-video .uui/video
 
-# Query compact report (<=80 lines):
+# Against a single explicit PNG reference:
+node "$SCRIPTS/verify.mjs" --serve ./output --ref-image ./ref.png
+
+# Inspect compact <=80-line report & ranked fixes:
 node "$SCRIPTS/inspect.mjs" diff
 ```
 
-Inspect `.uui/verify/contact-sheet.png` (Ref | Build | Diff triptychs) to localize discrepancies:
-1. **Silhouette / sizing / corner radius** — fix first; a 4px radius error inflates diff across the entire perimeter.
-2. **Optical refraction / reflection band alignment** — tune bevel width, refraction strength, and studio band elevation/contrast.
-3. **Chromatic rim & specular highlights** — tune dispersion offset, Fresnel power, and rim stroke.
-4. **Motion curve & phase** — match `stiffness`/`damping`, `cubic-bezier`, or carrier `hz` from `inspect.mjs curves` and `inspect.mjs material`.
+Always pass an explicit `--ref-url`, `--ref-video`, or `--ref-image` when reusing a workspace. Missing explicit reference paths hard-fail immediately instead of silently falling back to stale artifacts; omitting a reference altogether runs preview-health checks only and returns `UNVERIFIED` (never `READY` or `READY WITH SUBSTITUTIONS`).
 
-## 3. Live Interaction & Health Checks
+## 3. What v3.0 `verify.mjs` Audits
 
-`verify.mjs` automatically audits:
-- `consoleErrors == 0`, `pageErrors == 0`
-- `failedRequests == 0`, `externalRequests == 0` (no CDN/hotlink leaks)
-- Live pointer hover, press (`pointerdown`), 5-point pointer-sweep, and drag response
-- Clean render under `prefers-reduced-motion: reduce` with zero errors
+1. **Strict TypeScript Compilation (`tsc --noEmit`)**: For React/TypeScript outputs, confirms the delivered `Component.tsx` compiles cleanly under strict mode before or alongside browser verification.
+2. **Exact Dimension & Foreground-Region Comparison**: Compares aligned regions without silently stretching wrong dimensions. A `sizeMismatch` blocks `READY`. For video clips with moving subjects, evaluates both full-stage frames and foreground-cropped regions, always including the first and last frames (`[t_0, ..., t_end]`).
+3. **Semantic Zone Diagnostics**: Computes `silhouetteIoU`, zone MAE (`background`, `interior`, `bevel`, `rim`), `rimBias`, `contrastDelta`, and `chromaRimDelta`, generating ranked `nextFixes[]`.
+4. **Animated-Reference Motion Gate (`framesVary`)**: When the reference video actually changes over time, a static build (frames that do not change across timestamps) is flagged as a blocker (`NOT READY`).
+5. **Real `prefers-reduced-motion: reduce` Stability Check**: Opens a reduced-motion browser context and captures multiple samples across ~350ms. Passes only if runtime errors are zero **and** the component actually stays visually and geometrically stable (no drifting animation or bounding-box shift).
+6. **Clock-Frozen 5-Point Pointer Sweep & Interactions**: Freezes time while sweeping the pointer across 5 points so time-varying shaders cannot fake pointer reactivity. Also probes hover, press (`pointerdown`), drag, and ARIA controls (`role="tab"` click + Arrow/Home/End keyboard selection, `role="switch"` toggle state).
+7. **Multi-Instance ID Safety & Clean Unmount**: Confirms mounting multiple instances does not suffer SVG filter/clip ID collisions (enforcing `useId()` / unique per-instance IDs) and tearing down the component releases RAF loops, observers, and WebGL contexts without errors.
+8. **Runtime & Trust Hygiene**: Requires `0` console errors, `0` uncaught page errors, `0` failed requests, and `0` external network/CDN requests.
 
-## 4. Honest Readiness Verdicts
+## 4. Local GPU Autotuner Loss & `improve.mjs` Loop
 
-Always report one exact verdict backed by fresh `verify.mjs` numbers:
+- **Autotuner loss function (`autotune.mjs`)**: Evaluates candidate shader uniforms on local Chromium WebGL2 using a 4-term image loss: `0.45 * RGB_L1 + 0.25 * (1 - luma_SSIM) + 0.20 * edge_gradient_L1 + 0.10 * (R - B)_chroma_L1`. It evaluates the actual renderer baseline first and keeps tuned parameters **only if** `lossAfter < lossBefore - 1e-4`, rolling back automatically otherwise. Stock-archetype tuning is skipped for `captured-glsl` shaders so measured constants are preserved.
+- **Bounded automated improvement (`improve.mjs`)**: Runs a capped inspect -> patch -> verify loop (max 3 iterations) targeting ranked `nextFixes[]` (sizing/geometry, tokens, shader tuning) while preserving a snapshot of the best verified output and rolling back any regression.
 
-- **`READY`**: `0` console/page/network/external errors, `meanMAE <= 8/255`, `meanMismatchPercent <= 5%`, live interactions and reduced-motion pass, and no material compromises.
-- **`READY WITH SUBSTITUTIONS`**: `0` console/page/network/external errors, visual diff within `meanMAE <= 18/255` and `meanMismatchPercent <= 15%` (or mobile native export translated from a verified web preview, or open-font/background substitutions explicitly documented).
-- **`NOT READY`**: Any runtime error, external hotlink, faked material (e.g. plain blur for liquid glass or flat gradient for liquid metal), broken interaction, or visual diff above threshold.
-- **`UNVERIFIED`**: Preview could not be run in Chromium (explain the exact blocker).
+## 5. Honest Readiness Verdicts & Exit Codes
+
+- **`READY`**: Explicit reference compared, TypeScript compile check passed (if applicable), zero size mismatches, `meanMAE <= 8/255`, `meanMismatchPercent <= 5%`, `framesVary` satisfied for animated refs, live controls/ARIA/reduced-motion passed, zero runtime/external errors.
+- **`READY WITH SUBSTITUTIONS`**: Explicit reference compared, compilation/runtime/interactions/reduced-motion pass, `meanMAE <= 18/255` and `meanMismatchPercent <= 15%` (or documented open-font, background, or experimental target substitutions).
+- **`NOT READY`**: Any blocker—compile failure, runtime/console/external error, `sizeMismatch`, static build on an animated reference, broken tab/switch/reduced-motion check, or visual diff above threshold. Exits **non-zero** (pass `--strict` in CI to also require `READY` rather than `READY WITH SUBSTITUTIONS`).
+- **`UNVERIFIED`**: No explicit reference supplied, `--no-live` skipped interaction/reduced-motion audits, or remote origin restricted live probing. Never promoted to `READY`.

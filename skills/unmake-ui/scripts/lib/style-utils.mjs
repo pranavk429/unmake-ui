@@ -1,17 +1,137 @@
 // Component Blueprint, Optical Material, CSS @keyframes/@property & SVG Filter Extraction Utilities
-// for unmake-ui v2.0 (by Pranav / @pranavk429).
+// for unmake-ui v3.0 (by Pranav / @pranavk429).
 
+function parseChannelValue(raw, maxVal = 255) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s || s === 'none') return 0;
+  if (s.endsWith('%')) {
+    const pct = Number(s.slice(0, -1));
+    if (!Number.isFinite(pct)) return null;
+    return Math.round(Math.min(maxVal, Math.max(0, (pct / 100) * maxVal)));
+  }
+  const num = Number(s);
+  if (!Number.isFinite(num)) return null;
+  if (maxVal === 1) return Math.min(1, Math.max(0, num));
+  return Math.round(Math.min(maxVal, Math.max(0, num)));
+}
+
+function parseAlphaValue(raw) {
+  if (raw === undefined || raw === null || raw === '') return 1;
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'none') return 0;
+  if (s.endsWith('%')) {
+    const pct = Number(s.slice(0, -1));
+    return Number.isFinite(pct) ? Math.min(1, Math.max(0, pct / 100)) : null;
+  }
+  const num = Number(s);
+  return Number.isFinite(num) ? Math.min(1, Math.max(0, num)) : null;
+}
+
+function formatRgbOrHex(r, g, b, a = 1) {
+  if (a === 0 || a < 0.001) return null;
+  const cr = Math.min(255, Math.max(0, Math.round(r)));
+  const cg = Math.min(255, Math.max(0, Math.round(g)));
+  const cb = Math.min(255, Math.max(0, Math.round(b)));
+  if (a < 0.995) {
+    return `rgba(${cr}, ${cg}, ${cb}, ${Number(a.toFixed(2))})`;
+  }
+  return `#${[cr, cg, cb].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/**
+ * Converts CSS colors (hex #rgb/#rgba/#rrggbb/#rrggbbaa, legacy rgb()/rgba(),
+ * CSS Color 4 space-separated rgb(r g b / a), and color(srgb r g b / a)) to
+ * lowercase #rrggbb or rgba(r, g, b, a). Returns null for transparent colors.
+ * Safely passes through non-sRGB CSS Color 4 strings (oklch, oklab, lab, lch,
+ * color(display-p3 ...), hsl) without throwing.
+ */
 export function rgbToHex(color) {
-  if (!color || color === 'transparent' || color === 'rgba(0, 0, 0, 0)') return null;
-  const match = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/.exec(color.trim());
-  if (!match) return color.trim();
-  const r = Number(match[1]);
-  const g = Number(match[2]);
-  const b = Number(match[3]);
-  const a = match[4] === undefined ? 1 : Number(match[4]);
-  if (a === 0) return null;
-  const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
-  return a < 0.995 ? `rgba(${r}, ${g}, ${b}, ${Number(a.toFixed(2))})` : hex;
+  if (!color || typeof color !== 'string') return null;
+  const trimmed = color.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'transparent' || lower === 'none') return null;
+
+  // Hex formats: #rgb, #rgba, #rrggbb, #rrggbbaa
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(trimmed);
+  if (hexMatch) {
+    const h = hexMatch[1].toLowerCase();
+    if (h.length === 3) {
+      return `#${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`;
+    }
+    if (h.length === 4) {
+      const r = parseInt(h[0] + h[0], 16);
+      const g = parseInt(h[1] + h[1], 16);
+      const b = parseInt(h[2] + h[2], 16);
+      const a = parseInt(h[3] + h[3], 16) / 255;
+      return formatRgbOrHex(r, g, b, a);
+    }
+    if (h.length === 6) {
+      return `#${h}`;
+    }
+    if (h.length === 8) {
+      const r = parseInt(h.slice(0, 2), 16);
+      const g = parseInt(h.slice(2, 4), 16);
+      const b = parseInt(h.slice(4, 6), 16);
+      const a = parseInt(h.slice(6, 8), 16) / 255;
+      return formatRgbOrHex(r, g, b, a);
+    }
+  }
+
+  // Legacy comma-separated rgb(r, g, b) / rgba(r, g, b, a)
+  const commaMatch =
+    /^rgba?\(\s*([+-]?[\d.]+%?|none)\s*,\s*([+-]?[\d.]+%?|none)\s*,\s*([+-]?[\d.]+%?|none)(?:\s*,\s*([+-]?[\d.]+%?|none))?\s*\)$/i.exec(
+      trimmed,
+    );
+  if (commaMatch) {
+    const r = parseChannelValue(commaMatch[1], 255);
+    const g = parseChannelValue(commaMatch[2], 255);
+    const b = parseChannelValue(commaMatch[3], 255);
+    const a = parseAlphaValue(commaMatch[4]);
+    if (r === null || g === null || b === null || a === null) return trimmed;
+    return formatRgbOrHex(r, g, b, a);
+  }
+
+  // CSS Color 4 space-separated rgb(r g b) / rgb(r g b / a) / rgba(r g b / a)
+  const spaceMatch =
+    /^rgba?\(\s*([+-]?[\d.]+%?|none)\s+([+-]?[\d.]+%?|none)\s+([+-]?[\d.]+%?|none)(?:\s*\/\s*([+-]?[\d.]+%?|none))?\s*\)$/i.exec(
+      trimmed,
+    );
+  if (spaceMatch) {
+    const r = parseChannelValue(spaceMatch[1], 255);
+    const g = parseChannelValue(spaceMatch[2], 255);
+    const b = parseChannelValue(spaceMatch[3], 255);
+    const a = parseAlphaValue(spaceMatch[4]);
+    if (r === null || g === null || b === null || a === null) return trimmed;
+    return formatRgbOrHex(r, g, b, a);
+  }
+
+  // CSS Color 4 color(srgb r g b [/ a])
+  const srgbMatch =
+    /^color\(\s*srgb\s+([+-]?[\d.]+%?|none)\s+([+-]?[\d.]+%?|none)\s+([+-]?[\d.]+%?|none)(?:\s*\/\s*([+-]?[\d.]+%?|none))?\s*\)$/i.exec(
+      trimmed,
+    );
+  if (srgbMatch) {
+    const r = parseChannelValue(srgbMatch[1], 1);
+    const g = parseChannelValue(srgbMatch[2], 1);
+    const b = parseChannelValue(srgbMatch[3], 1);
+    const a = parseAlphaValue(srgbMatch[4]);
+    if (r === null || g === null || b === null || a === null) return trimmed;
+    return formatRgbOrHex(r * 255, g * 255, b * 255, a);
+  }
+
+  // Other CSS Color 4 functions: oklch(...), oklab(...), lab(...), lch(...), hsl(...), color(...)
+  // Detect explicit zero alpha ("/ 0" or "/ 0%") as transparent; otherwise return safely as-is.
+  if (/^(?:oklch|oklab|lab|lch|hsla?|hwb|color)\(/i.test(trimmed)) {
+    const slashAlpha = /\/\s*([+-]?[\d.]+%?|none)\s*\)$/i.exec(trimmed);
+    if (slashAlpha) {
+      const a = parseAlphaValue(slashAlpha[1]);
+      if (a === 0) return null;
+    }
+    return trimmed;
+  }
+
+  return trimmed;
 }
 
 export function normalizeFontFamily(family) {
@@ -26,55 +146,209 @@ export function parsePx(value) {
 }
 
 /**
- * Browser-side extractor serialized via page.evaluate().
- * Captures target component geometry, computed styles, optical filters,
- * child tree, CSS variables, @keyframes, @property rules, fonts, and full SVG <filter> chains.
+ * Self-contained browser helper for page.evaluate().
+ * Resolves the priority-tiered visible fallback root when no explicit selector is provided,
+ * and scrolls it into view before bounding box measurement and screenshots.
  */
-export function browserExtractComponentBlueprint({ selector = null, maxElements = 80 } = {}) {
+export function browserResolveAndScrollRoot() {
+  const SKIP_TAGS = new Set(['script', 'style', 'link', 'meta', 'noscript', 'template', 'head']);
+  const TIERS = [
+    '[data-uui-target]',
+    '[data-component]',
+    'main > *',
+    '#app > *',
+    'body > section',
+    'body > div',
+  ];
+
+  const isVisibleRoot = (el, allowNegativeZ = false) => {
+    if (!(el instanceof Element)) return false;
+    if (SKIP_TAGS.has(el.tagName.toLowerCase())) return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) < 0.02) return false;
+    if (!allowNegativeZ && st.zIndex !== 'auto' && Number(st.zIndex) < 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 24 && r.height >= 24;
+  };
+
+  let root = null;
+  for (const tier of TIERS) {
+    let matches = [];
+    try {
+      matches = [...document.querySelectorAll(tier)];
+    } catch {
+      continue;
+    }
+    root = matches.find((el) => isVisibleRoot(el, false)) || matches.find((el) => isVisibleRoot(el, true));
+    if (root) break;
+  }
+  if (!root) root = document.body;
+
+  if (!root || root === document.body) {
+    return { scrolled: false, tag: root?.tagName?.toLowerCase() || 'body' };
+  }
+
+  const r = root.getBoundingClientRect();
+  const outOfView =
+    r.bottom < 0 ||
+    r.top > window.innerHeight ||
+    r.right < 0 ||
+    r.left > window.innerWidth ||
+    r.top < 0 ||
+    r.bottom > window.innerHeight;
+
+  if (outOfView) {
+    try {
+      root.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      return { scrolled: true, tag: root.tagName.toLowerCase() };
+    } catch {
+      return { scrolled: false, tag: root.tagName.toLowerCase() };
+    }
+  }
+  return { scrolled: false, tag: root.tagName.toLowerCase() };
+}
+
+/**
+ * Browser-side extractor serialized via page.evaluate().
+ * Captures target component geometry, computed styles, pseudo-elements, semantic DOM tree,
+ * interactive controls, recursive CSS @layer/@media/@supports @keyframes/@property/variables,
+ * fonts, and strictly target-scoped SVG <filter> chains.
+ */
+export function browserExtractComponentBlueprint({
+  selector = null,
+  maxElements = 80,
+  strictSelector = false,
+} = {}) {
   const round1 = (v) => Math.round(v * 10) / 10;
+  const SKIP_TAGS = new Set(['script', 'style', 'link', 'meta', 'noscript', 'template', 'head']);
+  const SVG_CHILD_TAGS = new Set([
+    'path', 'circle', 'rect', 'line', 'polyline', 'polygon', 'ellipse',
+    'g', 'defs', 'use', 'symbol', 'clippath', 'mask', 'lineargradient',
+    'radialgradient', 'stop', 'filter', 'feimage', 'fedisplacementmap',
+    'feturbulence', 'fegaussianblur', 'fecolormatrix', 'fecomposite',
+    'feblend', 'feoffset', 'femerge', 'femergenode', 'feflood', 'fespecularlighting',
+    'fediffuselighting', 'fepointlight', 'fedistantlight', 'title', 'desc',
+  ]);
+
+  const cssEscape = (val) => {
+    const str = String(val || '');
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      return CSS.escape(str);
+    }
+    return str.replace(/([^\w-])/g, '\\$1').replace(/^(\d)/, '\\3$1 ');
+  };
+
+  const isUniqueSelector = (sel) => {
+    if (!sel) return false;
+    try {
+      return document.querySelectorAll(sel).length === 1;
+    } catch {
+      return false;
+    }
+  };
 
   const isVisible = (el) => {
     if (!(el instanceof Element)) return false;
+    if (SKIP_TAGS.has(el.tagName.toLowerCase())) return false;
     const st = getComputedStyle(el);
     if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) < 0.02) return false;
     const r = el.getBoundingClientRect();
     return r.width >= 2 && r.height >= 2;
   };
 
+  const isVisibleRoot = (el, allowNegativeZ = false) => {
+    if (!(el instanceof Element)) return false;
+    if (SKIP_TAGS.has(el.tagName.toLowerCase())) return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) < 0.02) return false;
+    if (!allowNegativeZ && st.zIndex !== 'auto' && Number(st.zIndex) < 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 24 && r.height >= 24;
+  };
+
   const selectorOf = (el) => {
     if (!(el instanceof Element)) return '';
-    const parts = [];
-    for (let node = el; node && node.nodeType === 1 && parts.length < 4; node = node.parentElement) {
-      if (node.id && /^[A-Za-z][\w-]*$/.test(node.id)) {
-        parts.unshift(`#${node.id}`);
-        break;
-      }
-      const tag = node.tagName.toLowerCase();
-      const cls =
-        typeof node.className === 'string'
-          ? node.className
-              .trim()
-              .split(/\s+/)
-              .filter((c) => c && !/^(hover:|focus:|md:|lg:|sm:|xl:|css-|sc-)/.test(c))
-              .slice(0, 2)
-              .map((c) => `.${c.replace(/[^A-Za-z0-9_-]/g, '')}`)
-              .join('')
-          : '';
-      const parent = node.parentElement;
-      if (!parent) {
-        parts.unshift(tag + cls);
-        break;
-      }
-      const twins = [...parent.children].filter((c) => c.tagName === node.tagName);
-      const nth = twins.length > 1 ? `:nth-of-type(${twins.indexOf(node) + 1})` : '';
-      parts.unshift(`${tag}${cls || nth}`);
+    if (el === document.body) return 'body';
+    if (el === document.documentElement) return 'html';
+
+    if (el.id) {
+      const idSel = `#${cssEscape(el.id)}`;
+      if (isUniqueSelector(idSel)) return idSel;
     }
+
+    const parts = [];
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      if (node === document.body) {
+        parts.unshift('body');
+        break;
+      }
+      if (node === document.documentElement) {
+        parts.unshift('html');
+        break;
+      }
+      if (node.id) {
+        const idSel = `#${cssEscape(node.id)}`;
+        const candidate = [idSel, ...parts].join(' > ');
+        if (isUniqueSelector(candidate)) return candidate;
+      }
+
+      const tag = node.tagName.toLowerCase();
+      const rawClasses =
+        typeof node.className === 'string'
+          ? node.className.trim().split(/\s+/).filter(Boolean)
+          : [];
+      const safeClasses = rawClasses
+        .filter((c) => !/^(?:hover|focus|focus-visible|focus-within|active|visited|disabled|group-hover|peer-hover|css-|sc-):?/i.test(c) || !c.includes(':'))
+        .filter((c) => !/^(?:css-|sc-)/.test(c))
+        .slice(0, 2);
+      const clsStr = safeClasses.map((c) => `.${cssEscape(c)}`).join('');
+
+      const parent = node.parentElement;
+      const twins = parent ? [...parent.children].filter((c) => c.tagName === node.tagName) : [];
+      const nth = twins.length > 1 ? `:nth-of-type(${twins.indexOf(node) + 1})` : '';
+
+      // Try tag + classes first; if not unique enough or has twins, include :nth-of-type().
+      const withCls = `${tag}${clsStr}`;
+      if (clsStr && isUniqueSelector([withCls, ...parts].join(' > '))) {
+        return [withCls, ...parts].join(' > ');
+      }
+
+      const seg = `${tag}${clsStr}${nth}`;
+      parts.unshift(seg);
+
+      const full = parts.join(' > ');
+      if (isUniqueSelector(full)) return full;
+    }
+
     return parts.join(' > ');
+  };
+
+  const extractBorderSides = (s) => {
+    const sideStr = (w, st, c) => (w && w !== '0px' && st && st !== 'none' ? `${w} ${st} ${c}` : undefined);
+    const top = sideStr(s.borderTopWidth, s.borderTopStyle, s.borderTopColor);
+    const right = sideStr(s.borderRightWidth, s.borderRightStyle, s.borderRightColor);
+    const bottom = sideStr(s.borderBottomWidth, s.borderBottomStyle, s.borderBottomColor);
+    const left = sideStr(s.borderLeftWidth, s.borderLeftStyle, s.borderLeftColor);
+    if (!top && !right && !bottom && !left) return {};
+    if (top === right && right === bottom && bottom === left) {
+      return { border: top };
+    }
+    return {
+      border: top || bottom || left || right,
+      ...(top ? { borderTop: top } : {}),
+      ...(right ? { borderRight: right } : {}),
+      ...(bottom ? { borderBottom: bottom } : {}),
+      ...(left ? { borderLeft: left } : {}),
+    };
   };
 
   const pickStyles = (el) => {
     const s = getComputedStyle(el);
     const keep = (val, skip) => (val && val !== skip ? val : undefined);
+    const borders = extractBorderSides(s);
+    const bgImg = s.backgroundImage && s.backgroundImage !== 'none' ? s.backgroundImage.slice(0, 1200) : undefined;
     return {
       display: s.display,
       position: keep(s.position, 'static'),
@@ -84,11 +358,12 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
       gridTemplateColumns: s.display.includes('grid') ? keep(s.gridTemplateColumns, 'none') : undefined,
       gap: keep(s.gap, 'normal'),
       padding: keep(s.padding, '0px'),
+      margin: keep(s.margin, '0px'),
       borderRadius: keep(s.borderRadius, '0px'),
       color: s.color,
       backgroundColor: keep(s.backgroundColor, 'rgba(0, 0, 0, 0)'),
-      backgroundImage: s.backgroundImage && s.backgroundImage !== 'none' ? s.backgroundImage.slice(0, 240) : undefined,
-      border: s.borderTopWidth && s.borderTopWidth !== '0px' ? `${s.borderTopWidth} ${s.borderTopStyle} ${s.borderTopColor}` : undefined,
+      backgroundImage: bgImg,
+      ...borders,
       boxShadow: keep(s.boxShadow, 'none'),
       filter: keep(s.filter, 'none'),
       backdropFilter: keep(s.backdropFilter || s.webkitBackdropFilter, 'none'),
@@ -98,24 +373,115 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
       transformStyle: keep(s.transformStyle, 'flat'),
       perspective: keep(s.perspective, 'none'),
       opacity: s.opacity !== '1' ? s.opacity : undefined,
+      overflow: keep(s.overflow, 'visible'),
+      cursor: keep(s.cursor, 'auto'),
+      zIndex: keep(s.zIndex, 'auto'),
       fontFamily: s.fontFamily,
       fontSize: s.fontSize,
       fontWeight: s.fontWeight,
       lineHeight: s.lineHeight,
       letterSpacing: keep(s.letterSpacing, 'normal'),
+      textAlign: keep(s.textAlign, 'start'),
+      textTransform: keep(s.textTransform, 'none'),
+      textDecoration: s.textDecorationLine && s.textDecorationLine !== 'none' ? s.textDecorationLine : undefined,
       transition: s.transitionDuration && s.transitionDuration !== '0s' ? `${s.transitionProperty} ${s.transitionDuration} ${s.transitionTimingFunction}` : undefined,
       animation: s.animationName && s.animationName !== 'none' ? `${s.animationName} ${s.animationDuration} ${s.animationTimingFunction}` : undefined,
     };
   };
 
-  let root = selector ? document.querySelector(selector) : null;
+  const pickPseudoStyles = (el, pseudo) => {
+    let s;
+    try {
+      s = getComputedStyle(el, pseudo);
+    } catch {
+      return null;
+    }
+    if (!s || !s.content || s.content === 'none' || s.content === 'normal') return null;
+    if (s.display === 'none') return null;
+    const keep = (val, skip) => (val && val !== skip ? val : undefined);
+    const borders = extractBorderSides(s);
+    const out = {
+      content: s.content,
+      display: keep(s.display, 'inline'),
+      position: keep(s.position, 'static'),
+      top: keep(s.top, 'auto'),
+      right: keep(s.right, 'auto'),
+      bottom: keep(s.bottom, 'auto'),
+      left: keep(s.left, 'auto'),
+      width: keep(s.width, 'auto'),
+      height: keep(s.height, 'auto'),
+      padding: keep(s.padding, '0px'),
+      color: s.color,
+      backgroundColor: keep(s.backgroundColor, 'rgba(0, 0, 0, 0)'),
+      backgroundImage: s.backgroundImage && s.backgroundImage !== 'none' ? s.backgroundImage.slice(0, 1200) : undefined,
+      ...borders,
+      borderRadius: keep(s.borderRadius, '0px'),
+      boxShadow: keep(s.boxShadow, 'none'),
+      filter: keep(s.filter, 'none'),
+      backdropFilter: keep(s.backdropFilter || s.webkitBackdropFilter, 'none'),
+      mixBlendMode: keep(s.mixBlendMode, 'normal'),
+      clipPath: keep(s.clipPath, 'none'),
+      transform: keep(s.transform, 'none'),
+      opacity: s.opacity !== '1' ? s.opacity : undefined,
+      zIndex: keep(s.zIndex, 'auto'),
+      pointerEvents: keep(s.pointerEvents, 'auto'),
+      animation: s.animationName && s.animationName !== 'none' ? `${s.animationName} ${s.animationDuration} ${s.animationTimingFunction}` : undefined,
+    };
+    const cleaned = {};
+    for (const [k, v] of Object.entries(out)) {
+      if (v !== undefined) cleaned[k] = v;
+    }
+    return Object.keys(cleaned).length > 0 ? cleaned : null;
+  };
+
+  const safeSvgMarkup = (el, maxLen = 4000) => {
+    if (!el || el.tagName.toLowerCase() !== 'svg') return null;
+    const raw = (el.outerHTML || '').trim();
+    if (!raw) return null;
+    if (raw.length <= maxLen) return raw;
+    const compact = raw.replace(/<!--[\s\S]*?-->/g, '').replace(/>\s+</g, '><').trim();
+    if (compact.length <= maxLen) return compact;
+    // Never cut XML mid-tag! Return null if the inline SVG exceeds maxLen.
+    return null;
+  };
+
+  // Priority-tiered visible fallback root selection (NEVER a single comma-separated querySelector).
+  let root = null;
+  if (selector) {
+    try {
+      root = document.querySelector(selector);
+    } catch {
+      root = null;
+    }
+    if (!root && strictSelector) {
+      return { notFound: true, selectorRequested: selector };
+    }
+  }
   if (!root) {
-    root =
-      document.querySelector('[data-uui-target], [data-component], main > *, #app > *, body > section, body > div') ||
-      document.body;
+    const TIERS = [
+      '[data-uui-target]',
+      '[data-component]',
+      'main > *',
+      '#app > *',
+      'body > section',
+      'body > div',
+    ];
+    for (const tier of TIERS) {
+      let matches = [];
+      try {
+        matches = [...document.querySelectorAll(tier)];
+      } catch {
+        continue;
+      }
+      root = matches.find((el) => isVisibleRoot(el, false)) || matches.find((el) => isVisibleRoot(el, true));
+      if (root) break;
+    }
+    if (!root) root = document.body;
   }
 
   const rootRect = root.getBoundingClientRect();
+  const rootComputed = getComputedStyle(root);
+
   const rectOf = (el) => {
     const r = el.getBoundingClientRect();
     return {
@@ -128,34 +494,396 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
     };
   };
 
-  const candidates = [root, ...root.querySelectorAll('*')].filter(isVisible).slice(0, maxElements);
-  const elements = candidates.map((el, idx) => {
+  const directTextOf = (el) => {
     const directText = [...el.childNodes]
       .filter((n) => n.nodeType === 3)
       .map((n) => n.textContent.trim())
+      .filter(Boolean)
       .join(' ')
       .trim();
-    const text = directText || (el.children.length === 0 ? (el.innerText || el.textContent || '').trim() : '');
+    if (directText) return directText.slice(0, 160);
+    if (el.children.length === 0) {
+      return (el.innerText || el.textContent || '').trim().slice(0, 160);
+    }
+    return '';
+  };
+
+  const parseBoolAttr = (el, attr) => {
+    if (!el.hasAttribute(attr)) return null;
+    const v = String(el.getAttribute(attr) || '').trim().toLowerCase();
+    if (v === 'true') return true;
+    if (v === 'false') return false;
+    return null;
+  };
+
+  const isInsideInlineSvg = (el) => {
+    let p = el.parentElement;
+    while (p && p !== root) {
+      if (p.tagName.toLowerCase() === 'svg') return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+
+  // Flat visible elements list (skip internal SVG drawing primitives).
+  const allSubtree = [root, ...root.querySelectorAll('*')];
+  const visibleCandidates = allSubtree
+    .filter((el) => {
+      if (!isVisible(el)) return false;
+      const tag = el.tagName.toLowerCase();
+      if (tag !== 'svg' && SVG_CHILD_TAGS.has(tag) && isInsideInlineSvg(el)) return false;
+      return true;
+    })
+    .slice(0, maxElements);
+
+  const elements = visibleCandidates.map((el, idx) => {
+    const tag = el.tagName.toLowerCase();
+    const text = directTextOf(el);
+    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text') : null;
+    const ariaChecked = parseBoolAttr(el, 'aria-checked');
+    const checked =
+      ariaChecked !== null
+        ? ariaChecked
+        : tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')
+          ? Boolean(el.checked)
+          : null;
     return {
+      id: el.id || `node-${idx}`,
       index: idx,
-      tag: el.tagName.toLowerCase(),
-      role: el.getAttribute('role') || undefined,
+      tag,
+      role: el.getAttribute('role') || null,
       selector: selectorOf(el),
       rect: rectOf(el),
-      text: text ? text.slice(0, 120) : undefined,
+      text: text || undefined,
+      ariaSelected: parseBoolAttr(el, 'aria-selected'),
+      ariaPressed: parseBoolAttr(el, 'aria-pressed'),
+      ariaExpanded: parseBoolAttr(el, 'aria-expanded'),
+      ariaChecked: checked,
+      ariaLabel: el.getAttribute('aria-label') || null,
+      href: tag === 'a' ? el.getAttribute('href') : null,
+      inputType,
       styles: pickStyles(el),
+      pseudoBefore: pickPseudoStyles(el, '::before'),
+      pseudoAfter: pickPseudoStyles(el, '::after'),
+      svgMarkup: tag === 'svg' ? safeSvgMarkup(el, 4000) : null,
     };
   });
 
-  // Extract CSS variables, @keyframes, and @property rules from accessible stylesheets.
-  const cssVariables = {};
-  const cssKeyframes = [];
-  const cssProperties = [];
-  const referencedAnimNames = new Set(
-    elements
-      .map((e) => (e.styles?.animation || '').split(/\s+/)[0])
-      .filter((n) => n && n !== 'none'),
+  // Bounded semantic DOM tree (max 40 nodes, depth <= 5).
+  let treeNodeCount = 0;
+  const MAX_TREE_NODES = 40;
+  const MAX_TREE_DEPTH = 5;
+
+  const buildNodeTree = (el, depth) => {
+    if (treeNodeCount >= MAX_TREE_NODES || depth > MAX_TREE_DEPTH) return null;
+    if (el !== root && !isVisible(el)) return null;
+    const tag = el.tagName.toLowerCase();
+    if (SKIP_TAGS.has(tag)) return null;
+
+    const myId = el.id || `node-${treeNodeCount}`;
+    treeNodeCount += 1;
+
+    const r = el.getBoundingClientRect();
+    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text') : null;
+    const node = {
+      id: myId,
+      tag,
+      role: el.getAttribute('role') || null,
+      text: directTextOf(el),
+      ariaSelected: parseBoolAttr(el, 'aria-selected'),
+      ariaPressed: parseBoolAttr(el, 'aria-pressed'),
+      ariaExpanded: parseBoolAttr(el, 'aria-expanded'),
+      ariaLabel: el.getAttribute('aria-label') || null,
+      href: tag === 'a' ? el.getAttribute('href') : null,
+      inputType,
+      rect: {
+        x: round1(r.left - rootRect.left),
+        y: round1(r.top - rootRect.top),
+        w: round1(r.width),
+        h: round1(r.height),
+      },
+      styles: pickStyles(el),
+      pseudoBefore: pickPseudoStyles(el, '::before'),
+      pseudoAfter: pickPseudoStyles(el, '::after'),
+      svgMarkup: tag === 'svg' ? safeSvgMarkup(el, 4000) : null,
+      children: [],
+    };
+
+    if (tag !== 'svg' && depth < MAX_TREE_DEPTH) {
+      for (const child of [...el.children]) {
+        if (treeNodeCount >= MAX_TREE_NODES) break;
+        const childNode = buildNodeTree(child, depth + 1);
+        if (childNode) node.children.push(childNode);
+      }
+    }
+    return node;
+  };
+
+  const rootTreeNode = buildNodeTree(root, 0);
+  const nodes = rootTreeNode ? [rootTreeNode] : [];
+
+  // Detect interactive controls inside root subtree.
+  const controls = [];
+  const claimedControlEls = new Set();
+  const labelOf = (el, fallback) => {
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (aria) return aria.slice(0, 60);
+    const txt = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ');
+    if (txt) return txt.slice(0, 60);
+    const placeholder = (el.getAttribute('placeholder') || '').trim();
+    if (placeholder) return placeholder.slice(0, 60);
+    return fallback;
+  };
+  const isControlActive = (el) => {
+    if (el.getAttribute('aria-selected') === 'true') return true;
+    if (el.getAttribute('aria-pressed') === 'true') return true;
+    if (el.getAttribute('aria-checked') === 'true') return true;
+    if (el.getAttribute('aria-expanded') === 'true') return true;
+    const ds = (el.getAttribute('data-state') || '').toLowerCase();
+    if (ds === 'active' || ds === 'on' || ds === 'open' || ds === 'checked') return true;
+    if (el.getAttribute('data-active') === 'true') return true;
+    if (el.classList && (el.classList.contains('active') || el.classList.contains('is-active') || el.classList.contains('selected'))) {
+      return true;
+    }
+    return false;
+  };
+
+  // 1. Tabs ([role="tab"])
+  const tabEls = [...root.querySelectorAll('[role="tab"]')].filter(isVisible);
+  if (tabEls.length >= 2) {
+    const tablist = root.getAttribute('role') === 'tablist' ? root : root.querySelector('[role="tablist"]');
+    const orient = tablist?.getAttribute('aria-orientation');
+    const activeIdx = Math.max(0, tabEls.findIndex(isControlActive));
+    tabEls.forEach((e) => claimedControlEls.add(e));
+    controls.push({
+      kind: 'tabs',
+      labels: tabEls.map((e, i) => labelOf(e, `Tab ${i + 1}`)).slice(0, 16),
+      activeIndex: activeIdx,
+      keyboardPattern: orient === 'vertical' ? 'arrow-vertical' : 'arrow-horizontal',
+    });
+  }
+
+  // 2. Toggle ([role="switch"] or checkbox)
+  const toggleEls = [
+    ...(root.getAttribute('role') === 'switch' ? [root] : []),
+    ...root.querySelectorAll('[role="switch"], input[type="checkbox"]'),
+  ].filter((e) => !claimedControlEls.has(e) && isVisible(e));
+  for (const sw of toggleEls.slice(0, 4)) {
+    claimedControlEls.add(sw);
+    const checked =
+      sw.getAttribute('aria-checked') === 'true' ||
+      (sw.tagName === 'INPUT' && Boolean(sw.checked)) ||
+      isControlActive(sw);
+    controls.push({
+      kind: 'toggle',
+      labels: [labelOf(sw, 'Toggle')],
+      activeIndex: 0,
+      checked,
+      keyboardPattern: 'space-enter',
+    });
+  }
+
+  // 3. Slider ([role="slider"] or input[type="range"])
+  const sliderEls = [
+    ...(root.getAttribute('role') === 'slider' ? [root] : []),
+    ...root.querySelectorAll('[role="slider"], input[type="range"]'),
+  ].filter((e) => !claimedControlEls.has(e) && isVisible(e));
+  for (const sl of sliderEls.slice(0, 4)) {
+    claimedControlEls.add(sl);
+    controls.push({
+      kind: 'slider',
+      labels: [labelOf(sl, 'Slider')],
+      activeIndex: 0,
+      keyboardPattern: sl.getAttribute('aria-orientation') === 'vertical' ? 'arrow-vertical' : 'arrow-horizontal',
+    });
+  }
+
+  // 4. Accordion (summary or [aria-expanded])
+  const accEls = [...root.querySelectorAll('summary, [aria-expanded]')].filter(
+    (e) => !claimedControlEls.has(e) && isVisible(e),
   );
+  if (accEls.length > 0) {
+    accEls.forEach((e) => claimedControlEls.add(e));
+    const activeIdx = Math.max(
+      0,
+      accEls.findIndex(
+        (e) =>
+          e.getAttribute('aria-expanded') === 'true' ||
+          (e.tagName === 'SUMMARY' && e.parentElement?.hasAttribute('open')),
+      ),
+    );
+    controls.push({
+      kind: 'accordion',
+      labels: accEls.map((e, i) => labelOf(e, `Section ${i + 1}`)).slice(0, 12),
+      activeIndex: activeIdx,
+      keyboardPattern: 'space-enter',
+    });
+  }
+
+  // 5. Segmented / Button groups & standalone buttons
+  const btnEls = [
+    ...(root.tagName === 'BUTTON' || root.getAttribute('role') === 'button' ? [root] : []),
+    ...root.querySelectorAll('button, [role="button"]'),
+  ].filter((e) => !claimedControlEls.has(e) && isVisible(e));
+  if (btnEls.length >= 2) {
+    const activeIdx = btnEls.findIndex(isControlActive);
+    const hasPressedOrGroup =
+      activeIdx >= 0 ||
+      Boolean(root.querySelector('[role="group"], [role="radiogroup"]')) ||
+      root.getAttribute('role') === 'group' ||
+      root.getAttribute('role') === 'radiogroup';
+    btnEls.forEach((e) => claimedControlEls.add(e));
+    controls.push({
+      kind: hasPressedOrGroup ? 'segmented' : 'button',
+      labels: btnEls.map((e, i) => labelOf(e, `Button ${i + 1}`)).slice(0, 16),
+      activeIndex: Math.max(0, activeIdx),
+      keyboardPattern: hasPressedOrGroup ? 'arrow-horizontal' : 'space-enter',
+    });
+  } else if (btnEls.length === 1) {
+    const b = btnEls[0];
+    claimedControlEls.add(b);
+    const hasPressedAttr = b.hasAttribute('aria-pressed');
+    controls.push({
+      kind: hasPressedAttr ? 'toggle' : 'button',
+      labels: [labelOf(b, 'Button')],
+      activeIndex: 0,
+      ...(hasPressedAttr ? { checked: b.getAttribute('aria-pressed') === 'true' } : {}),
+      keyboardPattern: 'space-enter',
+    });
+  }
+
+  // 6. Text/select inputs
+  const inputEls = [...root.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="hidden"]), textarea, select')].filter(
+    (e) => !claimedControlEls.has(e) && isVisible(e),
+  );
+  if (inputEls.length > 0) {
+    inputEls.forEach((e) => claimedControlEls.add(e));
+    controls.push({
+      kind: 'input',
+      labels: inputEls.map((e, i) => labelOf(e, e.getAttribute('type') || `Input ${i + 1}`)).slice(0, 8),
+      activeIndex: 0,
+      keyboardPattern: 'none',
+    });
+  }
+
+  // 7. Links (if present and controls still light)
+  const linkEls = [
+    ...(root.tagName === 'A' && root.hasAttribute('href') ? [root] : []),
+    ...root.querySelectorAll('a[href]'),
+  ].filter((e) => !claimedControlEls.has(e) && isVisible(e));
+  if (linkEls.length > 0 && controls.length < 4) {
+    controls.push({
+      kind: 'link',
+      labels: linkEls.map((e, i) => labelOf(e, `Link ${i + 1}`)).slice(0, 12),
+      activeIndex: 0,
+      keyboardPattern: 'space-enter',
+    });
+  }
+
+  // 8. Custom interactive element fallback
+  if (
+    controls.length === 0 &&
+    (root.hasAttribute('data-interactive') ||
+      root.hasAttribute('tabindex') ||
+      rootComputed.cursor === 'pointer' ||
+      rootComputed.cursor === 'grab')
+  ) {
+    controls.push({
+      kind: 'custom',
+      labels: [labelOf(root, 'Interactive')],
+      activeIndex: 0,
+      keyboardPattern: 'none',
+    });
+  }
+
+  // Recursive CSS rule walk: traverse CSSGroupingRule (@layer, @media, @supports, @container, etc.)
+  // to collect @keyframes (with full stops/declarations), @property, and CSS custom properties.
+  const declaredVars = new Map();
+  const referencedVarNames = new Set();
+  const keyframesMap = new Map();
+  const cssProperties = [];
+  const seenProperties = new Set();
+
+  const referencedAnimNames = new Set();
+  for (const el of elements) {
+    for (const anim of [el.styles?.animation, el.pseudoBefore?.animation, el.pseudoAfter?.animation]) {
+      const name = String(anim || '').trim().split(/\s+/)[0];
+      if (name && name !== 'none') referencedAnimNames.add(name);
+    }
+  }
+
+  const collectVarRefs = (str) => {
+    if (!str || !str.includes('var(')) return;
+    for (const m of String(str).matchAll(/var\(\s*(--[\w-]+)/g)) {
+      referencedVarNames.add(m[1]);
+    }
+  };
+
+  const walkRules = (ruleList, depth = 0) => {
+    if (!ruleList || depth > 8) return;
+    for (const rule of [...ruleList]) {
+      if (!rule) continue;
+
+      // @keyframes
+      if (rule.type === CSSRule.KEYFRAMES_RULE) {
+        if (!keyframesMap.has(rule.name)) {
+          const stops = [...rule.cssRules].slice(0, 16).map((kf) => {
+            const declarations = {};
+            for (const prop of [...kf.style]) {
+              declarations[prop] = kf.style.getPropertyValue(prop).trim();
+            }
+            return {
+              keyText: kf.keyText,
+              cssText: kf.style.cssText.slice(0, 600),
+              declarations,
+            };
+          });
+          keyframesMap.set(rule.name, { name: rule.name, stops });
+        }
+        continue;
+      }
+
+      // @property
+      if (
+        (typeof CSSPropertyRule !== 'undefined' && rule instanceof CSSPropertyRule) ||
+        rule.constructor?.name === 'CSSPropertyRule'
+      ) {
+        if (rule.name && !seenProperties.has(rule.name) && cssProperties.length < 32) {
+          seenProperties.add(rule.name);
+          cssProperties.push({
+            name: rule.name,
+            syntax: rule.syntax,
+            initialValue: rule.initialValue,
+            inherits: Boolean(rule.inherits),
+          });
+        }
+        continue;
+      }
+
+      // Style rules (including nested CSSStyleRules which also have .cssRules in modern Chromium):
+      // collect --* definitions & var(--*) references BEFORE recursing into nested cssRules.
+      if (rule.style) {
+        for (const prop of [...rule.style]) {
+          const val = rule.style.getPropertyValue(prop).trim();
+          if (prop.startsWith('--')) {
+            if (declaredVars.size < 120) declaredVars.set(prop, val);
+          }
+          collectVarRefs(val);
+        }
+      }
+
+      // CSSGroupingRule (@layer, @media, @supports, @container, @scope) or nested CSSStyleRule
+      if (
+        rule.type !== CSSRule.KEYFRAMES_RULE &&
+        rule.cssRules &&
+        rule.cssRules.length > 0
+      ) {
+        try {
+          walkRules(rule.cssRules, depth + 1);
+        } catch {}
+      }
+    }
+  };
 
   for (const sheet of [...document.styleSheets]) {
     let rules;
@@ -164,45 +892,81 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
     } catch {
       continue;
     }
-    for (const rule of [...rules]) {
-      if (rule.type === CSSRule.KEYFRAMES_RULE) {
-        if (cssKeyframes.length < 16 && (referencedAnimNames.size === 0 || referencedAnimNames.has(rule.name))) {
-          cssKeyframes.push({
-            name: rule.name,
-            stops: [...rule.cssRules].slice(0, 8).map((kf) => ({
-              keyText: kf.keyText,
-              cssText: kf.style.cssText.slice(0, 240),
-            })),
-          });
+    walkRules(rules, 0);
+  }
+
+  // Inline CSS variables on root and descendants.
+  for (const el of visibleCandidates.slice(0, 24)) {
+    const inlineStyle = el.getAttribute('style') || '';
+    if (!inlineStyle) continue;
+    for (const m of inlineStyle.matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g)) {
+      declaredVars.set(m[1], m[2].trim());
+    }
+    collectVarRefs(inlineStyle);
+  }
+
+  // Resolve component-referenced and declared CSS variables via getComputedStyle(root).
+  const cssVariables = {};
+  const allVarNames = [...new Set([...referencedVarNames, ...declaredVars.keys()])];
+  for (const varName of allVarNames) {
+    if (Object.keys(cssVariables).length >= 80) break;
+    const resolved = rootComputed.getPropertyValue(varName).trim();
+    if (resolved) {
+      cssVariables[varName] = resolved;
+    } else if (declaredVars.has(varName)) {
+      cssVariables[varName] = declaredVars.get(varName);
+    }
+  }
+
+  // Scope @keyframes to animations actually referenced by elements or pseudo-elements in the target subtree.
+  const cssKeyframes = [...keyframesMap.values()]
+    .filter((kf) => referencedAnimNames.has(kf.name))
+    .slice(0, 24);
+
+  // Scope SVG <filter> extraction strictly to <filter> elements referenced via url(#id)
+  // inside the target root subtree (including ::before and ::after pseudo-elements).
+  const referencedFilterIds = new Set();
+  const extractUrlIds = (val) => {
+    if (!val || typeof val !== 'string' || !val.includes('url(')) return;
+    for (const m of val.matchAll(/url\(\s*['"]?#([^'")\s]+)['"]?\s*\)/gi)) {
+      referencedFilterIds.add(m[1]);
+    }
+  };
+  for (const el of allSubtree) {
+    if (!(el instanceof Element)) continue;
+    extractUrlIds(el.getAttribute('filter'));
+    const st = getComputedStyle(el);
+    extractUrlIds(st.filter);
+    extractUrlIds(st.backdropFilter || st.webkitBackdropFilter);
+    for (const pseudo of ['::before', '::after']) {
+      try {
+        const ps = getComputedStyle(el, pseudo);
+        if (ps && ps.content && ps.content !== 'none' && ps.content !== 'normal') {
+          extractUrlIds(ps.filter);
+          extractUrlIds(ps.backdropFilter || ps.webkitBackdropFilter);
         }
-        continue;
-      }
-      if (typeof CSSPropertyRule !== 'undefined' && rule instanceof CSSPropertyRule) {
-        if (cssProperties.length < 20) {
-          cssProperties.push({
-            name: rule.name,
-            syntax: rule.syntax,
-            initialValue: rule.initialValue,
-            inherits: rule.inherits,
-          });
-        }
-        continue;
-      }
-      if (!rule.style) continue;
-      for (const prop of [...rule.style]) {
-        if (prop.startsWith('--') && Object.keys(cssVariables).length < 60) {
-          cssVariables[prop] = rule.style.getPropertyValue(prop).trim();
+      } catch {}
+    }
+  }
+
+  const serializeFilterSafely = (filterEl) => {
+    const raw = filterEl.outerHTML || '';
+    if (raw.length <= 64000) return raw;
+    // Never slice XML mid-tag! Clone and strip only oversized inline data-URI attributes cleanly.
+    const clone = filterEl.cloneNode(true);
+    for (const node of [clone, ...clone.querySelectorAll('*')]) {
+      for (const attr of [...node.attributes]) {
+        if (attr.value.length > 8192) {
+          node.setAttribute(attr.name, `[truncated-data-uri:${attr.value.length}chars]`);
         }
       }
     }
-  }
-  const inlineStyle = root.getAttribute('style') || '';
-  for (const m of inlineStyle.matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g)) {
-    cssVariables[m[1]] = m[2].trim();
-  }
+    return clone.outerHTML;
+  };
 
-  // Extract all SVG <filter> chains in the document.
-  const svgFilters = [...document.querySelectorAll('filter')].map((f) => {
+  const allDocFilters = [...document.querySelectorAll('filter')];
+  const scopedFilterEls = allDocFilters.filter((f) => f.id && referencedFilterIds.has(f.id));
+  const svgFilters = scopedFilterEls.map((f) => {
     const primitives = [...f.children].map((child) => {
       const attrs = {};
       for (const a of [...child.attributes]) {
@@ -210,6 +974,9 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
       }
       return { tag: child.tagName, attrs };
     });
+    const dispPrim = primitives.find((p) => p.tag.toLowerCase() === 'fedisplacementmap');
+    const dispScale = dispPrim ? Number(dispPrim.attrs?.scale) : null;
+    const outerHTML = serializeFilterSafely(f);
     return {
       id: f.id || null,
       x: f.getAttribute('x'),
@@ -217,8 +984,11 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
       width: f.getAttribute('width'),
       height: f.getAttribute('height'),
       colorInterpolationFilters: f.getAttribute('color-interpolation-filters'),
+      displacementScale: Number.isFinite(dispScale) ? dispScale : null,
+      hasFeImage: primitives.some((p) => p.tag.toLowerCase() === 'feimage'),
       primitives,
-      outerHTML: f.outerHTML.slice(0, 12000),
+      outerHTML,
+      markup: outerHTML,
     };
   });
 
@@ -234,13 +1004,39 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
     }
   }
 
+  const rootLayout = {
+    display: rootComputed.display,
+    flexDirection: rootComputed.flexDirection,
+    alignItems: rootComputed.alignItems,
+    justifyContent: rootComputed.justifyContent,
+    gap: rootComputed.gap,
+    padding: rootComputed.padding,
+    gridTemplateColumns: rootComputed.gridTemplateColumns,
+    position: rootComputed.position,
+  };
+
+  const bodyStyle = document.body ? getComputedStyle(document.body) : null;
+  const htmlStyle = document.documentElement ? getComputedStyle(document.documentElement) : null;
+  const bodyBgImg = bodyStyle?.backgroundImage;
+  const htmlBgImg = htmlStyle?.backgroundImage;
+  const pageBackgroundImage =
+    bodyBgImg && bodyBgImg !== 'none'
+      ? bodyBgImg
+      : htmlBgImg && htmlBgImg !== 'none'
+        ? htmlBgImg
+        : 'none';
+
   return {
     title: document.title,
     selectorUsed: selector || selectorOf(root),
     viewport: { width: window.innerWidth, height: window.innerHeight },
-    pageBackground: getComputedStyle(document.body).backgroundColor,
+    pageBackground: bodyStyle?.backgroundColor || htmlStyle?.backgroundColor || 'rgba(0, 0, 0, 0)',
+    pageBackgroundImage,
     root: {
       tag: root.tagName.toLowerCase(),
+      rootTag: root.tagName.toLowerCase(),
+      role: root.getAttribute('role') || null,
+      ariaLabel: root.getAttribute('aria-label') || null,
       selector: selectorOf(root),
       rect: {
         x: round1(rootRect.left + window.scrollX),
@@ -250,14 +1046,22 @@ export function browserExtractComponentBlueprint({ selector = null, maxElements 
         width: round1(rootRect.width),
         height: round1(rootRect.height),
       },
+      layout: rootLayout,
       styles: pickStyles(root),
+      pseudoBefore: pickPseudoStyles(root, '::before'),
+      pseudoAfter: pickPseudoStyles(root, '::after'),
     },
     elements,
+    nodes,
+    controls,
+    states: {},
     cssVariables,
     cssKeyframes,
     cssProperties,
     fonts,
     svgFilters,
+    targetSvgFilters: svgFilters,
+    pageSvgFilterCount: allDocFilters.length,
   };
 }
 
@@ -284,6 +1088,11 @@ export function extractComponentTokens(blueprint) {
     bump(shadows, st.boxShadow);
     if (st.filter) filters.add(st.filter);
     if (st.backdropFilter) backdropFilters.add(st.backdropFilter);
+    for (const ps of [el.pseudoBefore, el.pseudoAfter]) {
+      if (!ps) continue;
+      if (ps.filter) filters.add(ps.filter);
+      if (ps.backdropFilter) backdropFilters.add(ps.backdropFilter);
+    }
     if (el.text && st.fontSize) {
       const fam = normalizeFontFamily(st.fontFamily);
       const key = `${fam}|${st.fontSize}|${st.fontWeight}|${st.lineHeight}`;
@@ -308,8 +1117,16 @@ export function extractComponentTokens(blueprint) {
       .slice(0, n)
       .map(([value, count]) => ({ value, count }));
 
+  const rawPageBgImg =
+    typeof blueprint.pageBackgroundImage === 'string' && blueprint.pageBackgroundImage.trim()
+      ? blueprint.pageBackgroundImage.trim()
+      : null;
+  const pageBackgroundImage =
+    rawPageBgImg && rawPageBgImg.toLowerCase() !== 'none' ? rawPageBgImg : undefined;
+
   return {
     pageBackground: rgbToHex(blueprint.pageBackground) || blueprint.pageBackground,
+    ...(pageBackgroundImage ? { pageBackgroundImage } : {}),
     rootSize: { width: blueprint.root?.rect?.width, height: blueprint.root?.rect?.height },
     backgrounds: top(bgs),
     textColors: top(texts),
@@ -325,30 +1142,70 @@ export function extractComponentTokens(blueprint) {
   };
 }
 
-/** Classifies optical/material mechanism from live URL DOM + shader + SVG filter evidence. */
+/**
+ * Classifies optical/material mechanism strictly from target-scoped live URL DOM + shader + SVG filter evidence.
+ * Unrelated page background canvases or unrelated page SVG filters never contaminate the component classification.
+ */
 export function classifyUrlMaterial({ blueprint, forensics, probe }) {
-  const allShadersText = (forensics?.shaderSources || []).join('\n').toLowerCase();
-  const svgFilters = blueprint?.svgFilters || [];
+  const hasTargetScopedGpu = Boolean(
+    forensics &&
+      ('targetShaders' in forensics ||
+        'targetContexts' in forensics ||
+        'targetShaderSources' in forensics ||
+        'targetWebgpuShaders' in forensics),
+  );
+
+  const scopedShaders = hasTargetScopedGpu
+    ? forensics?.targetShaders || []
+    : forensics?.shaders || [];
+  const scopedContexts = hasTargetScopedGpu
+    ? forensics?.targetContexts || []
+    : forensics?.webglContexts || [];
+  const scopedWebgpuShaders = hasTargetScopedGpu
+    ? forensics?.targetWebgpuShaders || []
+    : forensics?.webgpuShaders || [];
+  const scopedShaderSources = hasTargetScopedGpu
+    ? forensics?.targetShaderSources || []
+    : forensics?.shaderSources || [];
+  const scopedRenderGraph = hasTargetScopedGpu
+    ? forensics?.targetRenderGraph || { passes: [] }
+    : forensics?.renderGraph || { passes: [] };
+  const scopedUniformCount = hasTargetScopedGpu
+    ? Object.keys(forensics?.targetUniformSamples || {}).length ||
+      Object.keys(forensics?.uniformCausality || {}).length
+    : forensics?.uniforms?.length || 0;
+
+  const allShadersText = scopedShaderSources.join('\n').toLowerCase();
+  const svgFilters = Array.isArray(blueprint?.targetSvgFilters)
+    ? blueprint.targetSvgFilters
+    : blueprint?.svgFilters || [];
+
+  const getPrimTag = (p) => String(typeof p === 'string' ? p : p?.tag || '').toLowerCase();
   const hasDisplacement = svgFilters.some((f) =>
-    f.primitives.some((p) => p.tag.toLowerCase() === 'fedisplacementmap'),
+    (f.primitives || []).some((p) => getPrimTag(p) === 'fedisplacementmap'),
   );
   const displacementScales = svgFilters
-    .flatMap((f) => f.primitives)
-    .filter((p) => p.tag.toLowerCase() === 'fedisplacementmap')
+    .flatMap((f) => f.primitives || [])
+    .filter((p) => typeof p === 'object' && getPrimTag(p) === 'fedisplacementmap')
     .map((p) => Number(p.attrs?.scale))
     .filter((n) => Number.isFinite(n));
 
   const hasTurbulence = svgFilters.some((f) =>
-    f.primitives.some((p) => p.tag.toLowerCase() === 'feturbulence'),
+    (f.primitives || []).some((p) => getPrimTag(p) === 'feturbulence'),
   );
   const hasColorMatrix = svgFilters.some((f) =>
-    f.primitives.some((p) => p.tag.toLowerCase() === 'fecolormatrix'),
+    (f.primitives || []).some((p) => getPrimTag(p) === 'fecolormatrix'),
   );
 
   const elements = blueprint?.elements || [];
-  const hasBackdropFilter = elements.some((e) => Boolean(e.styles?.backdropFilter));
-  const hasUrlFilter = elements.some((e) => /url\(#/i.test(e.styles?.filter || '') || /url\(#/i.test(e.styles?.backdropFilter || ''));
-  const has3dPreserve = elements.some((e) => e.styles?.transformStyle === 'preserve-3d' || Boolean(e.styles?.perspective));
+  const styleSets = elements.flatMap((e) => [e.styles, e.pseudoBefore, e.pseudoAfter].filter(Boolean));
+  const hasBackdropFilter = styleSets.some((st) => Boolean(st.backdropFilter && st.backdropFilter !== 'none'));
+  const hasUrlFilter = styleSets.some(
+    (st) => /url\(#/i.test(st.filter || '') || /url\(#/i.test(st.backdropFilter || ''),
+  );
+  const has3dPreserve = styleSets.some(
+    (st) => st.transformStyle === 'preserve-3d' || Boolean(st.perspective && st.perspective !== 'none'),
+  );
 
   const shaderGlassScore =
     (/refract|ior|dispersion|chromatic|snell/.test(allShadersText) ? 2 : 0) +
@@ -360,29 +1217,31 @@ export function classifyUrlMaterial({ blueprint, forensics, probe }) {
     (/fbm|domain|warp|ripple|height|normal/.test(allShadersText) ? 2 : 0) +
     (/smoothstep|stripe|band|env/.test(allShadersText) ? 1 : 0);
 
-  const shaderFluidScore =
-    (/advect|vortic|curl|divergence|pressure|navier|splat/.test(allShadersText) ? 3 : 0);
+  const shaderFluidScore = /advect|vortic|curl|divergence|pressure|navier|splat/.test(allShadersText) ? 3 : 0;
 
-  const shaderAuroraScore =
-    (/aurora|mesh.?grad|nebula|volumetric|metaball/.test(allShadersText) ? 2 : 0);
+  const shaderAuroraScore = /aurora|mesh.?grad|nebula|volumetric|metaball/.test(allShadersText) ? 2 : 0;
 
-  const hasWebGL =
-    (forensics?.shaders?.length || 0) > 0 ||
-    (forensics?.webglContexts?.length || 0) > 0 ||
-    (forensics?.webgpuShaders?.length || 0) > 0;
-  const hasGlassSignals = hasDisplacement || hasUrlFilter || (hasBackdropFilter && shaderGlassScore > 0) || shaderGlassScore >= 2;
-  const hasMetalSignals = hasWebGL && shaderMetalScore >= 3;
+  const hasTargetWebGL =
+    scopedShaders.length > 0 || scopedContexts.length > 0 || scopedWebgpuShaders.length > 0;
+  const hasGlassSignals =
+    hasDisplacement ||
+    hasUrlFilter ||
+    (hasTargetWebGL && hasBackdropFilter && shaderGlassScore > 0) ||
+    (hasTargetWebGL && shaderGlassScore >= 2);
+  const hasMetalSignals = hasTargetWebGL && shaderMetalScore >= 3;
 
-  let materialHint = 'interactive-ui';
+  let materialHint = 'interactive-dom';
   if (hasGlassSignals && (!hasMetalSignals || hasDisplacement)) {
     materialHint = 'liquid-glass';
   } else if (hasMetalSignals) {
-    materialHint = /iridesc|thin.?film|rainbow|holo/.test(allShadersText) ? 'liquid-metal-iridescent' : 'liquid-metal';
-  } else if (hasWebGL && shaderFluidScore >= 3) {
+    materialHint = /iridesc|thin.?film|rainbow|holo/.test(allShadersText)
+      ? 'liquid-metal-iridescent'
+      : 'liquid-metal';
+  } else if (hasTargetWebGL && shaderFluidScore >= 3) {
     materialHint = 'fluid-sim';
-  } else if (hasWebGL && shaderAuroraScore >= 2) {
+  } else if (hasTargetWebGL && shaderAuroraScore >= 2) {
     materialHint = 'aurora-mesh';
-  } else if (hasWebGL) {
+  } else if (hasTargetWebGL) {
     materialHint = 'shader-surface';
   } else if (hasBackdropFilter) {
     materialHint = 'frosted-glass';
@@ -392,11 +1251,12 @@ export function classifyUrlMaterial({ blueprint, forensics, probe }) {
 
   return {
     materialHint,
-    hasWebGL,
-    hasWebGPU: (forensics?.webgpuShaders?.length || 0) > 0,
-    shaderCount: forensics?.shaders?.length || 0,
-    uniformCount: forensics?.uniforms?.length || 0,
-    renderPassCount: forensics?.renderGraph?.passes?.length || 0,
+    hasWebGL: hasTargetWebGL,
+    hasTargetWebGL,
+    hasWebGPU: scopedWebgpuShaders.length > 0,
+    shaderCount: scopedShaders.length,
+    uniformCount: scopedUniformCount,
+    renderPassCount: scopedRenderGraph?.passes?.length || 0,
     hasBackdropFilter,
     hasSvgDisplacement: hasDisplacement,
     displacementScales,
@@ -404,12 +1264,14 @@ export function classifyUrlMaterial({ blueprint, forensics, probe }) {
     hasSvgColorMatrix: hasColorMatrix,
     hasUrlSvgFilterRef: hasUrlFilter,
     pointerReactive: (probe?.pointerSweep?.filter((p) => p.changed)?.length || 0) > 0,
-    draggable: (probe?.drag?.moved || false),
+    draggable: Boolean(probe?.drag?.moved),
     hoverChanged: (probe?.hover?.filter((h) => h.changed)?.length || 0) > 0,
     recommendedReferences: [
       ...(materialHint === 'liquid-glass' || hasDisplacement ? ['references/liquid-glass.md'] : []),
       ...(materialHint.startsWith('liquid-metal') ? ['references/liquid-metal.md'] : []),
-      ...(materialHint === 'fluid-sim' || materialHint === 'aurora-mesh' || materialHint === 'holo-card-3d' ? ['references/shader-archetypes.md'] : []),
+      ...(materialHint === 'fluid-sim' || materialHint === 'aurora-mesh' || materialHint === 'holo-card-3d'
+        ? ['references/shader-archetypes.md']
+        : []),
       'references/motion-and-physics.md',
       'references/export-formats.md',
       'references/verification.md',

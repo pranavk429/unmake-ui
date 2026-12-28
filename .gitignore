@@ -8,3 +8,8 @@ __pycache__/
 .env.*
 dist/
 coverage/
+.venv/
+venv/
+*.egg-info/
+output/
+dist-component/

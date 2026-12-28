@@ -1,0 +1,1041 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>unmake-ui v3.0 Benchmark Fixtures</title>
+    <style>
+      @layer tokens, base, components;
+
+      @layer tokens {
+        :root {
+          --surface-dark: #0f172a;
+          --surface-card: #1e293b;
+          --surface-border: rgba(148, 163, 184, 0.28);
+          --accent-blue: #2563eb;
+          --accent-cyan: #38bdf8;
+          --accent-violet: #8b5cf6;
+          --text-main: #f8fafc;
+          --text-muted: #94a3b8;
+        }
+      }
+
+      @layer base {
+        * { box-sizing: border-box; }
+        body {
+          margin: 0;
+          min-height: 100vh;
+          display: grid;
+          place-items: center;
+          background: #0b1020;
+          color: var(--text-main);
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          overflow: hidden;
+        }
+        body.rich-backdrop {
+          background:
+            radial-gradient(circle at 22% 28%, #3b82f6 0%, transparent 45%),
+            radial-gradient(circle at 78% 72%, #ec4899 0%, transparent 45%),
+            radial-gradient(circle at 60% 20%, #14b8a6 0%, transparent 40%),
+            #090d1c;
+        }
+      }
+
+      @layer components {
+        /* 1. Primary Button */
+        .c-primary-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 8px;
+          padding: 12px 24px;
+          border-radius: 10px;
+          border: 1px solid #3b82f6;
+          background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+          color: #ffffff;
+          font-size: 14px;
+          font-weight: 600;
+          cursor: pointer;
+          box-shadow: 0 8px 20px rgba(37, 99, 235, 0.35);
+          transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background 150ms ease, box-shadow 150ms ease;
+        }
+        .c-primary-btn:hover {
+          background: linear-gradient(180deg, #60a5fa 0%, #3b82f6 100%);
+          box-shadow: 0 12px 26px rgba(37, 99, 235, 0.5);
+        }
+        .c-primary-btn:focus-visible {
+          outline: 2px solid #93c5fd;
+          outline-offset: 2px;
+        }
+        .c-primary-btn:active {
+          transform: scale(0.98);
+        }
+
+        /* 2. Toggle Switch */
+        .c-switch-wrap {
+          display: inline-flex;
+          align-items: center;
+          gap: 12px;
+          padding: 12px 16px;
+          border-radius: 12px;
+          background: #111827;
+          border: 1px solid #334155;
+        }
+        .c-switch-btn {
+          position: relative;
+          width: 48px;
+          height: 28px;
+          border-radius: 999px;
+          border: 1px solid #475569;
+          background: #334155;
+          padding: 2px;
+          cursor: pointer;
+          transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .c-switch-btn[aria-checked="true"] {
+          background: #2563eb;
+          border-color: #60a5fa;
+        }
+        .c-switch-thumb {
+          display: block;
+          width: 22px;
+          height: 22px;
+          border-radius: 999px;
+          background: #ffffff;
+          box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+          transform: translateX(0);
+          transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .c-switch-btn[aria-checked="true"] .c-switch-thumb {
+          transform: translateX(20px);
+        }
+        .c-switch-label {
+          font-size: 14px;
+          font-weight: 500;
+          color: #f8fafc;
+        }
+
+        /* 3. Checkbox Group */
+        .c-check-group {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+          width: 260px;
+          padding: 16px;
+          border-radius: 14px;
+          background: #111827;
+          border: 1px solid #1f2937;
+        }
+        .c-check-item {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          font-size: 14px;
+          color: #e2e8f0;
+          cursor: pointer;
+        }
+        .c-check-item input {
+          width: 16px;
+          height: 16px;
+          accent-color: #3b82f6;
+          cursor: pointer;
+        }
+
+        /* 4. Radio Group */
+        .c-radio-group {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          width: 260px;
+          padding: 14px;
+          border-radius: 14px;
+          background: #111827;
+          border: 1px solid #1f2937;
+        }
+        .c-radio-opt {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          padding: 10px 12px;
+          border-radius: 10px;
+          border: 1px solid #334155;
+          background: #1e293b;
+          color: #e2e8f0;
+          font-size: 14px;
+          cursor: pointer;
+          text-align: left;
+        }
+        .c-radio-opt[aria-checked="true"] {
+          border-color: #3b82f6;
+          background: rgba(37, 99, 235, 0.2);
+          color: #ffffff;
+        }
+
+        /* 5. Segmented Control */
+        .c-segmented {
+          display: inline-flex;
+          padding: 4px;
+          gap: 4px;
+          border-radius: 12px;
+          background: #111827;
+          border: 1px solid #334155;
+        }
+        .c-seg-btn {
+          padding: 8px 16px;
+          border-radius: 8px;
+          border: none;
+          background: transparent;
+          color: #94a3b8;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: background 160ms ease, color 160ms ease;
+        }
+        .c-seg-btn[aria-pressed="true"] {
+          background: #2563eb;
+          color: #ffffff;
+        }
+
+        /* 6. 3-Tab Bar over unrelated background WebGL canvas */
+        #bg-webgl-distraction {
+          position: fixed;
+          inset: 0;
+          width: 100vw;
+          height: 100vh;
+          z-index: 0;
+          pointer-events: none;
+        }
+        .c-tabs-bar {
+          position: relative;
+          z-index: 2;
+          display: inline-flex;
+          gap: 4px;
+          padding: 5px;
+          border-radius: 12px;
+          background: #111827;
+          border: 1px solid #334155;
+          box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+        }
+        .c-tab-btn {
+          padding: 9px 18px;
+          border-radius: 8px;
+          border: none;
+          background: transparent;
+          color: #94a3b8;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: background-color 160ms ease, color 160ms ease;
+        }
+        .c-tab-btn[aria-selected="true"] {
+          background: #2563eb;
+          color: #ffffff;
+        }
+        .c-tab-btn:focus-visible {
+          outline: 2px solid #93c5fd;
+          outline-offset: 1px;
+        }
+
+        /* 7. Dropdown Trigger Menu */
+        .c-dropdown {
+          position: relative;
+          display: inline-flex;
+          flex-direction: column;
+          align-items: flex-start;
+          gap: 8px;
+          width: 210px;
+        }
+        .c-dropdown-trigger {
+          width: 100%;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 10px 14px;
+          border-radius: 10px;
+          border: 1px solid #334155;
+          background: #1e293b;
+          color: #f8fafc;
+          font-size: 14px;
+          font-weight: 500;
+          cursor: pointer;
+        }
+        .c-dropdown-menu {
+          width: 100%;
+          padding: 6px;
+          border-radius: 10px;
+          background: #111827;
+          border: 1px solid #334155;
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+        }
+        .c-dropdown-menu[hidden] { display: none; }
+        .c-dropdown-item {
+          padding: 8px 10px;
+          border-radius: 6px;
+          border: none;
+          background: transparent;
+          color: #e2e8f0;
+          font-size: 13px;
+          text-align: left;
+          cursor: pointer;
+        }
+        .c-dropdown-item:hover { background: #1e293b; }
+
+        /* 8. Navigation Bar */
+        .c-navbar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          width: 540px;
+          padding: 12px 18px;
+          border-radius: 14px;
+          background: #111827;
+          border: 1px solid #1f2937;
+          gap: 20px;
+        }
+        .c-nav-brand { font-weight: 700; font-size: 15px; color: #f8fafc; }
+        .c-nav-links { display: flex; gap: 16px; }
+        .c-nav-links a { color: #cbd5e1; text-decoration: none; font-size: 13px; font-weight: 500; }
+        .c-nav-cta {
+          padding: 7px 14px;
+          border-radius: 8px;
+          border: none;
+          background: #2563eb;
+          color: #ffffff;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+
+        /* 9. Accordion FAQ */
+        .c-accordion {
+          width: 340px;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding: 12px;
+          border-radius: 14px;
+          background: #111827;
+          border: 1px solid #1f2937;
+        }
+        .c-acc-item {
+          border-radius: 10px;
+          border: 1px solid #334155;
+          background: #1e293b;
+          overflow: hidden;
+        }
+        .c-acc-trigger {
+          width: 100%;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 11px 14px;
+          border: none;
+          background: transparent;
+          color: #f8fafc;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          text-align: left;
+        }
+        .c-acc-panel {
+          padding: 0 14px 12px;
+          font-size: 12px;
+          line-height: 1.45;
+          color: #cbd5e1;
+        }
+        .c-acc-panel[hidden] { display: none; }
+
+        /* 10. Tooltip Pill */
+        .c-tooltip-wrap {
+          position: relative;
+          display: inline-flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 8px;
+          padding: 12px 16px;
+        }
+        .c-tooltip-bubble {
+          padding: 6px 10px;
+          border-radius: 8px;
+          background: #0f172a;
+          border: 1px solid #475569;
+          color: #f8fafc;
+          font-size: 12px;
+          white-space: nowrap;
+        }
+        .c-tooltip-trigger {
+          padding: 7px 14px;
+          border-radius: 999px;
+          border: 1px solid #3b82f6;
+          background: rgba(37, 99, 235, 0.18);
+          color: #93c5fd;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+
+        /* 11. Pricing Card */
+        .c-pricing {
+          width: 290px;
+          padding: 22px;
+          border-radius: 18px;
+          background: #111827;
+          border: 1px solid #334155;
+          display: flex;
+          flex-direction: column;
+          gap: 14px;
+        }
+        .c-pricing-badge {
+          align-self: flex-start;
+          padding: 4px 10px;
+          border-radius: 999px;
+          background: rgba(37, 99, 235, 0.22);
+          color: #93c5fd;
+          font-size: 11px;
+          font-weight: 600;
+        }
+        .c-pricing-price { font-size: 32px; font-weight: 700; color: #ffffff; margin: 0; }
+        .c-pricing-desc { font-size: 13px; color: #94a3b8; margin: 0; }
+        .c-pricing-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: #cbd5e1; }
+        .c-pricing-btn {
+          width: 100%;
+          padding: 10px 14px;
+          border-radius: 10px;
+          border: none;
+          background: #2563eb;
+          color: #ffffff;
+          font-size: 14px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+
+        /* 12. Range Slider */
+        .c-slider-card {
+          width: 280px;
+          padding: 16px 18px;
+          border-radius: 14px;
+          background: #111827;
+          border: 1px solid #334155;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .c-slider-head {
+          display: flex;
+          justify-content: space-between;
+          font-size: 13px;
+          color: #e2e8f0;
+          font-weight: 600;
+        }
+        .c-slider-input {
+          width: 100%;
+          accent-color: #3b82f6;
+          cursor: pointer;
+        }
+
+        /* 17. 3D Hover-Tilt Card */
+        .c-tilt-card {
+          position: relative;
+          width: 280px;
+          height: 170px;
+          padding: 20px;
+          border-radius: 18px;
+          background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+          border: 1px solid rgba(148, 163, 184, 0.32);
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          transform-style: preserve-3d;
+          transition: transform 120ms ease-out;
+          cursor: pointer;
+          box-shadow: 0 20px 44px rgba(0, 0, 0, 0.45);
+        }
+
+        /* 18. Magnetic CTA Button */
+        .c-magnetic-btn {
+          padding: 14px 28px;
+          border-radius: 999px;
+          border: 1px solid rgba(56, 189, 248, 0.55);
+          background: linear-gradient(135deg, #0284c7, #2563eb);
+          color: #ffffff;
+          font-size: 15px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+          box-shadow: 0 10px 28px rgba(37, 99, 235, 0.42);
+        }
+
+        /* 19. Animated Underline Tabs */
+        .c-ul-tabs {
+          position: relative;
+          display: inline-flex;
+          gap: 6px;
+          padding: 6px 8px 10px;
+          border-radius: 12px;
+          background: #111827;
+          border: 1px solid #334155;
+        }
+        .c-ul-tab {
+          position: relative;
+          padding: 8px 14px;
+          border: none;
+          background: transparent;
+          color: #94a3b8;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          border-bottom: 2px solid transparent;
+          transition: color 180ms ease, border-color 180ms ease;
+        }
+        .c-ul-tab[aria-selected="true"] {
+          color: #ffffff;
+          border-bottom-color: #38bdf8;
+        }
+
+        /* 20. Expanding Drawer / Panel */
+        .c-drawer {
+          width: 320px;
+          border-radius: 14px;
+          background: #111827;
+          border: 1px solid #334155;
+          overflow: hidden;
+        }
+        .c-drawer-btn {
+          width: 100%;
+          padding: 12px 16px;
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          border: none;
+          background: #1e293b;
+          color: #f8fafc;
+          font-size: 14px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .c-drawer-body {
+          padding: 14px 16px;
+          font-size: 13px;
+          line-height: 1.5;
+          color: #cbd5e1;
+          transition: opacity 220ms ease;
+        }
+        .c-drawer-body[hidden] { display: none; }
+
+        /* 22. Frosted CSS Backdrop Card */
+        .c-frosted-card {
+          width: 300px;
+          padding: 22px;
+          border-radius: 22px;
+          background: rgba(255, 255, 255, 0.14);
+          backdrop-filter: blur(18px) saturate(1.45);
+          -webkit-backdrop-filter: blur(18px) saturate(1.45);
+          border: 1px solid rgba(255, 255, 255, 0.34);
+          box-shadow: 0 22px 48px rgba(2, 6, 23, 0.45);
+          color: #ffffff;
+        }
+
+        /* 26. Aurora Mesh WebGL Card */
+        .c-aurora-card {
+          position: relative;
+          width: 320px;
+          height: 200px;
+          border-radius: 24px;
+          overflow: hidden;
+          border: 1px solid rgba(255, 255, 255, 0.18);
+          box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
+        }
+        .c-aurora-card canvas {
+          display: block;
+          width: 100%;
+          height: 100%;
+        }
+
+        /* 27. Held-out: Custom SVG Radial Progress Gauge */
+        .c-gauge-card {
+          width: 240px;
+          padding: 20px;
+          border-radius: 18px;
+          background: #111827;
+          border: 1px solid #334155;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 12px;
+        }
+        .c-gauge-actions {
+          display: flex;
+          gap: 8px;
+        }
+        .c-gauge-actions button {
+          padding: 6px 12px;
+          border-radius: 8px;
+          border: 1px solid #334155;
+          background: #1e293b;
+          color: #f8fafc;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+
+        /* 28. Held-out: Notification Toast with Live Progress Bar */
+        @keyframes toastProgress {
+          from { transform: scaleX(1); }
+          to { transform: scaleX(0); }
+        }
+        .c-toast {
+          position: relative;
+          width: 330px;
+          padding: 14px 16px 18px;
+          border-radius: 14px;
+          background: #111827;
+          border: 1px solid #334155;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          overflow: hidden;
+          box-shadow: 0 18px 36px rgba(0, 0, 0, 0.45);
+        }
+        .c-toast-bar {
+          position: absolute;
+          left: 0;
+          right: 0;
+          bottom: 0;
+          height: 4px;
+          background: linear-gradient(90deg, #38bdf8, #818cf8);
+          transform-origin: left center;
+          animation: toastProgress 4s linear infinite;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .c-toast-bar { animation: none; }
+        }
+
+        /* 29. Held-out: Hybrid CSS-Glass + Interactive Switch */
+        .c-hybrid-glass {
+          width: 300px;
+          padding: 18px 20px;
+          border-radius: 20px;
+          background: rgba(255, 255, 255, 0.14);
+          backdrop-filter: blur(16px) saturate(1.4);
+          -webkit-backdrop-filter: blur(16px) saturate(1.4);
+          border: 1px solid rgba(255, 255, 255, 0.34);
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 14px;
+          color: #ffffff;
+        }
+
+        /* 30. Held-out: Multi-Layer Card with ::before/::after Specular Border & @layer Tokens */
+        .c-specular-card {
+          position: relative;
+          width: 310px;
+          padding: 22px;
+          border-radius: 20px;
+          background: var(--surface-card);
+          border: 1px solid var(--surface-border);
+          color: var(--text-main);
+          overflow: hidden;
+          box-shadow: 0 20px 44px rgba(0, 0, 0, 0.5);
+        }
+        .c-specular-card::before {
+          content: "";
+          position: absolute;
+          inset: 0;
+          border-radius: inherit;
+          padding: 1px;
+          background: linear-gradient(135deg, rgba(56, 189, 248, 0.7), rgba(139, 92, 246, 0.2), rgba(255, 255, 255, 0.35));
+          pointer-events: none;
+          opacity: 0.55;
+        }
+        .c-specular-card::after {
+          content: "";
+          position: absolute;
+          top: -30px;
+          right: -30px;
+          width: 120px;
+          height: 120px;
+          border-radius: 999px;
+          background: radial-gradient(circle, rgba(56, 189, 248, 0.32), transparent 70%);
+          pointer-events: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="mount"></div>
+    <script>
+      const params = new URLSearchParams(location.search);
+      const caseId = params.get('case') || 'everyday-primary-button';
+      const mount = document.getElementById('mount');
+
+      function initTabs(container, selector) {
+        const tabs = Array.from(container.querySelectorAll(selector));
+        const select = (idx) => {
+          tabs.forEach((t, i) => {
+            const active = i === idx;
+            t.setAttribute('aria-selected', String(active));
+            t.tabIndex = active ? 0 : -1;
+          });
+        };
+        tabs.forEach((tab, i) => {
+          tab.addEventListener('click', () => select(i));
+          tab.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              const next = (i + 1) % tabs.length;
+              select(next);
+              tabs[next].focus();
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              const prev = (i - 1 + tabs.length) % tabs.length;
+              select(prev);
+              tabs[prev].focus();
+            }
+          });
+        });
+      }
+
+      function initBgWebgl() {
+        const c = document.createElement('canvas');
+        c.id = 'bg-webgl-distraction';
+        c.width = 640;
+        c.height = 360;
+        document.body.prepend(c);
+        const gl = c.getContext('webgl2', { preserveDrawingBuffer: true });
+        if (!gl) return;
+        const vs = `#version 300 es
+precision highp float;
+const vec2 P[4] = vec2[4](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));
+out vec2 vUv;
+void main(){ vUv = P[gl_VertexID]*0.5+0.5; gl_Position = vec4(P[gl_VertexID],0.0,1.0); }`;
+        const fs = `#version 300 es
+precision highp float;
+in vec2 vUv; out vec4 fragColor;
+uniform float uBgTime;
+void main(){
+  float w = 0.5 + 0.5 * sin(vUv.x * 6.0 + uBgTime);
+  fragColor = vec4(0.05, 0.08 + 0.06 * w, 0.16 + 0.08 * vUv.y, 1.0);
+}`;
+        const compile = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); return sh; };
+        const p = gl.createProgram();
+        gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+        gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+        gl.linkProgram(p);
+        gl.useProgram(p);
+        const loc = gl.getUniformLocation(p, 'uBgTime');
+        let t = 0;
+        const draw = () => {
+          gl.viewport(0, 0, c.width, c.height);
+          gl.uniform1f(loc, t);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        };
+        draw();
+        if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          setInterval(() => { t += 0.08; draw(); }, 60);
+        }
+      }
+
+      if (caseId === 'everyday-primary-button') {
+        mount.innerHTML = `<button id="target" data-uui-target class="c-primary-btn" type="button">Deploy Production</button>`;
+        const b = document.getElementById('target');
+        b.addEventListener('click', () => { b.textContent = b.textContent === 'Deploy Production' ? 'Deploying...' : 'Deploy Production'; });
+      } else if (caseId === 'everyday-toggle-switch') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-switch-wrap">
+            <button id="sw" class="c-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Auto-save">
+              <span class="c-switch-thumb"></span>
+            </button>
+            <span class="c-switch-label">Auto-save</span>
+          </div>`;
+        const sw = document.getElementById('sw');
+        const toggle = () => sw.setAttribute('aria-checked', String(sw.getAttribute('aria-checked') !== 'true'));
+        sw.addEventListener('click', toggle);
+      } else if (caseId === 'everyday-checkbox-group') {
+        mount.innerHTML = `
+          <fieldset id="target" data-uui-target class="c-check-group">
+            <label class="c-check-item"><input type="checkbox" checked /> Email alerts</label>
+            <label class="c-check-item"><input type="checkbox" /> Weekly digest</label>
+            <label class="c-check-item"><input type="checkbox" checked /> Security notices</label>
+          </fieldset>`;
+      } else if (caseId === 'everyday-radio-group') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-radio-group" role="radiogroup" aria-label="Plan billing">
+            <button type="button" class="c-radio-opt" role="radio" aria-checked="true">Monthly Billing</button>
+            <button type="button" class="c-radio-opt" role="radio" aria-checked="false">Annual (Save 20%)</button>
+            <button type="button" class="c-radio-opt" role="radio" aria-checked="false">Enterprise Custom</button>
+          </div>`;
+        const opts = Array.from(mount.querySelectorAll('[role="radio"]'));
+        opts.forEach((o) => o.addEventListener('click', () => opts.forEach((x) => x.setAttribute('aria-checked', String(x === o)))));
+      } else if (caseId === 'everyday-segmented-control') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-segmented" role="group" aria-label="View mode">
+            <button type="button" class="c-seg-btn" aria-pressed="true">Day</button>
+            <button type="button" class="c-seg-btn" aria-pressed="false">Week</button>
+            <button type="button" class="c-seg-btn" aria-pressed="false">Month</button>
+          </div>`;
+        const btns = Array.from(mount.querySelectorAll('.c-seg-btn'));
+        btns.forEach((b) => b.addEventListener('click', () => btns.forEach((x) => x.setAttribute('aria-pressed', String(x === b)))));
+      } else if (caseId === 'everyday-tabs-bg-webgl') {
+        initBgWebgl();
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-tabs-bar" role="tablist" aria-label="Workspace sections">
+            <button type="button" class="c-tab-btn" role="tab" aria-selected="true" tabindex="0">Overview</button>
+            <button type="button" class="c-tab-btn" role="tab" aria-selected="false" tabindex="-1">Analytics</button>
+            <button type="button" class="c-tab-btn" role="tab" aria-selected="false" tabindex="-1">Settings</button>
+          </div>`;
+        initTabs(document.getElementById('target'), '[role="tab"]');
+      } else if (caseId === 'everyday-dropdown-menu') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-dropdown">
+            <button id="dd-btn" type="button" class="c-dropdown-trigger" aria-haspopup="menu" aria-expanded="true">
+              <span>Export Format</span><span>▾</span>
+            </button>
+            <div id="dd-menu" class="c-dropdown-menu" role="menu">
+              <button type="button" class="c-dropdown-item" role="menuitem">React TSX</button>
+              <button type="button" class="c-dropdown-item" role="menuitem">Vanilla ESM</button>
+              <button type="button" class="c-dropdown-item" role="menuitem">Vue SFC</button>
+            </div>
+          </div>`;
+        const btn = document.getElementById('dd-btn');
+        const menu = document.getElementById('dd-menu');
+        btn.addEventListener('click', () => {
+          const open = btn.getAttribute('aria-expanded') === 'true';
+          btn.setAttribute('aria-expanded', String(!open));
+          menu.hidden = open;
+        });
+      } else if (caseId === 'everyday-navbar') {
+        mount.innerHTML = `
+          <nav id="target" data-uui-target class="c-navbar" aria-label="Primary">
+            <span class="c-nav-brand">AcmeUI</span>
+            <div class="c-nav-links">
+              <a href="#docs">Docs</a>
+              <a href="#pricing">Pricing</a>
+              <a href="#blog">Blog</a>
+            </div>
+            <button type="button" class="c-nav-cta">Get Started</button>
+          </nav>`;
+      } else if (caseId === 'everyday-accordion-faq') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-accordion">
+            <div class="c-acc-item">
+              <button type="button" class="c-acc-trigger" aria-expanded="true"><span>How does verification work?</span><span>−</span></button>
+              <div class="c-acc-panel">Chromium compares real rendered frames against reference captures.</div>
+            </div>
+            <div class="c-acc-item">
+              <button type="button" class="c-acc-trigger" aria-expanded="false"><span>Can I export to React?</span><span>+</span></button>
+              <div class="c-acc-panel" hidden>Yes, emit.mjs outputs clean TypeScript React components.</div>
+            </div>
+            <div class="c-acc-item">
+              <button type="button" class="c-acc-trigger" aria-expanded="false"><span>Are local builds offline?</span><span>+</span></button>
+              <div class="c-acc-panel" hidden>Zero external CDNs or network requests are needed.</div>
+            </div>
+          </div>`;
+        mount.querySelectorAll('.c-acc-trigger').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const expanded = btn.getAttribute('aria-expanded') === 'true';
+            btn.setAttribute('aria-expanded', String(!expanded));
+            btn.nextElementSibling.hidden = expanded;
+          });
+        });
+      } else if (caseId === 'everyday-tooltip-pill') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-tooltip-wrap">
+            <div class="c-tooltip-bubble" role="tooltip">99.98% uptime this week</div>
+            <button type="button" class="c-tooltip-trigger">All Systems Operational</button>
+          </div>`;
+      } else if (caseId === 'everyday-pricing-card') {
+        mount.innerHTML = `
+          <article id="target" data-uui-target class="c-pricing">
+            <span class="c-pricing-badge">Pro Plan</span>
+            <p class="c-pricing-price">$29/mo</p>
+            <p class="c-pricing-desc">For product teams shipping polished interfaces fast.</p>
+            <ul class="c-pricing-list">
+              <li>✓ Unlimited component exports</li>
+              <li>✓ Strict TypeScript verification</li>
+              <li>✓ Priority support</li>
+            </ul>
+            <button type="button" class="c-pricing-btn">Start 14-day Trial</button>
+          </article>`;
+      } else if (caseId === 'everyday-range-slider') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-slider-card">
+            <div class="c-slider-head"><span>Blur Intensity</span><span id="sl-val">64%</span></div>
+            <input id="sl-in" class="c-slider-input" type="range" min="0" max="100" value="64" aria-label="Blur Intensity" />
+          </div>`;
+        const inp = document.getElementById('sl-in');
+        const out = document.getElementById('sl-val');
+        inp.addEventListener('input', () => { out.textContent = `${inp.value}%`; });
+      } else if (caseId === 'motion-hover-tilt-card') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-tilt-card">
+            <span style="font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#38bdf8;font-weight:700;">Interactive 3D</span>
+            <div>
+              <h3 style="margin:0 0 6px;font-size:18px;color:#fff;">Tilt Card</h3>
+              <p style="margin:0;font-size:13px;color:#94a3b8;">Moves gently with pointer perspective.</p>
+            </div>
+          </div>`;
+        const card = document.getElementById('target');
+        card.addEventListener('pointermove', (e) => {
+          const r = card.getBoundingClientRect();
+          const nx = (e.clientX - r.left) / r.width - 0.5;
+          const ny = (e.clientY - r.top) / r.height - 0.5;
+          card.style.transform = `perspective(700px) rotateX(${(-ny * 12).toFixed(2)}deg) rotateY(${(nx * 12).toFixed(2)}deg)`;
+        });
+        card.addEventListener('pointerleave', () => { card.style.transform = 'none'; });
+      } else if (caseId === 'motion-magnetic-cta') {
+        mount.innerHTML = `<button id="target" data-uui-target class="c-magnetic-btn" type="button">Explore Demo →</button>`;
+        const btn = document.getElementById('target');
+        btn.addEventListener('pointermove', (e) => {
+          const r = btn.getBoundingClientRect();
+          const dx = ((e.clientX - r.left) / r.width - 0.5) * 14;
+          const dy = ((e.clientY - r.top) / r.height - 0.5) * 10;
+          btn.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+        });
+        btn.addEventListener('pointerleave', () => { btn.style.transform = 'none'; });
+      } else if (caseId === 'motion-underline-tabs') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-ul-tabs" role="tablist" aria-label="Editor tabs">
+            <button type="button" class="c-ul-tab" role="tab" aria-selected="true" tabindex="0">Design</button>
+            <button type="button" class="c-ul-tab" role="tab" aria-selected="false" tabindex="-1">Code</button>
+            <button type="button" class="c-ul-tab" role="tab" aria-selected="false" tabindex="-1">Preview</button>
+          </div>`;
+        initTabs(document.getElementById('target'), '[role="tab"]');
+      } else if (caseId === 'motion-expanding-drawer') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-drawer">
+            <button id="dr-btn" type="button" class="c-drawer-btn" aria-expanded="true">
+              <span>Advanced Options</span><span>▾</span>
+            </button>
+            <div id="dr-body" class="c-drawer-body">
+              Configure spring stiffness, viewport size, and strict verification thresholds.
+            </div>
+          </div>`;
+        const btn = document.getElementById('dr-btn');
+        const body = document.getElementById('dr-body');
+        btn.addEventListener('click', () => {
+          const open = btn.getAttribute('aria-expanded') === 'true';
+          btn.setAttribute('aria-expanded', String(!open));
+          body.hidden = open;
+        });
+      } else if (caseId === 'fx-frosted-backdrop-card') {
+        document.body.classList.add('rich-backdrop');
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-frosted-card">
+            <p style="margin:0 0 6px;font-size:11px;letter-spacing:0.12em;text-transform:uppercase;opacity:0.8;">Backdrop Blur</p>
+            <h3 style="margin:0 0 8px;font-size:20px;font-weight:700;">Frosted Glass</h3>
+            <p style="margin:0;font-size:13px;opacity:0.88;">Pure CSS backdrop-filter with crisp specular edge.</p>
+          </div>`;
+      } else if (caseId === 'fx-aurora-mesh-webgl') {
+        mount.innerHTML = `<div id="target" data-uui-target class="c-aurora-card"><canvas id="aurora-cv" width="320" height="200"></canvas></div>`;
+        const cv = document.getElementById('aurora-cv');
+        const gl = cv.getContext('webgl2', { preserveDrawingBuffer: true });
+        if (gl) {
+          const vs = `#version 300 es
+precision highp float;
+const vec2 P[4] = vec2[4](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));
+out vec2 vUv;
+void main(){ vUv = P[gl_VertexID]*0.5+0.5; gl_Position = vec4(P[gl_VertexID],0.0,1.0); }`;
+          const fs = `#version 300 es
+precision highp float;
+in vec2 vUv; out vec4 fragColor;
+uniform vec2 uResolution;
+uniform float uTime;
+uniform vec2 uPointer;
+void main(){
+  vec2 uv = vUv;
+  float ribbon = 0.5 + 0.5 * sin(uv.x * 5.0 + uTime * 1.1 + sin(uv.y * 4.0));
+  vec3 c0 = vec3(0.04, 0.06, 0.14);
+  vec3 c1 = vec3(0.22, 0.74, 0.97);
+  vec3 c2 = vec3(0.66, 0.33, 0.97);
+  float glow = exp(-length(uv - uPointer) * 3.5);
+  vec3 aurora = mix(c0, c1, ribbon * 0.65) + c2 * (0.45 * (1.0 - uv.y) + 0.35 * glow);
+  fragColor = vec4(clamp(aurora, 0.0, 1.0), 1.0);
+}`;
+          const comp = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); return sh; };
+          const prog = gl.createProgram();
+          gl.attachShader(prog, comp(gl.VERTEX_SHADER, vs));
+          gl.attachShader(prog, comp(gl.FRAGMENT_SHADER, fs));
+          gl.linkProgram(prog);
+          gl.useProgram(prog);
+          const uRes = gl.getUniformLocation(prog, 'uResolution');
+          const uTime = gl.getUniformLocation(prog, 'uTime');
+          const uPtr = gl.getUniformLocation(prog, 'uPointer');
+          let ptr = [0.5, 0.5];
+          let t = 0;
+          const draw = () => {
+            gl.viewport(0, 0, cv.width, cv.height);
+            gl.uniform2f(uRes, cv.width, cv.height);
+            gl.uniform1f(uTime, t);
+            gl.uniform2f(uPtr, ptr[0], ptr[1]);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          };
+          cv.addEventListener('pointermove', (e) => {
+            const r = cv.getBoundingClientRect();
+            ptr = [(e.clientX - r.left) / r.width, 1.0 - (e.clientY - r.top) / r.height];
+            t += 0.05;
+            draw();
+          });
+          window.renderAt = (timeSec = 0) => { t = Number(timeSec) || 0; draw(); };
+          draw();
+        }
+      } else if (caseId === 'heldout-radial-gauge') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-gauge-card">
+            <svg width="112" height="112" viewBox="0 0 112 112" aria-label="Score 78 percent">
+              <circle cx="56" cy="56" r="46" fill="none" stroke="#1e293b" stroke-width="10" />
+              <circle id="g-arc" cx="56" cy="56" r="46" fill="none" stroke="#38bdf8" stroke-width="10"
+                stroke-linecap="round" stroke-dasharray="289" stroke-dashoffset="64" transform="rotate(-90 56 56)" />
+              <text id="g-txt" x="56" y="61" text-anchor="middle" fill="#f8fafc" font-size="22" font-weight="700">78%</text>
+            </svg>
+            <div class="c-gauge-actions">
+              <button id="g-dec" type="button">-10%</button>
+              <button id="g-inc" type="button">+10%</button>
+            </div>
+          </div>`;
+        let pct = 78;
+        const update = () => {
+          pct = Math.max(0, Math.min(100, pct));
+          document.getElementById('g-txt').textContent = `${pct}%`;
+          document.getElementById('g-arc').setAttribute('stroke-dashoffset', String(Math.round(289 * (1 - pct / 100))));
+        };
+        document.getElementById('g-dec').addEventListener('click', () => { pct -= 10; update(); });
+        document.getElementById('g-inc').addEventListener('click', () => { pct += 10; update(); });
+      } else if (caseId === 'heldout-toast-progress') {
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-toast" role="status">
+            <div>
+              <div style="font-size:14px;font-weight:600;color:#f8fafc;">Build Verified</div>
+              <div style="font-size:12px;color:#94a3b8;margin-top:2px;">All strict checks passed cleanly.</div>
+            </div>
+            <button type="button" style="border:1px solid #334155;background:#1e293b;color:#cbd5e1;border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;">Dismiss</button>
+            <div class="c-toast-bar"></div>
+          </div>`;
+      } else if (caseId === 'heldout-hybrid-glass-switch') {
+        document.body.classList.add('rich-backdrop');
+        mount.innerHTML = `
+          <div id="target" data-uui-target class="c-hybrid-glass">
+            <div>
+              <div style="font-size:14px;font-weight:600;">Spatial Glass</div>
+              <div style="font-size:12px;opacity:0.8;">Enable adaptive depth</div>
+            </div>
+            <button id="h-sw" class="c-switch-btn" type="button" role="switch" aria-checked="true" aria-label="Enable adaptive depth">
+              <span class="c-switch-thumb"></span>
+            </button>
+          </div>`;
+        const sw = document.getElementById('h-sw');
+        sw.addEventListener('click', () => sw.setAttribute('aria-checked', String(sw.getAttribute('aria-checked') !== 'true')));
+      } else if (caseId === 'heldout-specular-layer-card') {
+        mount.innerHTML = `
+          <article id="target" data-uui-target class="c-specular-card">
+            <p style="margin:0 0 6px;font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#38bdf8;font-weight:700;">@layer Tokens</p>
+            <h3 style="margin:0 0 8px;font-size:19px;font-weight:700;">Specular Edge Card</h3>
+            <p style="margin:0;font-size:13px;color:#cbd5e1;line-height:1.45;">Layered pseudo-element rim and corner glow driven by CSS custom properties.</p>
+          </article>`;
+      }
+    </script>
+  </body>
+</html>

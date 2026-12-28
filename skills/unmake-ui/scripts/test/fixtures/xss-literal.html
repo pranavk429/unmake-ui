@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>XSS Literal Markup Fixture — &lt;/script&gt;&lt;script&gt;window.__xss=3&lt;/script&gt;</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #0f172a;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        color: #f8fafc;
+      }
+      #xss-card {
+        width: 340px;
+        padding: 20px;
+        border-radius: 16px;
+        background: #1e293b;
+        border: 1px solid #334155;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      #xss-card h2 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+        color: #f8fafc;
+      }
+      #xss-card p {
+        margin: 0;
+        font-size: 13px;
+        color: #cbd5e1;
+      }
+      #xss-card button {
+        align-self: flex-start;
+        padding: 8px 14px;
+        border-radius: 8px;
+        border: 1px solid #475569;
+        background: #2563eb;
+        color: #ffffff;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="xss-card" data-uui-target role="region" aria-label='&lt;img src=x onerror="window.__xss=4"&gt;'>
+      <h2>&lt;img src=x onerror="window.__xss=1"&gt;</h2>
+      <p>&lt;/script&gt;&lt;script&gt;window.__xss=2&lt;/script&gt;</p>
+      <button type="button">Copy &lt;script&gt;window.__xss=5&lt;/script&gt;</button>
+    </div>
+  </body>
+</html>
