@@ -61,6 +61,16 @@ def hex_luma(hex_color: str) -> float:
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
+def hex_to_rgb(hex_color: str) -> Optional[np.ndarray]:
+    h = str(hex_color or "").lstrip("#")
+    if len(h) != 6:
+        return None
+    try:
+        return np.array([int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)], dtype=np.float32)
+    except ValueError:
+        return None
+
+
 def rgb_to_gray_f32(rgb: np.ndarray) -> np.ndarray:
     """Vectorized Pillow-compatible Rec.601 luma in float32."""
     return (
@@ -143,7 +153,7 @@ def probe_media(source: Path) -> Dict[str, Any]:
         "-show_entries",
         "stream=codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,duration:"
         "stream_side_data=rotation:"
-        "frame=pts_time,best_effort_timestamp_time,width,height",
+        "frame=pts_time,best_effort_timestamp_time,pkt_duration_time,duration_time,width,height",
         "-of",
         "json",
         str(source),
@@ -180,6 +190,18 @@ def probe_media(source: Path) -> Dict[str, Any]:
         rel_t = max(0.0, t_val - origin)
         if frames and rel_t <= frames[-1]["t"]:
             rel_t = frames[-1]["t"] + (1.0 / fps_fallback)
+        raw_dur = None
+        for dur_key in ("duration_time", "pkt_duration_time"):
+            raw_dur = f.get(dur_key)
+            if raw_dur not in (None, "N/A"):
+                try:
+                    dv = float(raw_dur)
+                    if math.isfinite(dv) and dv > 0:
+                        raw_dur = dv
+                        break
+                except (TypeError, ValueError):
+                    pass
+            raw_dur = None
         frames.append(
             {
                 "id": i,
@@ -187,11 +209,34 @@ def probe_media(source: Path) -> Dict[str, Any]:
                 "pts": _round(t_val, 6),
                 "t": _round(rel_t, 6),
                 "clock": clock_key,
+                "duration_ms": _round(raw_dur * 1000.0, 3) if raw_dur is not None else None,
                 "file": None,
                 "mean_diff": 0.0,
                 "local_diff": 0.0,
             }
         )
+
+    # Preserve frame delays: prefer measured pts deltas between frames, falling back to
+    # container frame duration (critical for the final GIF frame delay) or fps.
+    for i, fr in enumerate(frames):
+        next_delta = 0.0
+        if i + 1 < len(frames):
+            next_delta = max(0.0, float(frames[i + 1]["pts"]) - float(fr["pts"]))
+        if next_delta > 0.0:
+            fr["duration_ms"] = _round(next_delta * 1000.0, 3)
+            continue
+        existing_ms = fr.get("duration_ms")
+        if existing_ms is not None and float(existing_ms) > 0.0:
+            continue
+        if i > 0:
+            dur = max(0.0, float(fr["pts"]) - float(frames[i - 1]["pts"]))
+        elif frames and len(frames) > 1:
+            dur = max(0.0, float(frames[1]["pts"]) - float(fr["pts"]))
+        else:
+            dur = 0.0
+        if dur <= 0.0:
+            dur = 1.0 / fps_fallback
+        fr["duration_ms"] = _round(dur * 1000.0, 3)
 
     duration_s = _round(frames[-1]["t"], 4) if frames else 0.0
     if duration_s <= 0.0 and meta.get("duration") not in (None, "N/A"):
@@ -369,7 +414,194 @@ def decode_frames_streaming(
                 m["t"] = _round(float(ts[idx]), 6)
                 m["pts"] = m["t"]
 
-    return frames, kept_meta, dec_w, dec_h
+    return frames, kept_meta, dec_w, dec_h, use_ffmpeg_fps, eff_fps
+
+
+def _ffmpeg_native_crop_single(
+    source: Path,
+    rx: int,
+    ry: int,
+    rw: int,
+    rh: int,
+    t_sec: float,
+) -> Optional[Image.Image]:
+    """Fallback single-frame native crop extraction at a timestamp (small memory footprint)."""
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-nostdin",
+        "-ss",
+        f"{max(0.0, float(t_sec)):.6f}",
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-vf",
+        f"crop={rw}:{rh}:{rx}:{ry}",
+        "-pix_fmt",
+        "rgb24",
+        "-f",
+        "rawvideo",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    frame_bytes = rw * rh * 3
+    if res.returncode != 0 or len(res.stdout) < frame_bytes:
+        return None
+    arr = np.frombuffer(res.stdout[:frame_bytes], dtype=np.uint8).reshape((rh, rw, 3))
+    return Image.fromarray(arr.copy())
+
+
+def extract_native_reference_frames(
+    source: Path,
+    raw_frames: List[np.ndarray],
+    scene_frames: List[Dict[str, Any]],
+    picked_sorted: List[int],
+    *,
+    native_w: int,
+    native_h: int,
+    dec_w: int,
+    dec_h: int,
+    rx: int,
+    ry: int,
+    rw: int,
+    rh: int,
+    use_ffmpeg_fps: bool,
+    eff_fps: Optional[float],
+    out_dir: Path,
+) -> Tuple[List[Image.Image], List[str]]:
+    """Save native-resolution ROI-cropped reference keyframes as exact (rw, rh) PNGs.
+
+    Case A (analysis frames are already native full frames, no FPS resample): slice directly.
+    Case B (downscaled or FPS-resampled analysis): run one targeted streaming FFmpeg crop pass at
+    native display resolution and retain ONLY the selected keyframes (saved to disk immediately),
+    so peak RAM stays bounded even for 4K recordings.
+    """
+    frames_dir = out_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    thumbs: Dict[int, Image.Image] = {}
+
+    def _store(idx: int, im: Image.Image) -> None:
+        rel = f"frames/{idx:06d}.png"
+        im.save(out_dir / rel)
+        scene_frames[idx]["file"] = rel
+        th = im.copy()
+        th.thumbnail((520, 520), Image.Resampling.LANCZOS)
+        thumbs[idx] = th
+
+    if (not use_ffmpeg_fps) and dec_w == native_w and dec_h == native_h:
+        for idx in picked_sorted:
+            arr = raw_frames[idx][ry : ry + rh, rx : rx + rw]
+            if arr.shape[0] != rh or arr.shape[1] != rw:
+                raise RuntimeError(
+                    f"Native ROI slice {rx},{ry},{rw},{rh} produced {arr.shape[1]}x{arr.shape[0]} (expected {rw}x{rh})"
+                )
+            _store(idx, Image.fromarray(np.ascontiguousarray(arr)))
+        labels = [f"f={i} t={scene_frames[i]['t']:.3f}s" for i in picked_sorted]
+        return [thumbs[i] for i in picked_sorted], labels
+
+    source_map = {idx: int(scene_frames[idx].get("source_id", idx)) for idx in picked_sorted}
+    id_to_indices: Dict[int, List[int]] = {}
+    for idx in picked_sorted:
+        id_to_indices.setdefault(source_map[idx], []).append(idx)
+    target_ids = set(id_to_indices.keys())
+    max_target = max(target_ids) if target_ids else -1
+
+    vf_parts: List[str] = []
+    if use_ffmpeg_fps:
+        fval = float(eff_fps) if (eff_fps is not None and eff_fps > 0) else None
+        if fval is None:
+            if len(scene_frames) >= 2:
+                dt = float(scene_frames[-1]["t"]) - float(scene_frames[0]["t"])
+                fval = max(0.5, (len(scene_frames) - 1) / max(dt, 1e-3))
+            else:
+                fval = 30.0
+        vf_parts.append(f"fps={fval:.6f}")
+    vf_parts.append(f"crop={rw}:{rh}:{rx}:{ry}")
+
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-nostdin",
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-vf",
+        ",".join(vf_parts),
+    ]
+    if not use_ffmpeg_fps:
+        cmd.extend(["-fps_mode", "passthrough"])
+    cmd.extend(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    stderr_chunks: List[bytes] = []
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        while True:
+            data = proc.stderr.read(4096)
+            if not data:
+                break
+            if sum(len(c) for c in stderr_chunks) < 65536:
+                stderr_chunks.append(data)
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    frame_bytes = rw * rh * 3
+    stream_idx = 0
+    found_ids: set = set()
+    try:
+        while target_ids - found_ids:
+            buf = _read_exact(proc.stdout, frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            if stream_idx in target_ids:
+                arr = np.frombuffer(buf, dtype=np.uint8).reshape((rh, rw, 3))
+                im = Image.fromarray(arr)
+                for picked_idx in id_to_indices.get(stream_idx, []):
+                    _store(picked_idx, im)
+                found_ids.add(stream_idx)
+            stream_idx += 1
+            if stream_idx > max_target + 2:
+                break
+        proc.stdout.close()
+        rc = proc.wait()
+        err_thread.join(timeout=2.0)
+        err_text = b"".join(stderr_chunks).decode("utf-8", errors="ignore").strip()
+        if rc != 0 and not found_ids:
+            # Fall through to per-frame fallback instead of failing hard.
+            if err_text:
+                pass
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        err_thread.join(timeout=1.0)
+
+    # Fallback for any keyframes not matched by stream index (e.g. unusual timestamp mapping).
+    for idx in picked_sorted:
+        if idx in thumbs:
+            continue
+        t_sec = float(scene_frames[idx].get("t", 0.0)) or 0.0
+        im = _ffmpeg_native_crop_single(source, rx, ry, rw, rh, t_sec)
+        if im is None:
+            raise RuntimeError(
+                f"Failed to extract native cropped reference frame idx={idx} at t={t_sec}s "
+                f"(roi {rx},{ry},{rw},{rh})"
+            )
+        _store(idx, im)
+
+    labels = [f"f={i} t={scene_frames[i]['t']:.3f}s" for i in picked_sorted]
+    return [thumbs[i] for i in picked_sorted], labels
 
 
 def save_contact_sheet(images: List[Image.Image], labels: List[str], out_path: Path, thumb_w: int = 260) -> None:
@@ -639,8 +871,8 @@ def detect_frame_objects(
         h_nat = h_a * roi_sy
         cx_nat = cx_a * roi_sx
         cy_nat = cy_a * roi_sy
-        x_nat = cx_nat - w_nat * 0.5
-        y_nat = cy_nat - h_nat * 0.5
+        x_nat = x0_a * roi_sx
+        y_nat = y0_a * roi_sy
 
         pix_rgb = crop_f32[sl_y, sl_x][sub]
         med_rgb = np.median(pix_rgb, axis=0)
@@ -852,6 +1084,429 @@ def finalize_trajectories(tracks: List[Dict[str, Any]], max_keyframes: int = 32)
         trajectories.append(entry)
 
     return trajectories
+
+
+def _fit_circle_center(xs: np.ndarray, ys: np.ndarray) -> Optional[Tuple[float, float, float, float]]:
+    """Algebraic least-squares circle fit on tracked centroids -> (cx, cy, radius, rel_rmse)."""
+    n = len(xs)
+    if n < 3:
+        return None
+    A = np.column_stack([2.0 * xs, 2.0 * ys, np.ones(n)])
+    b = xs * xs + ys * ys
+    try:
+        sol, *_ = np.linalg.lstsq(A, b, rcond=None)
+    except Exception:
+        return None
+    cx, cy, c = [float(v) for v in sol]
+    r2 = c + cx * cx + cy * cy
+    if not math.isfinite(r2) or r2 <= 1e-6:
+        return None
+    r = math.sqrt(r2)
+    err = float(np.sqrt(np.mean((np.hypot(xs - cx, ys - cy) - r) ** 2)))
+    return cx, cy, r, err / max(r, 1e-6)
+
+
+def _profile_shift_deg(a: np.ndarray, b: np.ndarray) -> Tuple[float, float]:
+    """Circular cross-correlation shift of b relative to a in degrees (positive = increasing theta)."""
+    N = int(a.size)
+    if N < 8:
+        return 0.0, 0.0
+    az = a.astype(np.float64) - float(a.mean())
+    bz = b.astype(np.float64) - float(b.mean())
+    na = float(np.linalg.norm(az))
+    nb = float(np.linalg.norm(bz))
+    if na < 1e-6 or nb < 1e-6:
+        return 0.0, 0.0
+    az = az / na
+    bz = bz / nb
+    corr = np.fft.ifft(np.fft.fft(bz) * np.conj(np.fft.fft(az))).real
+    k = int(np.argmax(corr))
+    km = (k - 1) % N
+    kp = (k + 1) % N
+    denom = float(corr[km] - 2.0 * corr[k] + corr[kp])
+    frac = 0.0
+    if abs(denom) > 1e-9:
+        frac = 0.5 * float(corr[km] - corr[kp]) / denom
+        if abs(frac) > 0.75:
+            frac = 0.0
+    k_signed = k if k <= N // 2 else k - N
+    deg = (k_signed + frac) * (360.0 / N)
+    return deg, float(corr[k])
+
+
+def detect_rotational_motion(
+    crops: List[np.ndarray],
+    scene_frames: List[Dict[str, Any]],
+    raw_tracks: List[Dict[str, Any]],
+    trajectories: List[Dict[str, Any]],
+    clean_bg: np.ndarray,
+    roi_sx: float,
+    roi_sy: float,
+) -> List[Optional[Dict[str, Any]]]:
+    """General rotational / spinner detector using polar angular profiles + circular cross-correlation.
+
+    Works for rotating arcs, orbiting heads inside a static track ring, rotating spokes, etc.
+    Never uses fixture names or hardcoded colors.
+    """
+    n_tracks = min(len(raw_tracks), len(trajectories))
+    results: List[Optional[Dict[str, Any]]] = [None] * len(trajectories)
+    if len(crops) < 3 or n_tracks <= 0:
+        return results
+    arh, arw = crops[0].shape[:2]
+    times_all = [float(f.get("t", 0.0)) for f in scene_frames]
+    local_diff_all = [float(f.get("local_diff", 0.0)) for f in scene_frames]
+    theta = np.linspace(0.0, 2.0 * math.pi, 180, endpoint=False)
+    radii = np.linspace(0.0, 1.0, 14)
+
+    for ti in range(n_tracks):
+        try:
+            tr = raw_tracks[ti]
+            obs = tr.get("obs") or []
+            if len(obs) < 3:
+                continue
+            frames_sorted = sorted({int(o["frame"]) for o in obs if 0 <= int(o["frame"]) < len(crops)})
+            if len(frames_sorted) < 3:
+                continue
+            obs_by_frame = {int(o["frame"]): o for o in obs if 0 <= int(o["frame"]) < len(crops)}
+            obs = [obs_by_frame[f] for f in frames_sorted if f in obs_by_frame]
+            if len(obs) < 3:
+                continue
+
+            med_w = float(np.median([o["w"] for o in obs]))
+            med_h = float(np.median([o["h"] for o in obs]))
+            bbox_size = max(med_w, med_h, 1.0)
+            if bbox_size < 12.0:
+                continue
+
+            cxs = np.array([o["cx"] for o in obs], dtype=np.float64)
+            cys = np.array([o["cy"] for o in obs], dtype=np.float64)
+            bcx = np.array([o["x"] + o["w"] * 0.5 for o in obs], dtype=np.float64)
+            bcy = np.array([o["y"] + o["h"] * 0.5 for o in obs], dtype=np.float64)
+            x0_out = min(o["x"] for o in obs)
+            y0_out = min(o["y"] for o in obs)
+            x1_out = max(o["x"] + o["w"] for o in obs)
+            y1_out = max(o["y"] + o["h"] for o in obs)
+            ucx = 0.5 * (x0_out + x1_out)
+            ucy = 0.5 * (y0_out + y1_out)
+            union_dim = max(x1_out - x0_out, y1_out - y0_out, 1.0)
+
+            # Rotation center: circle-fit centroid path if it is a clean orbit around the component center;
+            # otherwise fall back to median bbox center when the component bbox itself is stationary.
+            center_out: Optional[Tuple[float, float]] = None
+            circle_fit = _fit_circle_center(cxs, cys)
+            if circle_fit is not None:
+                fx, fy, fr, rel_err = circle_fit
+                if (
+                    rel_err < 0.22
+                    and fr <= 0.45 * union_dim
+                    and math.hypot(fx - ucx, fy - ucy) <= 0.22 * union_dim
+                ):
+                    center_out = (fx, fy)
+            if center_out is None:
+                bbox_drift = math.hypot(float(np.ptp(bcx)), float(np.ptp(bcy)))
+                if bbox_drift > 0.35 * bbox_size:
+                    continue
+                center_out = (float(np.median(bcx)), float(np.median(bcy)))
+            cx_out, cy_out = center_out
+            if math.hypot(cx_out - ucx, cy_out - ucy) > 0.35 * union_dim:
+                continue
+
+            # Significant frame-to-frame pixel change inside the component bbox (and/or scene local_diff).
+            bx0a = max(0, int(math.floor(x0_out / max(roi_sx, 1e-6))))
+            by0a = max(0, int(math.floor(y0_out / max(roi_sy, 1e-6))))
+            bx1a = min(arw, int(math.ceil(x1_out / max(roi_sx, 1e-6))))
+            by1a = min(arh, int(math.ceil(y1_out / max(roi_sy, 1e-6))))
+            if bx1a - bx0a < 4 or by1a - by0a < 4:
+                continue
+            box_change = 0.0
+            for j in range(1, len(frames_sorted)):
+                a = crops[frames_sorted[j - 1]][by0a:by1a, bx0a:bx1a].astype(np.float32)
+                b = crops[frames_sorted[j]][by0a:by1a, bx0a:bx1a].astype(np.float32)
+                box_change = max(box_change, float(np.mean(np.abs(b - a))))
+            max_scene_local = max((local_diff_all[f] for f in frames_sorted), default=0.0)
+            if box_change < 2.0 and max_scene_local < 2.0:
+                continue
+
+            # Analysis-region crop around rotation center.
+            half_out = max(union_dim * 0.62 + 6.0, bbox_size * 0.9)
+            rx0 = max(0, int(math.floor((cx_out - half_out) / max(roi_sx, 1e-6))))
+            ry0 = max(0, int(math.floor((cy_out - half_out) / max(roi_sy, 1e-6))))
+            rx1 = min(arw, int(math.ceil((cx_out + half_out) / max(roi_sx, 1e-6))))
+            ry1 = min(arh, int(math.ceil((cy_out + half_out) / max(roi_sy, 1e-6))))
+            reg_h = ry1 - ry0
+            reg_w = rx1 - rx0
+            if reg_h < 12 or reg_w < 12:
+                continue
+            lcx = cx_out / max(roi_sx, 1e-6) - rx0
+            lcy = cy_out / max(roi_sy, 1e-6) - ry0
+            r_max = min(lcx, reg_w - 1.0 - lcx, lcy, reg_h - 1.0 - lcy)
+            if r_max < 5.0:
+                continue
+            if len(frames_sorted) > 12:
+                idxs = np.linspace(0, len(frames_sorted) - 1, 12).round().astype(int)
+                sample_frames = sorted({frames_sorted[int(k)] for k in idxs})
+            else:
+                sample_frames = frames_sorted
+            stack = np.stack(
+                [crops[f][ry0:ry1, rx0:rx1].astype(np.float32) for f in sample_frames],
+                axis=0,
+            )
+            med_reg = np.median(stack, axis=0).astype(np.float32)
+            if len(sample_frames) <= 12:
+                std_reg = np.std(stack, axis=0).mean(axis=2)
+            else:
+                std_reg = np.zeros((reg_h, reg_w), dtype=np.float32)
+
+            r_min = max(1.2, 0.12 * r_max)
+            r_hi = max(r_min + 1.0, 0.97 * r_max)
+            rad_grid = r_min + (r_hi - r_min) * radii
+            yy_grid = (lcy + rad_grid[:, None] * np.sin(theta)[None, :]).astype(np.float32)
+            xx_grid = (lcx + rad_grid[:, None] * np.cos(theta)[None, :]).astype(np.float32)
+
+            profiles = np.zeros((len(frames_sorted), theta.size), dtype=np.float64)
+            frame_diff_max = None
+            for fi, f in enumerate(frames_sorted):
+                reg = crops[f][ry0:ry1, rx0:rx1].astype(np.float32)
+                diff_reg = np.abs(reg - med_reg).mean(axis=2)
+                sampled = ndimage.map_coordinates(diff_reg, [yy_grid, xx_grid], order=1, mode="nearest")
+                profiles[fi] = sampled.mean(axis=0)
+                if frame_diff_max is None:
+                    frame_diff_max = diff_reg
+                else:
+                    frame_diff_max = np.maximum(frame_diff_max, diff_reg)
+            if float(profiles.max()) < 2.0:
+                continue
+            centered = profiles - np.median(profiles, axis=0, keepdims=True)
+            activity = np.abs(centered)
+            activity = (
+                np.roll(activity, 1, axis=1) + 2.0 * activity + np.roll(activity, -1, axis=1)
+            ) / 4.0
+            if float(activity.max()) < 1.2:
+                continue
+
+            deltas: List[float] = []
+            corr_peaks: List[float] = []
+            for j in range(1, len(frames_sorted)):
+                deg, pk = _profile_shift_deg(activity[j - 1], activity[j])
+                if corr_peaks and pk < 0.18 and abs(deg) > 1e-6:
+                    # Very weak correlation frame-pair: ignore isolated noise spike if near-zero.
+                    if abs(deg) < 1.0:
+                        deltas.append(0.0)
+                    else:
+                        deltas.append(deg)
+                else:
+                    deltas.append(deg)
+                corr_peaks.append(pk)
+            deltas_arr = np.asarray(deltas, dtype=np.float64)
+            if deltas_arr.size == 0:
+                continue
+            med_delta = float(np.median(deltas_arr))
+            if abs(med_delta) < 0.15:
+                continue
+            consistent_frac = float(np.mean(np.sign(deltas_arr) == math.copysign(1.0, med_delta)))
+            total_rot = float(np.sum(deltas_arr))
+            abs_sum = float(np.sum(np.abs(deltas_arr)))
+            if consistent_frac < 0.62 or abs(total_rot) < max(12.0, 0.35 * abs_sum):
+                continue
+
+            anchor_times = np.array([times_all[f] for f in frames_sorted], dtype=np.float64)
+            span_t = float(anchor_times[-1] - anchor_times[0])
+            if span_t <= 0:
+                continue
+            rel_angles = np.concatenate([[0.0], np.cumsum(deltas_arr)])
+            slope, intercept = np.polyfit(anchor_times - anchor_times[0], rel_angles, 1)
+            if abs(float(slope)) < 20.0:
+                continue
+            pred = slope * (anchor_times - anchor_times[0]) + intercept
+            ss_tot = float(np.sum((rel_angles - float(rel_angles.mean())) ** 2))
+            ss_res = float(np.sum((rel_angles - pred) ** 2))
+            ang_r2 = 1.0 - ss_res / max(ss_tot, 1e-9)
+            if ang_r2 < 0.45 or consistent_frac < 0.62:
+                continue
+
+            # Angles / arc sweep from angular activity profile.
+            start_angle = 0.0
+            sweep_samples: List[float] = []
+            for fi in range(len(frames_sorted)):
+                w = activity[fi]
+                wmax = float(w.max())
+                if wmax < 1e-6:
+                    continue
+                wsum = float(w.sum())
+                mean_ang = math.atan2(float(np.sum(w * np.sin(theta))), float(np.sum(w * np.cos(theta))))
+                conc = math.hypot(
+                    float(np.sum(w * np.cos(theta))), float(np.sum(w * np.sin(theta)))
+                ) / max(wsum, 1e-9)
+                if fi == 0:
+                    if conc > 0.25:
+                        start_angle = math.degrees(mean_ang)
+                    else:
+                        start_angle = math.degrees(float(theta[int(np.argmax(w))]))
+                peak = int(np.argmax(w))
+                # Contiguous support around peak above 0.35*peak (circular).
+                lo = peak
+                for step in range(1, theta.size):
+                    if w[(peak - step) % theta.size] >= 0.35 * wmax:
+                        lo = (peak - step) % theta.size
+                    else:
+                        break
+                hi = peak
+                for step in range(1, theta.size):
+                    if w[(peak + step) % theta.size] >= 0.35 * wmax:
+                        hi = (peak + step) % theta.size
+                    else:
+                        break
+                span_bins = (hi - lo) % theta.size + 1
+                sweep_samples.append(span_bins * 360.0 / theta.size)
+            start_angle = (start_angle % 360.0 + 360.0) % 360.0
+            arc_sweep = float(np.median(sweep_samples)) if sweep_samples else 0.0
+            arc_sweep = max(2.0, min(360.0, arc_sweep))
+
+            # Measure radial geometry + moving color from temporal-median difference.
+            active_peak = float(frame_diff_max.max()) if frame_diff_max is not None else 0.0
+            if active_peak <= 1e-6:
+                continue
+            active_mask = frame_diff_max > max(8.0, 0.25 * active_peak)
+            ys_act, xs_act = np.where(active_mask)
+            if len(xs_act) >= 12:
+                rr = np.hypot(
+                    (xs_act.astype(np.float64) + 0.5 - lcx) * roi_sx,
+                    (ys_act.astype(np.float64) + 0.5 - lcy) * roi_sy,
+                )
+                outer_radius = float(np.percentile(rr, 99.0))
+                inner_radius = float(np.percentile(rr, 1.0))
+                if inner_radius > outer_radius * 0.90:
+                    inner_radius = 0.0
+            else:
+                outer_radius = max(med_w, med_h) * 0.5
+                inner_radius = 0.0
+            outer_radius = max(4.0, outer_radius)
+            inner_radius = max(0.0, min(inner_radius, outer_radius - 1.0))
+            stroke_width = max(1.0, outer_radius - inner_radius)
+
+            # Moving color from strongest activity frame.
+            best_fi = int(np.argmax(activity.sum(axis=1)))
+            best_frame = frames_sorted[best_fi]
+            reg_best = crops[best_frame][ry0:ry1, rx0:rx1].astype(np.float32)
+            diff_best = np.abs(reg_best - med_reg).mean(axis=2)
+            dmax = float(diff_best.max())
+            if dmax > 1e-6:
+                core_mask = diff_best > 0.55 * dmax
+                if int(core_mask.sum()) < 4:
+                    core_mask = diff_best > 0.35 * dmax
+                ring_rgb = np.median(reg_best[core_mask], axis=0).astype(np.float32)
+            else:
+                ring_rgb = np.median(reg_best.reshape(-1, 3), axis=0).astype(np.float32)
+
+            # Static track ring detection (consistent across clip, distinct from background and moving color).
+            bg_reg = clean_bg[ry0:ry1, rx0:rx1].astype(np.float32)
+            dist_bg = np.abs(med_reg - bg_reg).mean(axis=2)
+            dist_ring = np.abs(med_reg - ring_rgb[None, None, :]).mean(axis=2)
+            static_mask = (dist_bg > 14.0) & (std_reg < 60.0) & (dist_ring > 24.0)
+            track_rgb: Optional[np.ndarray] = None
+            if int(static_mask.sum()) >= max(10, int(0.003 * reg_w * reg_h)):
+                ys_s, xs_s = np.where(static_mask)
+                rr_s = np.hypot(
+                    (xs_s.astype(np.float64) + 0.5 - lcx) * roi_sx,
+                    (ys_s.astype(np.float64) + 0.5 - lcy) * roi_sy,
+                )
+                near_frac = float(np.mean((rr_s >= 0.15 * outer_radius) & (rr_s <= 1.35 * outer_radius)))
+                if near_frac >= 0.6:
+                    cand = np.median(med_reg[static_mask], axis=0).astype(np.float32)
+                    if float(np.linalg.norm(cand - ring_rgb)) > 22.0:
+                        track_rgb = cand
+
+            direction = 1 if float(slope) > 0 else -1
+            angular_vel = abs(float(slope))
+            cycle_duration = 360.0 / max(angular_vel, 1e-6)
+            loop_flag = abs(total_rot) >= 0.70 * 360.0
+
+            results[ti] = {
+                "track_index": ti,
+                "frames": frames_sorted,
+                "anchor_times": anchor_times.tolist(),
+                "rel_angles": rel_angles.tolist(),
+                "start_angle_deg": _round(start_angle, 2),
+                "arc_sweep_deg": _round(arc_sweep, 2),
+                "outer_radius": _round(outer_radius, 2),
+                "inner_radius": _round(inner_radius, 2),
+                "stroke_width": _round(stroke_width, 2),
+                "ring_color": rgb_to_hex(ring_rgb),
+                "track_color": rgb_to_hex(track_rgb) if track_rgb is not None else None,
+                "center_x": _round(cx_out, 2),
+                "center_y": _round(cy_out, 2),
+                "direction": direction,
+                "angular_vel_deg_s": _round(angular_vel, 2),
+                "cycle_duration_s": _round(cycle_duration, 4),
+                "total_rotation_deg": _round(total_rot, 2),
+                "loop": bool(loop_flag),
+                "temporal_r2": _round(ang_r2, 4),
+                "box_diff": _round(box_change, 3),
+            }
+        except Exception:
+            continue
+    return results
+
+
+def apply_rotational_motions(
+    trajectories: List[Dict[str, Any]],
+    rot_results: List[Optional[Dict[str, Any]]],
+) -> None:
+    """Rewrite trajectories of detected spinners with rotationDeg keyframes + spinner-arc metadata."""
+    for ti, info in enumerate(rot_results):
+        if not info or ti >= len(trajectories):
+            continue
+        tr = trajectories[ti]
+        cx = float(info["center_x"])
+        cy = float(info["center_y"])
+        outer = float(info["outer_radius"])
+        diam = max(8.0, 2.0 * outer)
+        x = cx - outer
+        y = cy - outer
+        anchor_times = np.asarray(info["anchor_times"], dtype=np.float64)
+        rel_angles = np.asarray(info["rel_angles"], dtype=np.float64)
+        tr["shape"] = "spinner-arc"
+        tr["label"] = f"spinner-arc-{ti + 1}"
+        tr["color"] = info["ring_color"]
+        tr["width"] = _round(diam, 1)
+        tr["height"] = _round(diam, 1)
+        tr["borderRadius"] = _round(outer, 1)
+        tr["startX"] = _round(x, 2)
+        tr["startY"] = _round(y, 2)
+        tr["endX"] = _round(x, 2)
+        tr["endY"] = _round(y, 2)
+        for kf in tr.get("keyframes", []):
+            t_val = float(kf.get("t", 0.0))
+            if anchor_times.size >= 2:
+                rot_deg = float(np.interp(t_val, anchor_times, rel_angles))
+            else:
+                rot_deg = 0.0
+            kf["x"] = _round(x, 2)
+            kf["y"] = _round(y, 2)
+            kf["w"] = _round(diam, 1)
+            kf["h"] = _round(diam, 1)
+            kf["opacity"] = 1.0
+            kf["scale"] = 1.0
+            kf["rotationDeg"] = _round(rot_deg, 2)
+        tr["rotationalMotion"] = {
+            "is_rotational": True,
+            "shape": "spinner-arc",
+            "angular_vel_deg_s": info["angular_vel_deg_s"],
+            "direction": info["direction"],
+            "start_angle_deg": info["start_angle_deg"],
+            "arc_sweep_deg": info["arc_sweep_deg"],
+            "outer_radius": info["outer_radius"],
+            "inner_radius": info["inner_radius"],
+            "stroke_width": info["stroke_width"],
+            "ring_color": info["ring_color"],
+            "track_color": info["track_color"],
+            "center_x": info["center_x"],
+            "center_y": info["center_y"],
+            "cycle_duration_s": info["cycle_duration_s"],
+            "loop": info["loop"],
+            "total_rotation_deg": info["total_rotation_deg"],
+            "temporal_r2": info["temporal_r2"],
+        }
 
 
 def fit_squircle_contour(
@@ -1196,7 +1851,7 @@ def patch_flow(a: np.ndarray, b: np.ndarray, out_png: Optional[Path] = None) -> 
     bf = b.astype(np.float64)
     h, w = af.shape
     win = max(6, min(w, h) // 26)
-    reach = max(win * 3, 24)
+    reach = max(win * 4, int(round(min(w, h) * 0.22)), 24)
     vectors: List[List[float]] = []
     im = Image.fromarray(np.clip(af, 0, 255).astype(np.uint8)).convert("RGB") if out_png else None
     draw = ImageDraw.Draw(im) if im else None
@@ -1441,6 +2096,8 @@ def rank_motion_curves(times: List[float], values: List[float]) -> Dict[str, Any
         "duration_s": _round(span, 4),
         "amplitude": _round(float(np.ptp(z)), 4),
         "observations": n,
+        "timestamps": [_round(float(v), 6) for v in t_raw],
+        "active_timestamps": [_round(float(v), 6) for v in t],
         "models": models[:5],
     }
 
@@ -1526,8 +2183,8 @@ def measure_lens_warp(
         sol = least_squares(
             lambda p: (field(p, points[train]) - offsets[train]).ravel(),
             init,
-            loss="soft_l1",
-            f_scale=0.8,
+            loss="cauchy",
+            f_scale=0.6,
         )
         if not sol.success or np.linalg.matrix_rank(sol.jac) < count:
             continue
@@ -1609,6 +2266,96 @@ def subpixel_channel_shift(ch_a: np.ndarray, ch_b: np.ndarray, max_lag: int = 8)
     return float(math.hypot(dx, dy))
 
 
+def measure_glass_rim_metrics(frame_rgb: np.ndarray) -> Dict[str, Any]:
+    """Measure radial rim-highlight radius/width from radial luma profile (general, non-fixture-specific)."""
+    h, w, _ = frame_rgb.shape
+    max_r = min(h, w) / 2.0
+    if max_r < 8.0:
+        return {"confident": False, "rim_radius_px": None, "rim_width_px": None, "prominence": 0.0}
+    luma = rgb_to_gray_f32(frame_rgb)
+    yy, xx = np.indices((h, w), dtype=np.float32)
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    rr = np.hypot(xx - cx, yy - cy) / max_r
+    nb = 48
+    bins = np.clip((rr * nb).astype(np.int32), 0, nb - 1)
+    sums = np.bincount(bins.ravel(), weights=luma.ravel(), minlength=nb)
+    counts = np.bincount(bins.ravel(), minlength=nb)
+    prof = sums / np.maximum(counts, 1)
+    lo = int(0.35 * nb)
+    hi = max(lo + 4, int(0.985 * nb))
+    ref_lo, ref_hi = int(0.15 * nb), int(0.62 * nb)
+    baseline = float(np.median(prof[ref_lo:ref_hi])) if ref_hi > ref_lo else float(np.median(prof))
+    seg = prof[lo:hi]
+    peak_idx = int(np.argmax(seg)) + lo
+    peak_val = float(prof[peak_idx])
+    prominence = peak_val - baseline
+    out: Dict[str, Any] = {
+        "confident": False,
+        "rim_radius_px": _round((peak_idx + 0.5) * (max_r / nb), 2),
+        "rim_width_px": None,
+        "prominence": _round(prominence, 2),
+    }
+    if prominence < max(12.0, 0.10 * baseline) or peak_idx >= nb - 2:
+        return out
+    half = baseline + 0.5 * prominence
+    l = peak_idx
+    while l > 0 and float(prof[l - 1]) >= half:
+        l -= 1
+    r_idx = peak_idx
+    while r_idx < nb - 1 and float(prof[r_idx + 1]) >= half:
+        r_idx += 1
+    width_bins = max(1, r_idx - l + 1)
+    out["confident"] = True
+    out["rim_width_px"] = _round(width_bins * (max_r / nb), 2)
+    return out
+
+
+def estimate_temporal_frequency_hz(times: Sequence[float], values: Sequence[float]) -> Optional[float]:
+    """Lomb-Scargle temporal oscillation frequency (Hz) for non-periodic carrier / VFR clips."""
+    t = np.asarray(times, dtype=np.float64)
+    z = np.asarray(values, dtype=np.float64)
+    if t.size != z.size or t.size < 8:
+        return None
+    mask = np.isfinite(t) & np.isfinite(z)
+    t, z = t[mask], z[mask]
+    if t.size < 8 or float(t[-1] - t[0]) < 0.08:
+        return None
+    order = np.argsort(t)
+    t, z = t[order], z[order]
+    try:
+        trend = np.polyfit(t, z, 1)
+        resid = z - np.polyval(trend, t)
+    except Exception:
+        resid = z - float(z.mean())
+    if float(np.ptp(resid)) < 0.3:
+        return None
+    span = float(t[-1] - t[0])
+    hz_max = min(12.0, max(0.5, 0.5 * max(1, t.size - 1) / max(span, 1e-3)))
+    hz_grid = np.linspace(0.2, hz_max, 600)
+    try:
+        power = lombscargle(t, resid - float(resid.mean()), 2.0 * math.pi * hz_grid)
+    except Exception:
+        return None
+    if not np.all(np.isfinite(power)) or float(np.max(power)) <= 0:
+        return None
+    hz = float(hz_grid[int(np.argmax(power))])
+    # Validate with sinusoid fit R2 so weak/noisy luma trends are not reported as real flow.
+    try:
+        w = 2.0 * math.pi * hz
+        basis = np.column_stack([np.ones_like(t), np.cos(w * t), np.sin(w * t)])
+        coef, *_ = np.linalg.lstsq(basis, z, rcond=None)
+        pred = basis @ coef
+        ss_tot = float(np.sum((z - float(z.mean())) ** 2))
+        ss_res = float(np.sum((z - pred) ** 2))
+        r2 = 1.0 - ss_res / max(ss_tot, 1e-9)
+    except Exception:
+        r2 = 0.0
+    if r2 < 0.55:
+        return None
+    return _round(hz, 4)
+
+
 def analyze_optical_material(
     frame_rgb: np.ndarray,
     fft_peaks: List[Dict[str, float]],
@@ -1619,6 +2366,7 @@ def analyze_optical_material(
     has_distinct_foreground: bool = False,
     roi_sx: float = 1.0,
     roi_sy: float = 1.0,
+    temporal_flow_hz: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Optical & material inversion, foreground-masked when a distinct moving foreground exists."""
     scale_avg = 0.5 * (roi_sx + roi_sy)
@@ -1644,6 +2392,7 @@ def analyze_optical_material(
     rgb = sub_rgb.astype(np.float32)
     r_ch, g_ch, b_ch = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     luma = 0.2126 * r_ch + 0.7152 * g_ch + 0.0722 * b_ch
+    rim_metrics = measure_glass_rim_metrics(frame_rgb) if not use_fg else measure_glass_rim_metrics(sub_rgb)
 
     gx = ndimage.sobel(luma, axis=1)
     gy = ndimage.sobel(luma, axis=0)
@@ -1732,11 +2481,11 @@ def analyze_optical_material(
     material_hint = "interactive-ui"
     if has_lens_warp or (dispersion_px >= 0.65 and rim_chroma > 18.0 and not (use_fg and contrast < 20.0)):
         material_hint = "liquid-glass"
-    elif contrast >= 145.0 and dark_band_frac >= 0.12 and specular_peak_frac >= 0.03:
+    elif (not use_fg or (phase_fit and phase_fit.get("rms_rad", 9.0) < 0.35)) and contrast >= 145.0 and dark_band_frac >= 0.12 and specular_peak_frac >= 0.03:
         material_hint = "liquid-metal-iridescent" if iridescence_score >= 0.18 else "liquid-metal"
     elif not use_fg and curl_mean > 0.35 and sat_mean > 0.25:
         material_hint = "fluid-sim"
-    elif iridescence_score >= 0.22 and tilt_score > 0.45:
+    elif not use_fg and iridescence_score >= 0.22 and tilt_score > 0.45:
         material_hint = "holo-card-3d"
     elif not use_fg and effective_fft and phase_fit and phase_fit.get("rms_rad", 9.0) < 0.35:
         material_hint = "shader-surface"
@@ -1765,6 +2514,10 @@ def analyze_optical_material(
             "edge_sharpness": _round(float(np.percentile(grad, 95)), 2),
             "lens_warp_detected": has_lens_warp,
             "bevel_exponent": (warp_report or {}).get("bevel_exponent", 1.6),
+            "radial_coefficient": _round(abs(float((warp_report or {}).get("best", {}).get("params", {}).get("radial", 0.0))) if warp_report and warp_report.get("best") else 0.0, 4),
+            "rim_radius_px": rim_metrics.get("rim_radius_px"),
+            "rim_width_px": rim_metrics.get("rim_width_px") if rim_metrics.get("confident") else None,
+            "rim_prominence": rim_metrics.get("prominence"),
         },
         "metal": {
             "contrast_p95_p5": _round(contrast, 2),
@@ -1774,7 +2527,9 @@ def analyze_optical_material(
             "iridescence_score": _round(iridescence_score, 4),
             "key_angle_rad": _round(key_angle, 3),
             "dominant_fft_peaks": effective_fft[:4],
-            "flow_speed_hz": phase_fit["hz"] if phase_fit else None,
+            "flow_speed_hz": phase_fit["hz"] if phase_fit else temporal_flow_hz,
+            "flow_speed_source": "phase_carrier" if phase_fit else ("temporal_luma" if temporal_flow_hz is not None else None),
+            "temporal_flow_hz": temporal_flow_hz,
         },
         "recommended_references": refs,
     }
@@ -1899,10 +2654,36 @@ def build_video_ir(
     radial = abs(float((warp or {}).get("best", {}).get("params", {}).get("radial", 0.0))) if warp and warp.get("best") else 0.0
     disp_px = float(material["glass"]["chromatic_dispersion_px"])
     fft0 = material["metal"]["dominant_fft_peaks"][0] if material["metal"]["dominant_fft_peaks"] else None
-    ripple_scale = _round(max(1.0, min(18.0, rw / max(8.0, float(fft0["pitch_px"]) * 1.6))), 3) if fft0 else 4.5
+    ripple_scale = (
+        _round(max(0.5, min(20.0, min(rw, rh) / max(4.0, float(fft0["pitch_px"])))), 3)
+        if fft0
+        else 4.5
+    )
     flow_hz = float(material["metal"]["flow_speed_hz"] or 0.0)
-    speed = _round(max(0.2, min(4.0, abs(flow_hz) * 1.15 if abs(flow_hz) > 0.05 else 1.0)), 3)
+    if abs(flow_hz) > 0.05:
+        if archetype == "liquid-metal":
+            # Kernel advances wave phase at 0.55 * uSpeed (measured temporal frequency Hz).
+            speed = _round(max(0.2, min(4.0, abs(flow_hz) / 0.55)), 3)
+        else:
+            speed = _round(max(0.2, min(4.0, abs(flow_hz) * 1.15)), 3)
+    else:
+        speed = 1.0
     irid_score = float(material["metal"]["iridescence_score"])
+    glass_rim_width = material["glass"].get("rim_width_px")
+    if archetype == "liquid-glass" and glass_rim_width is not None and float(glass_rim_width) >= 2.0:
+        bevel_width = _round(max(4.0, min(float(glass_rim_width), min(geom_w, geom_h) * 0.30)), 1)
+        bevel_measured = True
+    else:
+        bevel_width = _round(min(26.0, min(geom_w, geom_h) * 0.14), 1)
+        bevel_measured = False
+    measured_palette = list(material.get("palette") or [])
+    tint_measured = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    for pal_hex in reversed(measured_palette):
+        pal_rgb = hex_to_rgb(pal_hex)
+        if pal_rgb is not None and float(pal_rgb.max()) > 8.0:
+            tint_measured = np.clip(pal_rgb / float(pal_rgb.max()), 0.72, 1.0)
+            break
+    tint_tuple = [round(float(v), 3) for v in tint_measured]
 
     # Extract best spring/bezier kinematics.
     best = curves.get("best_overall") or {}
@@ -1983,25 +2764,39 @@ def build_video_ir(
         clean_stem = "U" + clean_stem
 
     # Measured palette only — NEVER pad with fake neon colors.
-    measured_palette = list(material.get("palette") or [])
     accent_color = primary_traj["color"] if primary_traj else (measured_palette[-1] if measured_palette else "#38bdf8")
     bg_is_dark = hex_luma(bg_hex) < 128.0
     text_color = "#f8fafc" if bg_is_dark else "#0f172a"
     muted_text_color = "#94a3b8" if bg_is_dark else "#475569"
 
+    if is_dom_motion:
+        refraction_val = 0.0
+    elif radial > 0.01:
+        refraction_val = _round(max(0.015, min(0.18, radial * 0.65)), 4)
+    else:
+        refraction_val = 0.045
+    if is_dom_motion:
+        dispersion_val = 0.0
+    elif disp_px > 0.2 and refraction_val > 0.02:
+        dispersion_val = _round(
+            max(0.04, min(0.45, (disp_px / max(1.0, float(rw))) / (2.0 * refraction_val))),
+            4,
+        )
+    else:
+        dispersion_val = 0.16 if not is_dom_motion else 0.0
     optics_doc: Dict[str, Any] = {
         "renderMode": render_mode,
-        "refraction": 0.0 if is_dom_motion else _round(max(0.015, min(0.18, radial * 0.25 if radial > 0.01 else 0.045)), 4),
-        "dispersion": 0.0 if is_dom_motion else _round(max(0.04, min(0.45, disp_px / 8.0 if disp_px > 0.2 else 0.16)), 4),
+        "refraction": refraction_val,
+        "dispersion": dispersion_val,
         "bevelExponent": 1.0 if is_dom_motion else float(material["glass"].get("bevel_exponent", 1.6)),
         "fresnelPower": 1.0 if is_dom_motion else 3.0,
         "rimIntensity": 0.0 if is_dom_motion else _round(max(0.2, min(1.2, float(material["glass"]["rim_specular_ratio"]) * 0.25)), 3),
-        "tint": [1.0, 1.0, 1.0] if is_dom_motion else [0.94, 0.96, 1.0],
+        "tint": [1.0, 1.0, 1.0] if is_dom_motion else tint_tuple,
         "metalness": 0.0 if is_dom_motion else (1.0 if archetype == "liquid-metal" else 0.2),
         "iridescence": 0.0 if is_dom_motion else _round(min(0.9, irid_score * 2.4) if irid_score >= 0.15 else 0.0, 3),
         "rippleScale": 0.0 if is_dom_motion else ripple_scale,
         "speed": 0.0 if is_dom_motion else speed,
-        "darkHorizon": 0.0 if is_dom_motion else _round(min(0.95, max(0.4, float(material["metal"]["dark_band_fraction"]) * 2.8 + 0.35)), 3),
+        "darkHorizon": 0.0 if is_dom_motion else _round(min(0.95, max(0.4, float(material["metal"]["dark_band_fraction"]) * 1.5 + 0.30)), 3),
         "keyAngle": float(material["metal"].get("key_angle_rad", 0.72)),
         "keySharpness": 7.5,
         "contrast": _round(max(0.7, min(1.8, float(material["metal"]["contrast_p95_p5"]) / 180.0)), 3) if not is_dom_motion else 1.0,
@@ -2012,6 +2807,9 @@ def build_video_ir(
         "viscosity": 3.5 if archetype == "fluid-sim" else 0.0,
         "palette": measured_palette,
         "svgDisplacementScale": 0.0 if is_dom_motion else _round(max(12.0, min(60.0, radial * 180.0 if radial > 0.01 else 28.0)), 1),
+        "rimRadiusPx": material["glass"].get("rim_radius_px"),
+        "rimWidthPx": material["glass"].get("rim_width_px"),
+        "radialCoefficient": _round(radial, 4),
     }
 
     tilt_deg = _round(min(18.0, float((layers.get("optical_flow") or {}).get("tilt_score", 0.0)) * 12.0 + 6.0), 1) if not is_dom_motion else 0.0
@@ -2055,6 +2853,7 @@ def build_video_ir(
         "optics.refraction": "measured" if material["glass"]["lens_warp_detected"] else "default",
         "optics.dispersion": "measured" if disp_px > 0.2 else "default",
         "optics.bevelExponent": "measured" if (warp and warp.get("best")) else "default",
+        "optics.bevelWidth": "measured" if bevel_measured else "default",
         "optics.rippleScale": "measured" if fft0 else "default",
         "optics.speed": "measured" if abs(flow_hz) > 0.05 else "default",
         "optics.contrast": "measured",
@@ -2091,14 +2890,16 @@ def build_video_ir(
         "archetype": archetype,
         "provenance": provenance,
         "geometry": {
-            "width": max(8, geom_w),
-            "height": max(8, geom_h),
+            "width": int(rw),
+            "height": int(rh),
             "radius": _round(geom_r, 1),
             "borderRadiusCss": f"{_round(geom_r, 1)}px",
             "squircleN": _round(squircle_n, 2),
-            "bevelWidth": _round(min(26.0, min(geom_w, geom_h) * 0.14), 1),
-            "aspect": _round(geom_w / max(1, geom_h), 3),
+            "bevelWidth": bevel_width,
+            "aspect": _round(rw / max(1, rh), 3),
             "metaball": False,
+            "objectWidth": max(8, geom_w),
+            "objectHeight": max(8, geom_h),
             "stageWidth": int(rw),
             "stageHeight": int(rh),
         },
@@ -2299,7 +3100,15 @@ def main() -> int:
     frames_dir.mkdir(parents=True, exist_ok=True)
     diag_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_frames, kept_meta, dec_w, dec_h = decode_frames_streaming(
+    scene["native_width"] = native_w
+    scene["native_height"] = native_h
+    scene["output_width"] = rw
+    scene["output_height"] = rh
+    scene["width"] = rw
+    scene["height"] = rh
+    scene["roi"] = [rx, ry, rw, rh]
+
+    raw_frames, kept_meta, dec_w, dec_h, use_ffmpeg_fps, eff_fps = decode_frames_streaming(
         source=source,
         native_w=native_w,
         native_h=native_h,
@@ -2353,15 +3162,24 @@ def main() -> int:
             picked.add(ev)
     picked_sorted = sorted(picked)
 
-    thumbs: List[Image.Image] = []
-    labels: List[str] = []
-    for idx in picked_sorted:
-        rel = f"frames/{idx:06d}.png"
-        im = Image.fromarray(raw_frames[idx])
-        im.save(out_dir / rel)
-        scene["frames"][idx]["file"] = rel
-        thumbs.append(im)
-        labels.append(f"f={idx} t={scene['frames'][idx]['t']:.3f}s")
+    # Native-resolution, ROI-cropped reference keyframes (exact rw x rh).
+    thumbs, labels = extract_native_reference_frames(
+        source,
+        raw_frames,
+        scene["frames"],
+        picked_sorted,
+        native_w=native_w,
+        native_h=native_h,
+        dec_w=dec_w,
+        dec_h=dec_h,
+        rx=rx,
+        ry=ry,
+        rw=rw,
+        rh=rh,
+        use_ffmpeg_fps=use_ffmpeg_fps,
+        eff_fps=eff_fps,
+        out_dir=out_dir,
+    )
     save_contact_sheet(thumbs, labels, out_dir / "overview.png")
     save_json(out_dir / "scene.json", scene)
 
@@ -2370,8 +3188,8 @@ def main() -> int:
     dec_sy = native_h / max(1, dec_h)
     arx = max(0, min(dec_w - 1, int(round(rx / dec_sx))))
     ary = max(0, min(dec_h - 1, int(round(ry / dec_sy))))
-    arw = max(8, min(dec_w - arx, int(round(rw / dec_sx))))
-    arh = max(8, min(dec_h - ary, int(round(rh / dec_sy))))
+    arw = max(1, min(dec_w - arx, int(round(rw / dec_sx))))
+    arh = max(1, min(dec_h - ary, int(round(rh / dec_sy))))
     roi_sx = rw / max(1, arw)
     roi_sy = rh / max(1, arh)
 
@@ -2408,7 +3226,12 @@ def main() -> int:
     for i, (crop, gray) in enumerate(zip(crops, grays)):
         t_val = scene["frames"][i]["t"]
         crop_f32 = crop.astype(np.float32)
-        row: Dict[str, Any] = {"id": i, "t": t_val, "luma": _round(float(gray.mean()), 3)}
+        row: Dict[str, Any] = {
+            "id": i,
+            "t": t_val,
+            "pts": scene["frames"][i].get("pts"),
+            "luma": _round(float(gray.mean()), 3),
+        }
         xt_rows.append(gray[arh // 2, :])
 
         if prev_gray is not None:
@@ -2438,8 +3261,18 @@ def main() -> int:
 
         if fg_area >= 4:
             yy, xx = np.where(mask)
-            row["cx"] = _round(rx + (float(xx.mean()) + 0.5) * roi_sx, 2)
-            row["cy"] = _round(ry + (float(yy.mean()) + 0.5) * roi_sy, 2)
+            cx_local = (float(xx.mean()) + 0.5) * roi_sx
+            cy_local = (float(yy.mean()) + 0.5) * roi_sy
+            bx_local = float(xx.min()) * roi_sx
+            by_local = float(yy.min()) * roi_sy
+            row["cx"] = _round(cx_local, 2)
+            row["cy"] = _round(cy_local, 2)
+            row["native_cx"] = _round(rx + cx_local, 2)
+            row["native_cy"] = _round(ry + cy_local, 2)
+            row["bbox_x"] = _round(bx_local, 2)
+            row["bbox_y"] = _round(by_local, 2)
+            row["native_bbox_x"] = _round(rx + bx_local, 2)
+            row["native_bbox_y"] = _round(ry + by_local, 2)
             row["bbox_w"] = max(1, int(round((float(np.ptp(xx)) + 1.0) * roi_sx)))
             row["bbox_h"] = max(1, int(round((float(np.ptp(yy)) + 1.0) * roi_sy)))
             row["pixels"] = int(round(fg_area * roi_sx * roi_sy))
@@ -2456,18 +3289,51 @@ def main() -> int:
     # Multi-object tracking via linear_sum_assignment.
     raw_tracks = track_objects_across_frames(frame_detections, stage_w=float(rw), stage_h=float(rh))
     trajectories = finalize_trajectories(raw_tracks, max_keyframes=32)
+    rot_results = detect_rotational_motion(
+        crops,
+        scene["frames"],
+        raw_tracks,
+        trajectories,
+        clean_bg,
+        roi_sx=roi_sx,
+        roi_sy=roi_sy,
+    )
+    apply_rotational_motions(trajectories, rot_results)
+    has_rotational = any(r is not None for r in rot_results)
 
     # Determine whether clip has a distinct foreground component vs a full-frame surface.
     med_fg_frac = float(np.median(fg_fractions)) if fg_fractions else 0.0
     med_sep = float(np.median(fg_seps)) if fg_seps else 0.0
     primary_coverage = 0.0
+    total_tracked_coverage = 0.0
     if raw_tracks and fg_fractions:
-        primary_med_area = float(np.median([o["area"] for o in raw_tracks[0]["obs"]]))
         med_total_fg_area = max(1.0, med_fg_frac * float(arw * arh))
+        primary_med_area = float(np.median([o["area"] for o in raw_tracks[0]["obs"]]))
         primary_coverage = primary_med_area / med_total_fg_area
+        total_tracked_area = sum(
+            float(np.median([o["area"] for o in tr_raw["obs"]]))
+            for tr_raw in raw_tracks
+            if tr_raw.get("obs")
+        )
+        total_tracked_coverage = min(1.0, total_tracked_area / med_total_fg_area)
+    # Static gradient / desktop wallpaper backgrounds have very low temporal variance along frame borders
+    # even when border pixels vary spatially in color.
+    b_top = var_map[0, :]
+    b_bot = var_map[-1, :]
+    b_left = var_map[:, 0]
+    b_right = var_map[:, -1]
+    border_temporal_std = float(np.median(np.concatenate([b_top, b_bot, b_left, b_right]))) if var_map.size else 99.0
+    has_static_bg = bool(has_uniform_border or border_temporal_std < 2.5)
     has_distinct_foreground = bool(
         (color_target is not None and med_fg_frac > 0.001)
         or (has_uniform_border and 0.0015 <= med_fg_frac <= 0.80 and len(trajectories) >= 1)
+        or (
+            has_static_bg
+            and 0.0015 <= med_fg_frac <= 0.72
+            and len(trajectories) >= 1
+            and total_tracked_coverage >= 0.45
+            and med_sep >= 0.45
+        )
         or (
             med_sep >= 0.65
             and 0.01 <= med_fg_frac <= 0.60
@@ -2475,10 +3341,12 @@ def main() -> int:
             and primary_coverage >= 0.60
         )
     )
+    if not has_distinct_foreground and has_rotational:
+        has_distinct_foreground = True
     if not has_distinct_foreground:
         trajectories = []
 
-    # Compact objects list for layers.json / motion.json backwards compatibility.
+    # Compact objects list for layers.json / motion.json (ROI-local coords + native mirror).
     multi_objects_peak: List[Dict[str, Any]] = [
         {
             "id": idx + 1,
@@ -2486,8 +3354,12 @@ def main() -> int:
             "label": tr["label"],
             "shape": tr["shape"],
             "color": tr["color"],
-            "cx": _round(rx + tr["startX"] + tr["width"] * 0.5, 1),
-            "cy": _round(ry + tr["startY"] + tr["height"] * 0.5, 1),
+            "x": tr["startX"],
+            "y": tr["startY"],
+            "cx": _round(tr["startX"] + tr["width"] * 0.5, 1),
+            "cy": _round(tr["startY"] + tr["height"] * 0.5, 1),
+            "nativeCx": _round(rx + tr["startX"] + tr["width"] * 0.5, 1),
+            "nativeCy": _round(ry + tr["startY"] + tr["height"] * 0.5, 1),
             "w": int(round(tr["width"])),
             "h": int(round(tr["height"])),
             "borderRadius": tr["borderRadius"],
@@ -2502,8 +3374,14 @@ def main() -> int:
         for row in tracks_rows:
             o = primary_obs_by_frame.get(row["id"])
             if o is not None:
-                row["cx"] = _round(rx + o["cx"], 2)
-                row["cy"] = _round(ry + o["cy"], 2)
+                row["cx"] = _round(o["cx"], 2)
+                row["cy"] = _round(o["cy"], 2)
+                row["native_cx"] = _round(rx + o["cx"], 2)
+                row["native_cy"] = _round(ry + o["cy"], 2)
+                row["bbox_x"] = _round(o["x"], 2)
+                row["bbox_y"] = _round(o["y"], 2)
+                row["native_bbox_x"] = _round(rx + o["x"], 2)
+                row["native_bbox_y"] = _round(ry + o["y"], 2)
                 row["bbox_w"] = max(1, int(round(o["w"])))
                 row["bbox_h"] = max(1, int(round(o["h"])))
 
@@ -2520,6 +3398,13 @@ def main() -> int:
                 "cos_phase_rad": _round(float(offset), 4),
                 "rms_rad": _round(float(np.sqrt(np.mean(err**2))), 4),
             }
+
+    temporal_flow_hz = None
+    if phase_fit is None and len(tracks_rows) >= 8:
+        temporal_flow_hz = estimate_temporal_frequency_hz(
+            [r["t"] for r in tracks_rows],
+            [r["luma"] for r in tracks_rows],
+        )
 
     motion_phases = segment_motion_phases(
         [r["t"] for r in scene["frames"]],
@@ -2550,8 +3435,28 @@ def main() -> int:
             opt_idx = mid_idx
 
     # Background refraction / lens warp analysis (run before material so warp feeds lens detection & opt_idx).
+    skip_warp_for_object = False
+    if has_distinct_foreground and trajectories:
+        tr0 = trajectories[0]
+        if tr0.get("shape") == "spinner-arc":
+            skip_warp_for_object = True
+        else:
+            kfs0 = tr0.get("keyframes") or []
+            if len(kfs0) >= 2:
+                ws0 = [float(k.get("w", tr0.get("width", 1.0))) for k in kfs0]
+                hs0 = [float(k.get("h", tr0.get("height", 1.0))) for k in kfs0]
+                scale_ratio = max(
+                    max(ws0) / max(1e-6, min(ws0)),
+                    max(hs0) / max(1e-6, min(hs0)),
+                )
+                xs0 = [float(k.get("x", 0.0)) for k in kfs0]
+                ys0 = [float(k.get("y", 0.0)) for k in kfs0]
+                moved = math.hypot(max(xs0) - min(xs0), max(ys0) - min(ys0))
+                obj_dim = max(float(tr0.get("width", 1.0)), float(tr0.get("height", 1.0)), 1.0)
+                if scale_ratio > 1.12 or moved > 0.30 * obj_dim:
+                    skip_warp_for_object = True
     warp_report: Optional[Dict[str, Any]] = None
-    if n >= 2:
+    if n >= 2 and not skip_warp_for_object:
         if parsed_warp_frames is not None:
             orig_sf, orig_tf = parsed_warp_frames
             source_ids = [int(m.get("source_id", idx)) for idx, m in enumerate(scene["frames"])]
@@ -2562,7 +3467,6 @@ def main() -> int:
                 warp_report["source_frame"] = sf
                 warp_report["target_frame"] = tf
                 warp_report["roi"] = [rx, ry, rw, rh]
-                save_json(out_dir / "warp.json", warp_report)
         else:
             # Prefer clean_bg or lowest-foreground frame as src if frame 0 already contains foreground.
             min_fg_idx = int(np.argmin(fg_fractions)) if fg_fractions else 0
@@ -2581,7 +3485,6 @@ def main() -> int:
                     warp_report["source_frame"] = "clean_bg"
                     warp_report["target_frame"] = tf
                     warp_report["roi"] = [rx, ry, rw, rh]
-                    save_json(out_dir / "warp.json", warp_report)
             else:
                 sf = (
                     min_fg_idx
@@ -2600,7 +3503,13 @@ def main() -> int:
                     warp_report["source_frame"] = sf
                     warp_report["target_frame"] = tf
                     warp_report["roi"] = [rx, ry, rw, rh]
-                    save_json(out_dir / "warp.json", warp_report)
+
+    if warp_report is not None:
+        warp_report["coordinate_space"] = "roi-local"
+        warp_report["frame_size"] = [rw, rh]
+        warp_report["native_roi"] = [rx, ry, rw, rh]
+        warp_report["native_size"] = [native_w, native_h]
+        save_json(out_dir / "warp.json", warp_report)
 
     if (
         warp_report
@@ -2618,6 +3527,12 @@ def main() -> int:
     layers_report = {
         "clean_bg_file": "diagnostics/clean_bg.png",
         "background_hex": bg_hex,
+        "width": rw,
+        "height": rh,
+        "roi": [rx, ry, rw, rh],
+        "native_width": native_w,
+        "native_height": native_h,
+        "coordinate_space": "roi-local",
         "has_distinct_foreground": has_distinct_foreground,
         "squircle_fit": squircle_fit,
         "objects": multi_objects_peak,
@@ -2639,16 +3554,29 @@ def main() -> int:
                     pass
 
     best_overall = select_best_curve(fits)
-    curves_report = {"fits": fits, "best_overall": best_overall}
+    curves_report = {
+        "fits": fits,
+        "best_overall": best_overall,
+        "frame_times": [_round(float(r["t"]), 6) for r in scene["frames"]],
+        "pts_times": [r.get("pts") for r in scene["frames"]],
+        "frame_durations_ms": [r.get("duration_ms") for r in scene["frames"]],
+    }
     save_json(out_dir / "curves.json", curves_report)
 
     is_loop = detect_loop(crops, trajectories, phase_fit, best_overall)
+    if any(r is not None and bool(r.get("loop")) for r in rot_results):
+        is_loop = True
 
     cxs = [r["cx"] for r in tracks_rows if "cx" in r]
     cys = [r["cy"] for r in tracks_rows if "cy" in r]
     motion_report = {
         "frames": n,
+        "width": rw,
+        "height": rh,
         "roi": [rx, ry, rw, rh],
+        "native_width": native_w,
+        "native_height": native_h,
+        "coordinate_space": "roi-local",
         "active_range": {"start_t": scene["frames"][0]["t"], "end_t": scene["frames"][-1]["t"]},
         "centroid_span": {
             "dx_px": _round(max(cxs) - min(cxs), 2) if len(cxs) >= 2 else 0.0,
@@ -2664,6 +3592,17 @@ def main() -> int:
         "tracks": tracks_rows,
     }
     save_json(out_dir / "motion.json", motion_report)
+    tracks_report = {
+        "width": rw,
+        "height": rh,
+        "roi": [rx, ry, rw, rh],
+        "native_width": native_w,
+        "native_height": native_h,
+        "coordinate_space": "roi-local",
+        "native_coordinate_space": "native-pixel",
+        "tracks": tracks_rows,
+    }
+    save_json(out_dir / "tracks.json", tracks_report)
 
     material_report = analyze_optical_material(
         crops[opt_idx],
@@ -2675,6 +3614,7 @@ def main() -> int:
         has_distinct_foreground=has_distinct_foreground,
         roi_sx=roi_sx,
         roi_sy=roi_sy,
+        temporal_flow_hz=temporal_flow_hz,
     )
     # Strip internal _grid keys from saved material.json FFT peaks.
     material_report["metal"]["dominant_fft_peaks"] = [
