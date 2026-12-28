@@ -312,6 +312,20 @@ function spawnIdleWatchdog(chromePid, port, profileDir, statePath, idleMs) {
   return child.pid;
 }
 
+export const DAEMON_BASE_ARGS = [
+  '--headless=new',
+  '--remote-debugging-address=127.0.0.1',
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--use-mock-keychain',
+  '--password-store=basic',
+  '--disable-background-networking',
+  '--disable-renderer-backgrounding',
+  '--use-gl=angle',
+  '--enable-webgl',
+  '--ignore-gpu-blocklist',
+];
+
 async function startDaemon() {
   const execPath = findExecutablePath();
   if (!execPath) return null;
@@ -321,17 +335,9 @@ async function startDaemon() {
   await mkdir(profileDir, { recursive: true });
 
   const args = [
-    '--headless=new',
+    ...DAEMON_BASE_ARGS,
     `--remote-debugging-port=${port}`,
-    '--remote-debugging-address=127.0.0.1',
     `--user-data-dir=${profileDir}`,
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-background-networking',
-    '--disable-renderer-backgrounding',
-    '--use-gl=angle',
-    '--enable-webgl',
-    '--ignore-gpu-blocklist',
     'about:blank',
   ];
 
@@ -409,7 +415,13 @@ export async function launchBrowser(extraArgsOrOptions = [], maybeOptions = {}) 
   } = opts;
 
   const attempts = discoverBrowsers();
-  const baseArgs = ['--use-gl=angle', '--enable-webgl', '--ignore-gpu-blocklist'];
+  const baseArgs = [
+    '--use-mock-keychain',
+    '--password-store=basic',
+    '--use-gl=angle',
+    '--enable-webgl',
+    '--ignore-gpu-blocklist',
+  ];
   if (enableWebGpu) baseArgs.push('--enable-unsafe-webgpu');
   if (stealth === true) baseArgs.push('--disable-blink-features=AutomationControlled');
   const primaryArgs = [...baseArgs, ...extraArgs];

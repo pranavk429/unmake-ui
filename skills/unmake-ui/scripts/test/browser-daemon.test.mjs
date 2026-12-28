@@ -2,9 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   acquireBrowserContext,
+  DAEMON_BASE_ARGS,
   getDaemonStatus,
   shutdownDaemon,
 } from '../lib/browser.mjs';
+
+test('daemon launch args disable macOS Keychain prompts', () => {
+  assert.ok(DAEMON_BASE_ARGS.includes('--use-mock-keychain'), 'must pass --use-mock-keychain');
+  assert.ok(DAEMON_BASE_ARGS.includes('--password-store=basic'), 'must pass --password-store=basic');
+});
 
 test('warm browser daemon launches, reconnects fast, isolates contexts, and shuts down cleanly', async () => {
   // Ensure clean start
