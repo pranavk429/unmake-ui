@@ -4,13 +4,24 @@
 // Clock-Frozen Pointer/Keyboard/Multi-Instance Verifier for unmake-ui v3.0 (by Pranav / @pranavk429).
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
-import { copyFile, mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { launchBrowser } from './lib/browser.mjs';
 import {
+  assertContainedRealpath,
   fail,
   isPathContained,
   isPrivateHost,
@@ -23,7 +34,7 @@ import {
   writeJson,
 } from './lib/common.mjs';
 import { buildNextFixes, compareImagePair, contactSheet, describeImage } from './lib/image.mjs';
-import { serveDirectory } from './lib/static-server.mjs';
+import { ensureReactPreviewBundle, inspectReactPreviewSync, serveDirectory } from './lib/static-server.mjs';
 
 const execFileAsync = promisify(execFile);
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -267,36 +278,86 @@ async function measureSequenceMotion(items) {
   };
 }
 
+const TS_SKIP_DIRS = new Set(['node_modules', 'verification', '.git', 'dist', 'build']);
+
+function collectTsxFiles(dirPath, prefix = '', out = [], rootRealPath = null) {
+  let realRoot;
+  try {
+    realRoot = rootRealPath || realpathSync(resolve(dirPath));
+  } catch {
+    return out;
+  }
+  let entries;
+  try {
+    entries = readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = resolve(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      if (TS_SKIP_DIRS.has(entry.name)) continue;
+      collectTsxFiles(full, rel, out, realRoot);
+      continue;
+    }
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    if (extname(entry.name).toLowerCase() === '.tsx') {
+      if (entry.isSymbolicLink()) {
+        let realTarget;
+        try {
+          realTarget = realpathSync(full);
+        } catch {
+          continue;
+        }
+        if (!isPathContained(realRoot, realTarget)) {
+          // Skip symlinked .tsx files that escape the served directory.
+          continue;
+        }
+        out.push({ abs: full, rel });
+      } else {
+        out.push({ abs: full, rel });
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Runs strict TypeScript compilation check on all .tsx files inside serveDirPath
  * using the local scripts/node_modules/.bin/tsc and a temporary tsconfig inside outDir.
+ * Always reports an explicit `status`: PASS | FAIL | NOT_APPLICABLE | UNVERIFIED.
  */
 async function runTypeScriptCompileCheck(serveDirPath, outDirPath) {
-  let entries;
-  try {
-    entries = await readdir(serveDirPath, { withFileTypes: true });
-  } catch {
-    return { ran: false, passed: null, errorCount: 0, diagnostics: [], filesChecked: [] };
-  }
+  const tsxEntries = collectTsxFiles(serveDirPath).sort((a, b) => a.rel.localeCompare(b.rel));
+  const filesChecked = tsxEntries.map((f) => f.rel);
 
-  const tsxFiles = entries
-    .filter((e) => e.isFile() && extname(e.name).toLowerCase() === '.tsx')
-    .map((e) => resolve(serveDirPath, e.name))
-    .sort();
-
-  if (tsxFiles.length === 0) {
-    return { ran: false, passed: null, errorCount: 0, diagnostics: [], filesChecked: [] };
+  if (tsxEntries.length === 0) {
+    return {
+      ran: false,
+      passed: null,
+      status: 'NOT_APPLICABLE',
+      skipped: false,
+      reason: 'No .tsx sources found in build directory',
+      errorCount: 0,
+      diagnostics: [],
+      filesChecked: [],
+    };
   }
 
   const tscBin = resolve(SCRIPTS_NODE_MODULES, '.bin', process.platform === 'win32' ? 'tsc.cmd' : 'tsc');
   const tscJs = resolve(SCRIPTS_NODE_MODULES, 'typescript', 'bin', 'tsc');
   if (!existsSync(tscBin) && !existsSync(tscJs)) {
+    const msg = 'local TypeScript compiler (tsc) not found in scripts/node_modules';
     return {
       ran: false,
       passed: null,
+      status: 'UNVERIFIED',
+      skipped: false,
+      reason: msg,
       errorCount: 0,
-      diagnostics: ['local TypeScript compiler (tsc) not found in scripts/node_modules'],
-      filesChecked: tsxFiles.map((f) => f.split('/').pop()),
+      diagnostics: [msg],
+      filesChecked,
     };
   }
 
@@ -328,7 +389,7 @@ async function runTypeScriptCompileCheck(serveDirPath, outDirPath) {
         'react-dom/client': ['@types/react-dom/client.d.ts'],
       },
     },
-    files: [tmpCssDts, ...tsxFiles],
+    files: [tmpCssDts, ...tsxEntries.map((f) => f.abs)],
   };
 
   await writeFile(tmpCssDts, "declare module '*.css' {}\n", 'utf8');
@@ -341,9 +402,12 @@ async function runTypeScriptCompileCheck(serveDirPath, outDirPath) {
     return {
       ran: true,
       passed: true,
+      status: 'PASS',
+      skipped: false,
+      reason: null,
       errorCount: 0,
       diagnostics: [],
-      filesChecked: tsxFiles.map((f) => f.split('/').pop()),
+      filesChecked,
     };
   } catch (err) {
     const rawOut = `${err.stdout || ''}\n${err.stderr || ''}`.trim();
@@ -360,14 +424,193 @@ async function runTypeScriptCompileCheck(serveDirPath, outDirPath) {
     return {
       ran: true,
       passed: false,
+      status: 'FAIL',
+      skipped: false,
+      reason: fallbackLines[0] || 'tsc reported errors',
       errorCount: Math.max(1, lines.length || fallbackLines.length),
       diagnostics: fallbackLines.slice(0, 20),
-      filesChecked: tsxFiles.map((f) => f.split('/').pop()),
+      filesChecked,
     };
   } finally {
     await unlink(tmpTsconfig).catch(() => {});
     await unlink(tmpCssDts).catch(() => {});
   }
+}
+
+/**
+ * Checks local React preview consistency using static-server's inspect/ensure helpers.
+ * Reports PASS | FAIL | NOT_APPLICABLE | UNVERIFIED, and rebuilds a stale bundle when possible.
+ */
+async function checkPreviewConsistency(serveDirPath) {
+  const initial = inspectReactPreviewSync(serveDirPath);
+  const isReactCandidate =
+    Boolean(initial.hasEntry || initial.hasTsxSources || initial.hasBundle || initial.stale);
+
+  if (!isReactCandidate) {
+    return {
+      status: 'NOT_APPLICABLE',
+      observed: false,
+      details: 'No .tsx sources, preview-entry.tsx, or preview.bundle.js (plain HTML/static target)',
+      hasEntry: false,
+      hasTsxSources: false,
+      hasBundle: false,
+      reason: 'not-react',
+      error: null,
+    };
+  }
+
+  if (!initial.hasEntry && !initial.hasTsxSources) {
+    // Prebuilt bundle only: inspect staleness relative to other source files (js/css/jsx).
+    if (initial.stale) {
+      return {
+        status: 'FAIL',
+        observed: true,
+        details: `preview.bundle.js is stale (${initial.reason}) and no preview-entry.tsx exists to rebuild it`,
+        hasEntry: false,
+        hasTsxSources: false,
+        hasBundle: initial.hasBundle,
+        reason: initial.reason,
+        error: 'preview-entry.tsx is missing; cannot rebuild preview.bundle.js',
+      };
+    }
+    return {
+      status: 'PASS',
+      observed: true,
+      details: 'Prebuilt preview.bundle.js is present and current',
+      hasEntry: false,
+      hasTsxSources: false,
+      hasBundle: initial.hasBundle,
+      reason: 'ok',
+      error: null,
+    };
+  }
+
+  const res = await ensureReactPreviewBundle(serveDirPath);
+  const failed =
+    res.stale === true ||
+    res.bundled === false ||
+    ['no-entry', 'esbuild-error', 'esbuild-unavailable', 'esbuild-invalid', 'stale', 'stale-css', 'no-bundle'].includes(
+      res.reason,
+    );
+
+  if (failed) {
+    const why = res.reason || 'unknown';
+    const detail = `Preview bundle ${why}${res.error ? `: ${String(res.error).split('\n')[0]}` : ''}`;
+    return {
+      status: 'FAIL',
+      observed: true,
+      details: detail,
+      hasEntry: Boolean(res.hasEntry),
+      hasTsxSources: Boolean(res.hasTsxSources),
+      hasBundle: Boolean(res.hasBundle),
+      reason: why,
+      error: res.error || null,
+      rebuilt: Boolean(res.rebuilt),
+    };
+  }
+
+  return {
+    status: 'PASS',
+    observed: true,
+    details: res.rebuilt
+      ? 'Rebuilt preview.bundle.js from preview-entry.tsx; all React sources are current'
+      : 'preview.bundle.js is present and newer than all React sources',
+    hasEntry: Boolean(res.hasEntry),
+    hasTsxSources: Boolean(res.hasTsxSources),
+    hasBundle: Boolean(res.hasBundle),
+    reason: 'ok',
+    error: null,
+    rebuilt: Boolean(res.rebuilt),
+  };
+}
+
+function normalizeComparableText(value) {
+  return String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function textsMatch(actual, expected) {
+  const a = normalizeComparableText(actual);
+  const e = normalizeComparableText(expected);
+  if (!a || !e) return false;
+  if (a === e) return true;
+  const shorter = a.length <= e.length ? a : e;
+  const longer = a.length <= e.length ? e : a;
+  if (shorter.length >= 6 && longer.includes(shorter)) return true;
+  const tokens = (s) => new Set(s.split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 2));
+  const at = tokens(a);
+  const et = tokens(e);
+  if (at.size === 0 || et.size === 0) return false;
+  let inter = 0;
+  for (const t of at) if (et.has(t)) inter += 1;
+  const union = at.size + et.size - inter;
+  return union > 0 && inter / union >= 0.6;
+}
+
+/** Mirrors capture-url.mjs parseTransformTranslation so direction signs compare consistently. */
+function parseTransformMetrics(transformStr) {
+  if (!transformStr || transformStr === 'none') {
+    return { tx: 0, ty: 0, rotateXDeg: 0, rotateYDeg: 0, is3d: false };
+  }
+  const m3d = /^matrix3d\(([^)]+)\)$/.exec(transformStr.trim());
+  if (m3d) {
+    const vals = m3d[1].split(',').map((s) => Number(s.trim()));
+    if (vals.length === 16) {
+      const tx = Number.isFinite(vals[12]) ? vals[12] : 0;
+      const ty = Number.isFinite(vals[13]) ? vals[13] : 0;
+      const rotateYDeg =
+        Number.isFinite(vals[0]) && Number.isFinite(vals[8])
+          ? (Math.atan2(vals[8], vals[0]) * 180) / Math.PI
+          : 0;
+      const sinX = Number.isFinite(vals[6]) ? vals[6] : 0;
+      const cosXApprox = Math.hypot(
+        Number.isFinite(vals[2]) ? vals[2] : 0,
+        Number.isFinite(vals[10]) ? vals[10] : 0,
+      );
+      const rotateXDeg = (Math.atan2(sinX, cosXApprox) * 180) / Math.PI;
+      return { tx, ty, rotateXDeg, rotateYDeg, is3d: true };
+    }
+  }
+  const m2d = /^matrix\(([^)]+)\)$/.exec(transformStr.trim());
+  if (m2d) {
+    const vals = m2d[1].split(',').map((s) => Number(s.trim()));
+    if (vals.length === 6 && Number.isFinite(vals[4]) && Number.isFinite(vals[5])) {
+      return { tx: vals[4], ty: vals[5], rotateXDeg: 0, rotateYDeg: 0, is3d: false };
+    }
+  }
+  return { tx: 0, ty: 0, rotateXDeg: 0, rotateYDeg: 0, is3d: false };
+}
+
+function signOf(value, epsilon = 1e-4) {
+  if (!Number.isFinite(value) || Math.abs(value) <= epsilon) return 0;
+  return value > 0 ? 1 : -1;
+}
+
+async function readJsonIfExists(filePath) {
+  if (!existsSync(filePath)) return null;
+  try {
+    return JSON.parse(await readFile(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function clickSelectorSafe(page, selector) {
+  const loc = page.locator(selector).first();
+  const clicked = await loc
+    .click({ timeout: 1800, force: true })
+    .then(() => true)
+    .catch(() => false);
+  if (clicked) return true;
+  await page.evaluate((s) => {
+    const el = document.querySelector(s);
+    if (!el) return;
+    if (typeof el.click === 'function') el.click();
+    else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  }, selector);
+  return false;
 }
 
 // ─── CLI ARGUMENT PARSING & STRICT VALIDATION ───
@@ -429,6 +672,9 @@ if (values.selector !== undefined && !values.selector.trim()) {
   fail('--selector must not be empty');
 }
 
+const viewportExplicit = process.argv.some(
+  (arg) => arg === '--viewport' || arg.startsWith('--viewport='),
+);
 const viewport = parseSize(values.viewport, '--viewport');
 if (viewport.width < 16 || viewport.height < 16) {
   fail(`--viewport dimensions must be at least 16x16, got "${values.viewport}"`);
@@ -530,8 +776,23 @@ if (values['ref-image'] !== undefined) {
       fail(`--ref-video scene.json frames[${idx}].t must be a non-negative finite number`);
     }
     const fullFramePath = resolve(refVideoDir, row.file);
-    await assertValidImageFile(fullFramePath, `--ref-video frame (${row.file})`);
-    extracted.push({ id: row.id ?? idx, t: tVal, file: row.file, refImagePath: fullFramePath, origIdx: idx });
+    if (!isPathContained(refVideoDir, fullFramePath)) {
+      fail(
+        `--ref-video scene.json frames[${idx}].file escapes reference directory: ${row.file}`,
+      );
+    }
+    let realFramePath = fullFramePath;
+    if (existsSync(fullFramePath)) {
+      try {
+        realFramePath = await assertContainedRealpath(refVideoDir, row.file);
+      } catch (err) {
+        fail(
+          `--ref-video scene.json frames[${idx}].file is invalid or escapes reference directory (${row.file}): ${err.message}`,
+        );
+      }
+    }
+    await assertValidImageFile(realFramePath, `--ref-video frame (${row.file})`);
+    extracted.push({ id: row.id ?? idx, t: tVal, file: row.file, refImagePath: realFramePath, origIdx: idx });
   }
   if (extracted.length === 0) {
     fail(`--ref-video "${refVideoDir}" has no extracted reference frames in scene.json`);
@@ -565,7 +826,200 @@ if (values['ref-image'] !== undefined) {
   }
 }
 
+if (!viewportExplicit && refPairs.length > 0) {
+  let maxRefW = 0;
+  let maxRefH = 0;
+  for (const pair of refPairs) {
+    try {
+      const meta = await describeImage(pair.refImagePath);
+      if (meta?.width > maxRefW) maxRefW = meta.width;
+      if (meta?.height > maxRefH) maxRefH = meta.height;
+    } catch {
+      // ignore metadata lookup failures; already validated above
+    }
+  }
+  if (maxRefW > viewport.width) {
+    viewport.width = Math.min(2560, Math.ceil(maxRefW + 64));
+  }
+  if (maxRefH > viewport.height) {
+    viewport.height = Math.min(2560, Math.ceil(maxRefH + 64));
+  }
+}
+
 const expectedTabs = await loadExpectedTabs(refUrlDir);
+
+// ─── REFERENCE BEHAVIORAL EVIDENCE (probe.json / blueprint.json) ───
+const refProbe = refUrlDir ? await readJsonIfExists(join(refUrlDir, 'probe.json')) : null;
+const refBlueprint = refUrlDir ? await readJsonIfExists(join(refUrlDir, 'blueprint.json')) : null;
+const refBehavioralEvidence =
+  refProbe && typeof refProbe.behavioralEvidence === 'object' && refProbe.behavioralEvidence
+    ? refProbe.behavioralEvidence
+    : {};
+const refControlsList = Array.isArray(refBlueprint?.controls) ? refBlueprint.controls : [];
+const refElementsList = Array.isArray(refBlueprint?.elements) ? refBlueprint.elements : [];
+
+function findRefControl(kinds) {
+  const wanted = Array.isArray(kinds) ? kinds : [kinds];
+  return refControlsList.find((c) => c && wanted.includes(String(c.kind || '').toLowerCase())) || null;
+}
+
+function getRefAccordion() {
+  const be = refBehavioralEvidence.accordion;
+  const ctrl = findRefControl('accordion');
+  if ((be && (be.items?.length || be.labels?.length)) || ctrl) {
+    const source = be && (be.items?.length || be.labels?.length) ? 'probe.json' : 'blueprint.json';
+    const base = be || ctrl || {};
+    const items = Array.isArray(base.items) && base.items.length
+      ? base.items
+      : (Array.isArray(ctrl?.items) ? ctrl.items : []);
+    const labels =
+      Array.isArray(base.labels) && base.labels.length
+        ? base.labels
+        : items.map((it, i) => it?.label || `Section ${i + 1}`);
+    if (items.length === 0 && labels.length === 0) return null;
+    return {
+      source,
+      labels,
+      items,
+      allowMultiple:
+        typeof base.allowMultiple === 'boolean'
+          ? base.allowMultiple
+          : typeof ctrl?.allowMultiple === 'boolean'
+            ? ctrl.allowMultiple
+            : null,
+    };
+  }
+  return null;
+}
+
+function getRefStepper() {
+  const be = refBehavioralEvidence.stepper;
+  const ctrl = findRefControl('stepper');
+  if ((be && String(be.kind || '').toLowerCase() === 'stepper') || ctrl) {
+    const base = be || {};
+    const merged = { ...(ctrl || {}), ...base, kind: 'stepper' };
+    return { source: be ? 'probe.json' : 'blueprint.json', ...merged };
+  }
+  return null;
+}
+
+function getRefCheckboxes() {
+  const be = refBehavioralEvidence.checkboxes;
+  const ctrl = findRefControl(['checkbox-group', 'checkbox']);
+  if ((be && (Number(be.count) > 0 || be.items?.length > 0)) || ctrl) {
+    const source = be ? 'probe.json' : 'blueprint.json';
+    const base = be || {};
+    const items = Array.isArray(base.items) && base.items.length
+      ? base.items
+      : (Array.isArray(ctrl?.items) ? ctrl.items : []);
+    const normalizedItems = items.map((it, i) => ({
+      index: it?.index ?? i,
+      id: it?.id ?? null,
+      label: String(it?.label ?? ''),
+      checked:
+        typeof it?.checkedBefore === 'boolean'
+          ? it.checkedBefore
+          : typeof it?.checked === 'boolean'
+            ? it.checked
+            : false,
+    }));
+    const count =
+      Number.isFinite(Number(base.count)) && Number(base.count) > 0
+        ? Number(base.count)
+        : normalizedItems.length ||
+          (Number.isFinite(Number(ctrl?.count)) ? Number(ctrl.count) : null);
+    const labels = normalizedItems.map((it) => it.label).filter(Boolean);
+    return {
+      source,
+      count,
+      items: normalizedItems,
+      labels,
+      labelTogglesInput:
+        typeof base.labelTogglesInput === 'boolean' ? base.labelTogglesInput : null,
+      hadLabels: Boolean(
+        base.labelTogglesInput === true ||
+          labels.length > 0 ||
+          (Array.isArray(ctrl?.labels) && ctrl.labels.length > 0),
+      ),
+    };
+  }
+  return null;
+}
+
+function getRefRadio() {
+  const be = refBehavioralEvidence.radiogroup;
+  const ctrl = findRefControl('radiogroup');
+  if ((be && (Number(be.count) > 0 || be.items?.length > 0)) || ctrl) {
+    const source = be ? 'probe.json' : 'blueprint.json';
+    const base = be || {};
+    const items = Array.isArray(base.items) && base.items.length
+      ? base.items
+      : (Array.isArray(ctrl?.items) ? ctrl.items : []);
+    const normalizedItems = items.map((it, i) => ({
+      index: it?.index ?? i,
+      label: String(it?.label ?? ''),
+      checked: Boolean(it?.checked),
+    }));
+    let initialIndex = -1;
+    if (base && Number.isFinite(Number(base.initialIndex))) {
+      initialIndex = Number(base.initialIndex);
+    } else {
+      const foundIdx = normalizedItems.findIndex((it) => it.checked);
+      if (foundIdx >= 0) initialIndex = foundIdx;
+      else if (ctrl && Number.isFinite(Number(ctrl.activeIndex))) initialIndex = Number(ctrl.activeIndex);
+    }
+    return {
+      source,
+      count:
+        Number.isFinite(Number(base.count)) && Number(base.count) > 0
+          ? Number(base.count)
+          : normalizedItems.length || null,
+      items: normalizedItems,
+      initialIndex,
+      keyboardPattern: base.keyboardPattern || ctrl?.keyboardPattern || null,
+    };
+  }
+  return null;
+}
+
+function getRefDropdown() {
+  const be = refBehavioralEvidence.dropdown;
+  const ctrl = findRefControl('dropdown');
+  if ((be && (String(be.kind || '').toLowerCase() === 'dropdown' || be.itemCount > 0 || be.triggerLabel)) || ctrl) {
+    const source = be ? 'probe.json' : 'blueprint.json';
+    const base = be || {};
+    const items = Array.isArray(base.items) && base.items.length
+      ? base.items
+      : (Array.isArray(ctrl?.items) ? ctrl.items : []);
+    return {
+      source,
+      triggerLabel: base.triggerLabel || ctrl?.triggerLabel || ctrl?.labels?.[0] || '',
+      itemCount: Number.isFinite(Number(base.itemCount))
+        ? Number(base.itemCount)
+        : items.length || (Number.isFinite(Number(ctrl?.itemCount)) ? Number(ctrl.itemCount) : 0),
+      items,
+      expandedBefore: typeof base.expandedBefore === 'boolean' ? base.expandedBefore : null,
+    };
+  }
+  return null;
+}
+
+function getRefPointerRequirement() {
+  const pe =
+    refBehavioralEvidence.pointerEffect ||
+    (refProbe && typeof refProbe.pointerEffect === 'object' ? refProbe.pointerEffect : null);
+  const sweep = Array.isArray(refProbe?.pointerSweep) ? refProbe.pointerSweep : [];
+  const sweepVaries = sweep.some((s) => s && s.transformVaries === true);
+  let effect = String(pe?.kind || pe?.effect || pe?.pointerEffect || '').toLowerCase();
+  if (!effect || effect === 'none') {
+    const sweepEffect = sweep
+      .map((s) => String(s?.pointerEffect || '').toLowerCase())
+      .find((e) => e === 'tilt' || e === 'magnetic');
+    if (sweepEffect) effect = sweepEffect;
+  }
+  const required = effect === 'tilt' || effect === 'magnetic' || sweepVaries;
+  return { required, effect: effect || null, effectData: pe, sweepVaries, sweep };
+}
 
 // Detect whether the reference video actually changes across picked frames.
 let refVideoChanges = null;
@@ -593,14 +1047,78 @@ if (referenceMode === 'video') {
   }
 }
 
+// Clear stale artifacts from any previous run before generating fresh ones.
+await rm(join(outDir, 'frames'), { recursive: true, force: true });
+await rm(join(outDir, 'diffs'), { recursive: true, force: true });
+for (const staleFile of ['ref-0.png', 'build-0.png', 'comparison.png', 'live-probe.json']) {
+  await rm(join(outDir, staleFile), { force: true });
+}
 await mkdir(join(outDir, 'frames'), { recursive: true });
 await mkdir(join(outDir, 'diffs'), { recursive: true });
 
 // ─── STRICT TYPESCRIPT COMPILATION CHECK ───
-let compileCheck = { ran: false, passed: null, errorCount: 0, diagnostics: [], filesChecked: [] };
-if (serveDirPath && !values['skip-typecheck']) {
+const serveHasTsx = Boolean(serveDirPath && collectTsxFiles(serveDirPath).length > 0);
+let compileCheck = {
+  ran: false,
+  passed: null,
+  status: 'NOT_APPLICABLE',
+  skipped: false,
+  reason: 'No .tsx sources to check',
+  errorCount: 0,
+  diagnostics: [],
+  filesChecked: [],
+};
+if (serveDirPath && values['skip-typecheck']) {
+  const tsxFiles = collectTsxFiles(serveDirPath)
+    .map((f) => f.rel)
+    .sort();
+  if (tsxFiles.length > 0) {
+    compileCheck = {
+      ran: false,
+      passed: null,
+      status: 'SKIPPED',
+      skipped: true,
+      reason: 'Skipped via --skip-typecheck',
+      errorCount: 0,
+      diagnostics: [],
+      filesChecked: tsxFiles,
+    };
+  } else {
+    compileCheck = {
+      ran: false,
+      passed: null,
+      status: 'NOT_APPLICABLE',
+      skipped: false,
+      reason: 'No .tsx sources found in build directory',
+      errorCount: 0,
+      diagnostics: [],
+      filesChecked: [],
+    };
+  }
+} else if (serveDirPath) {
   compileCheck = await runTypeScriptCompileCheck(serveDirPath, outDir);
+} else {
+  compileCheck = {
+    ran: false,
+    passed: null,
+    status: 'UNVERIFIED',
+    skipped: false,
+    reason: 'No local --serve directory: TypeScript compilation not evaluated',
+    errorCount: 0,
+    diagnostics: [],
+    filesChecked: [],
+  };
 }
+
+let previewConsistency = {
+  status: serveDirPath ? 'NOT_APPLICABLE' : 'UNVERIFIED',
+  observed: false,
+  details: serveDirPath
+    ? 'Preview consistency not yet evaluated'
+    : 'Remote/live URL build: local preview bundle consistency unavailable',
+  reason: null,
+  error: null,
+};
 
 // ─── BROWSER HELPERS ───
 async function resolveTargetSelector(page, explicitSel, buildUrlHref) {
@@ -806,6 +1324,11 @@ async function runTabAudit(page, sel, vp, buildUrl, expectedList, { interactive,
   const foundLabelSet = new Set(foundLabels.map(norm).filter(Boolean));
   const missingExpectedLabels = expectedLabels.filter((lbl) => !foundLabelSet.has(norm(lbl)));
 
+  if (expectedLabels.length > 0 && missingExpectedLabels.length === expectedLabels.length) {
+    failures.push(
+      `tab labels completely mismatch reference: expected [${expectedLabels.join(', ')}], found [${foundLabels.join(', ')}]`,
+    );
+  }
   if (expectedList.length > 0 && foundTabs.length < expectedList.length) {
     failures.push(
       `expected at least ${expectedList.length} visible role="tab" control(s) from reference (${expectedList[0].source}), found ${foundTabs.length}`,
@@ -1154,69 +1677,463 @@ async function runSwitchAudit(page, sel) {
   };
 }
 
-async function runAccordionAudit(page, sel) {
-  const buttons = await page.evaluate((targetSel) => {
-    const root = document.querySelector(targetSel);
-    if (!root) return [];
-    const isRoot = root.matches('button[aria-expanded]');
-    const raw = isRoot ? [root] : [...root.querySelectorAll('button[aria-expanded]')];
-    const out = [];
-    for (let domIndex = 0; domIndex < raw.length && out.length < 2; domIndex += 1) {
-      const el = raw[domIndex];
+async function runAccordionAudit(page, sel, refAccordion = null) {
+  const meta = await page.evaluate((targetSel) => {
+    const isVisible = (el) => {
+      if (!(el instanceof Element)) return false;
       const st = getComputedStyle(el);
       const r = el.getBoundingClientRect();
-      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) <= 0.02 || r.width < 2 || r.height < 2) {
-        continue;
+      return (
+        st.display !== 'none' &&
+        st.visibility !== 'hidden' &&
+        Number(st.opacity) > 0.02 &&
+        r.width >= 2 &&
+        r.height >= 2
+      );
+    };
+    const isDecorativeSibling = (el) => {
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'svg' || tag === 'i') return true;
+      if (el.getAttribute('aria-hidden') === 'true' || el.getAttribute('role') === 'presentation') {
+        return true;
       }
+      if (tag === 'span' || tag === 'em') {
+        const txt = (el.textContent || '').trim();
+        if (!txt) return true;
+        if (
+          txt.length <= 3 &&
+          /^[\s\u25B2\u25BC\u25BE\u25B8\u25B4\u25B6\u25C0\u2190-\u21FF+\-−–—×✕✖▾▸▴◂●○]+$/.test(txt)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const resolvePanel = (el) => {
+      const cid = el.getAttribute('aria-controls');
+      if (cid) {
+        try {
+          const p = document.getElementById(cid);
+          if (p) return p;
+        } catch {}
+      }
+      if (el.tagName === 'SUMMARY' && el.parentElement?.tagName === 'DETAILS') {
+        return (
+          [...el.parentElement.children].find(
+            (c) => c !== el && c.tagName !== 'SUMMARY',
+          ) || el.parentElement
+        );
+      }
+      let sib = el.nextElementSibling;
+      while (sib) {
+        const tag = sib.tagName.toLowerCase();
+        if (tag === 'script' || tag === 'style' || isDecorativeSibling(sib)) {
+          sib = sib.nextElementSibling;
+          continue;
+        }
+        if (!sib.matches('button, summary, [aria-expanded]')) return sib;
+        sib = sib.nextElementSibling;
+      }
+      const parent = el.parentElement;
+      if (parent) {
+        for (const c of parent.querySelectorAll(
+          '[role="region"], [class*="panel"], [class*="content"], [class*="body"]',
+        )) {
+          if (c === el || el.contains(c) || c.contains(el)) continue;
+          return c;
+        }
+      }
+      return null;
+    };
+    const isDropdownTrigger = (el) => {
+      const ha = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+      if (ha === 'menu' || ha === 'listbox' || ha === 'true') return true;
+      const cid = el.getAttribute('aria-controls');
+      if (cid) {
+        try {
+          const t = document.getElementById(cid);
+          if (t && t.matches('[role="menu"], [role="listbox"]')) return true;
+        } catch {}
+      }
+      return false;
+    };
+    const root = document.querySelector(targetSel);
+    if (!root) return { triggers: [] };
+    let raw = [
+      ...root.querySelectorAll('button[aria-expanded], summary, [role="button"][aria-expanded]'),
+    ];
+    if (root.matches('button[aria-expanded], summary, [role="button"][aria-expanded]')) {
+      raw.unshift(root);
+    }
+    raw = [...new Set(raw)];
+    const triggers = [];
+    for (const el of raw) {
+      if (triggers.length >= 6) break;
+      if (!isVisible(el)) continue;
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-      out.push({
-        domIndex,
-        isRoot,
-        label: (el.getAttribute('aria-label') || el.innerText || el.textContent || '').trim() || `accordion#${domIndex + 1}`,
+      if ((el.getAttribute('role') || '').toLowerCase() === 'combobox') continue;
+      if (isDropdownTrigger(el)) continue;
+      const idx = triggers.length;
+      el.setAttribute('data-uui-vacc', String(idx));
+      const expanded =
+        el.getAttribute('aria-expanded') === 'true' ||
+        (el.tagName === 'SUMMARY' &&
+          el.parentElement?.tagName === 'DETAILS' &&
+          el.parentElement.hasAttribute('open'));
+      triggers.push({
+        index: idx,
+        label:
+          (el.getAttribute('aria-label') || el.innerText || el.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 80) || `accordion#${idx + 1}`,
+        expanded,
+        panelFound: Boolean(resolvePanel(el)),
       });
     }
-    return out;
+    return { triggers };
   }, sel);
 
-  if (buttons.length === 0) return null;
+  const expectedItems = Array.isArray(refAccordion?.items) ? refAccordion.items : [];
+  const expectedLabels = Array.isArray(refAccordion?.labels) ? refAccordion.labels : [];
+  const expectedCount = Math.max(expectedItems.length, expectedLabels.length);
+
+  if (meta.triggers.length === 0) {
+    if (refAccordion) {
+      return {
+        testedCount: 0,
+        keyboardTested: false,
+        keyboardPassed: null,
+        expectedFromReference: true,
+        referenceCompared: true,
+        expectedCount,
+        allowMultipleExpected: refAccordion.allowMultiple ?? null,
+        items: [],
+        failures: [
+          `reference has accordion with ${expectedCount || 'multiple'} trigger(s), but build exposes no visible accordion buttons (button[aria-expanded] or summary)`,
+        ],
+        passed: false,
+      };
+    }
+    return null;
+  }
+
+  const readStates = () =>
+    page.evaluate((targetSel) => {
+      const isDecorativeSibling = (el) => {
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'svg' || tag === 'i') return true;
+      if (el.getAttribute('aria-hidden') === 'true' || el.getAttribute('role') === 'presentation') {
+        return true;
+      }
+      if (tag === 'span' || tag === 'em') {
+        const txt = (el.textContent || '').trim();
+        if (!txt) return true;
+        if (
+          txt.length <= 3 &&
+          /^[\s\u25B2\u25BC\u25BE\u25B8\u25B4\u25B6\u25C0\u2190-\u21FF+\-−–—×✕✖▾▸▴◂●○]+$/.test(txt)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const resolvePanel = (el) => {
+        const cid = el.getAttribute('aria-controls');
+        if (cid) {
+          try {
+            const p = document.getElementById(cid);
+            if (p) return p;
+          } catch {}
+        }
+        if (el.tagName === 'SUMMARY' && el.parentElement?.tagName === 'DETAILS') {
+          return (
+            [...el.parentElement.children].find(
+              (c) => c !== el && c.tagName !== 'SUMMARY',
+            ) || el.parentElement
+          );
+        }
+        let sib = el.nextElementSibling;
+        while (sib) {
+          const tag = sib.tagName.toLowerCase();
+          if (tag === 'script' || tag === 'style' || isDecorativeSibling(sib)) {
+            sib = sib.nextElementSibling;
+            continue;
+          }
+          if (!sib.matches('button, summary, [aria-expanded]')) return sib;
+          sib = sib.nextElementSibling;
+        }
+        const parent = el.parentElement;
+        if (parent) {
+          for (const c of parent.querySelectorAll(
+            '[role="region"], [class*="panel"], [class*="content"], [class*="body"]',
+          )) {
+            if (c === el || el.contains(c) || c.contains(el)) continue;
+            return c;
+          }
+        }
+        return null;
+      };
+      const root = document.querySelector(targetSel);
+      if (!root) return [];
+      return [...root.querySelectorAll('[data-uui-vacc]')].map((el) => {
+        const idx = Number(el.getAttribute('data-uui-vacc'));
+        const expanded =
+          el.getAttribute('aria-expanded') === 'true' ||
+          (el.tagName === 'SUMMARY' &&
+            el.parentElement?.tagName === 'DETAILS' &&
+            el.parentElement.hasAttribute('open'));
+        const panel = resolvePanel(el);
+        let panelVisible = false;
+        if (panel && panel.hidden !== true) {
+          const st = getComputedStyle(panel);
+          const r = panel.getBoundingClientRect();
+          panelVisible =
+            st.display !== 'none' &&
+            st.visibility !== 'hidden' &&
+            Number(st.opacity) > 0.02 &&
+            r.width >= 2 &&
+            r.height >= 2;
+        }
+        return {
+          idx,
+          expanded,
+          panelVisible,
+          panelText: panel ? (panel.textContent || '').replace(/\s+/g, ' ').trim() : '',
+        };
+      });
+    }, sel);
 
   const failures = [];
-  for (const btn of buttons) {
-    const loc = btn.isRoot
-      ? page.locator(sel).first()
-      : page.locator(sel).first().locator('button[aria-expanded]').nth(btn.domIndex);
-    const before = await loc.getAttribute('aria-expanded');
+  const keyboardFailures = [];
+  const initialStates = await readStates();
+  const initialByIdx = new Map(initialStates.map((s) => [s.idx, s.expanded]));
+  const locatorFor = (idx) => page.locator(`[data-uui-vacc="${idx}"]`).first();
+
+  if (expectedCount > meta.triggers.length) {
+    failures.push(
+      `expected ${expectedCount} accordion trigger(s) from reference, found ${meta.triggers.length}`,
+    );
+  }
+
+  // 1. Toggle + keyboard test every visible trigger (up to 6).
+  for (const t of meta.triggers) {
+    const loc = locatorFor(t.index);
+    const beforeState = (await readStates()).find((s) => s.idx === t.index);
+    const before = beforeState?.expanded;
     try {
       await loc.click({ timeout: 2500 });
-      await sleep(140);
     } catch (err) {
-      failures.push(`clicking accordion button "${btn.label}" failed: ${String(err.message || err).split('\n')[0]}`);
+      failures.push(
+        `clicking accordion button "${t.label}" failed: ${String(err.message || err).split('\n')[0]}`,
+      );
       continue;
     }
-    const afterClick = await loc.getAttribute('aria-expanded');
-    if (afterClick === before) {
-      failures.push(`clicking accordion button "${btn.label}" did not toggle aria-expanded (stayed "${before}")`);
+    await sleep(130);
+    const afterState = (await readStates()).find((s) => s.idx === t.index);
+    if (!afterState || afterState.expanded === before) {
+      failures.push(
+        `clicking accordion button "${t.label}" did not toggle aria-expanded (stayed "${String(before)}")`,
+      );
       continue;
     }
+    let kbdOk = false;
     await loc.focus().catch(() => {});
-    await sleep(40);
+    await sleep(30);
     await page.keyboard.press('Enter');
-    await sleep(140);
-    let afterKey = await loc.getAttribute('aria-expanded');
-    if (afterKey === afterClick) {
+    await sleep(120);
+    let kState = (await readStates()).find((s) => s.idx === t.index);
+    if (kState && kState.expanded !== afterState.expanded) kbdOk = true;
+    if (!kbdOk) {
       await page.keyboard.press(' ');
-      await sleep(140);
-      afterKey = await loc.getAttribute('aria-expanded');
+      await sleep(120);
+      kState = (await readStates()).find((s) => s.idx === t.index);
+      if (kState && kState.expanded !== afterState.expanded) kbdOk = true;
     }
-    if (afterKey === afterClick) {
-      failures.push(`keyboard Enter/Space did not toggle accordion button "${btn.label}"`);
+    if (!kbdOk) {
+      const msg = `keyboard Enter/Space did not toggle accordion button "${t.label}"`;
+      failures.push(msg);
+      keyboardFailures.push(msg);
     }
   }
 
+  // 2. Reveal each panel's visible text and compare with reference answers.
+  const answers = new Map();
+  for (const t of meta.triggers) {
+    let st = (await readStates()).find((s) => s.idx === t.index);
+    if (!st?.expanded) {
+      await clickSelectorSafe(page, `[data-uui-vacc="${t.index}"]`);
+      await sleep(120);
+      st = (await readStates()).find((s) => s.idx === t.index);
+    }
+    answers.set(t.index, {
+      revealedText: st?.panelVisible ? st.panelText : '',
+      panelVisible: Boolean(st?.panelVisible),
+      expanded: Boolean(st?.expanded),
+    });
+  }
+
+  // 3. Two different questions must not show the exact same non-empty answer
+  //    unless the reference also had identical answers for them.
+  if (meta.triggers.length >= 2) {
+    for (let i = 0; i < meta.triggers.length; i += 1) {
+      for (let j = i + 1; j < meta.triggers.length; j += 1) {
+        if (
+          normalizeComparableText(meta.triggers[i].label) ===
+          normalizeComparableText(meta.triggers[j].label)
+        ) {
+          continue;
+        }
+        const a = normalizeComparableText(answers.get(meta.triggers[i].index)?.revealedText);
+        const b = normalizeComparableText(answers.get(meta.triggers[j].index)?.revealedText);
+        if (!a || a !== b) continue;
+        const refA = normalizeComparableText(expectedItems[i]?.content);
+        const refB = normalizeComparableText(expectedItems[j]?.content);
+        const referenceAlsoSame = Boolean(refA && refB && refA === refB);
+        if (!referenceAlsoSame) {
+          failures.push(
+            `accordion questions "${meta.triggers[i].label}" and "${meta.triggers[j].label}" both reveal identical answer text "${a.slice(0, 70)}" (shared/wrong panel content)`,
+          );
+        }
+      }
+    }
+  }
+
+  // 4. Reference answer comparison (per question index).
+  if (expectedItems.length > 0) {
+    for (let i = 0; i < meta.triggers.length; i += 1) {
+      const expected = expectedItems[i]?.content ?? expectedItems[i]?.answer ?? '';
+      if (!String(expected).trim()) continue;
+      const actual = answers.get(i)?.revealedText || '';
+      const label = meta.triggers[i].label;
+      if (!String(actual).trim()) {
+        failures.push(
+          `accordion question "${label}" revealed no visible panel content (expected reference answer "${String(expected).trim().slice(0, 70)}")`,
+        );
+        continue;
+      }
+      if (!textsMatch(actual, expected)) {
+        const otherIdx = expectedItems.findIndex(
+          (it, j) =>
+            j !== i &&
+            String(it?.content ?? it?.answer ?? '').trim() &&
+            textsMatch(actual, it.content ?? it.answer),
+        );
+        if (otherIdx >= 0) {
+          const otherLabel =
+            expectedLabels[otherIdx] || expectedItems[otherIdx]?.label || `#${otherIdx + 1}`;
+          failures.push(
+            `accordion question "${label}" revealed the answer for question "${otherLabel}" instead of its own reference answer`,
+          );
+        } else {
+          failures.push(
+            `accordion question "${label}" revealed text that does not match reference answer (got "${String(actual).slice(0, 70)}", expected "${String(expected).trim().slice(0, 70)}")`,
+          );
+        }
+      }
+    }
+  }
+
+  // 5. allowMultiple reference check.
+  let allowMultipleConfirmed = null;
+  let singleOpenConfirmed = null;
+  if (refAccordion?.allowMultiple === true && meta.triggers.length >= 2) {
+    for (const idx of [0, 1]) {
+      const st = (await readStates()).find((s) => s.idx === idx);
+      if (st?.expanded) {
+        await clickSelectorSafe(page, `[data-uui-vacc="${idx}"]`);
+        await sleep(110);
+      }
+    }
+    await clickSelectorSafe(page, '[data-uui-vacc="0"]');
+    await sleep(130);
+    const open0 = (await readStates()).find((s) => s.idx === 0)?.expanded === true;
+    await clickSelectorSafe(page, '[data-uui-vacc="1"]');
+    await sleep(130);
+    const statesAfter = await readStates();
+    const open0After = statesAfter.find((s) => s.idx === 0)?.expanded === true;
+    const open1After = statesAfter.find((s) => s.idx === 1)?.expanded === true;
+    allowMultipleConfirmed = open0 && open1After && open0After;
+    if (!open0) {
+      failures.push(
+        `could not open accordion trigger "${meta.triggers[0].label}" during multi-open check`,
+      );
+    } else if (!open1After) {
+      failures.push(
+        `could not open accordion trigger "${meta.triggers[1].label}" during multi-open check`,
+      );
+    } else if (!open0After) {
+      failures.push(
+        'accordion closed panel 1 when opening panel 2, but reference allowed multiple panels open simultaneously',
+      );
+    }
+  } else if (refAccordion?.allowMultiple === false && meta.triggers.length >= 2) {
+    for (const idx of [0, 1]) {
+      const st = (await readStates()).find((s) => s.idx === idx);
+      if (st?.expanded) {
+        await clickSelectorSafe(page, `[data-uui-vacc="${idx}"]`);
+        await sleep(110);
+      }
+    }
+    await clickSelectorSafe(page, '[data-uui-vacc="0"]');
+    await sleep(130);
+    const open0 = (await readStates()).find((s) => s.idx === 0)?.expanded === true;
+    await clickSelectorSafe(page, '[data-uui-vacc="1"]');
+    await sleep(130);
+    const statesAfter = await readStates();
+    const open0After = statesAfter.find((s) => s.idx === 0)?.expanded === true;
+    const open1After = statesAfter.find((s) => s.idx === 1)?.expanded === true;
+    singleOpenConfirmed = open0 && open1After && !open0After;
+    if (!open0) {
+      failures.push(
+        `could not open accordion trigger "${meta.triggers[0].label}" during single-open check`,
+      );
+    } else if (!open1After) {
+      failures.push(
+        `could not open accordion trigger "${meta.triggers[1].label}" during single-open check`,
+      );
+    } else if (open0After) {
+      failures.push(
+        'accordion kept panel 1 open when opening panel 2, but reference allowed only one panel open at a time',
+      );
+    }
+  }
+
+  // 6. Restore initial expanded states.
+  for (let pass = 0; pass < 3; pass += 1) {
+    const states = await readStates();
+    const mismatched = states.filter(
+      (s) => (initialByIdx.get(s.idx) ?? false) !== s.expanded,
+    );
+    if (mismatched.length === 0) break;
+    for (const m of mismatched) {
+      await clickSelectorSafe(page, `[data-uui-vacc="${m.idx}"]`);
+      await sleep(100);
+    }
+  }
+  const restoredStates = await readStates();
+  const restored = restoredStates.every(
+    (s) => (initialByIdx.get(s.idx) ?? false) === s.expanded,
+  );
+
   return {
-    testedCount: buttons.length,
-    keyboardTested: true,
-    keyboardPassed: failures.length === 0,
+    testedCount: meta.triggers.length,
+    expectedCount,
+    keyboardTested: meta.triggers.length > 0,
+    keyboardPassed: keyboardFailures.length === 0,
+    referenceCompared: Boolean(refAccordion),
+    expectedAllowMultiple: refAccordion?.allowMultiple ?? null,
+    allowMultipleConfirmed,
+    singleOpenConfirmed,
+    restored,
+    items: meta.triggers.map((t) => ({
+      index: t.index,
+      label: t.label,
+      expandedInitial: Boolean(initialByIdx.get(t.index)),
+      revealedText: answers.get(t.index)?.revealedText || '',
+      panelVisible: Boolean(answers.get(t.index)?.panelVisible),
+      expectedAnswer: expectedItems[t.index]?.content ?? expectedItems[t.index]?.answer ?? null,
+    })),
     passed: failures.length === 0,
     failures,
   };
@@ -1265,7 +2182,22 @@ async function runRangeAudit(page, sel) {
       after = await loc.inputValue();
     }
     if (after === before) {
-      failures.push(`keyboard ArrowRight/ArrowLeft did not change range input "${rng.label}" (stayed "${before}")`);
+      // Vertical range sliders respond to ArrowUp/ArrowDown instead of ArrowLeft/ArrowRight.
+      await loc.focus().catch(() => {});
+      await sleep(30);
+      await page.keyboard.press('ArrowUp');
+      await sleep(100);
+      after = await loc.inputValue();
+    }
+    if (after === before) {
+      await page.keyboard.press('ArrowDown');
+      await sleep(100);
+      after = await loc.inputValue();
+    }
+    if (after === before) {
+      failures.push(
+        `keyboard ArrowRight/ArrowLeft/ArrowUp/ArrowDown did not change range input "${rng.label}" (stayed "${before}")`,
+      );
     }
   }
 
@@ -1275,6 +2207,1379 @@ async function runRangeAudit(page, sel) {
     keyboardPassed: failures.length === 0,
     passed: failures.length === 0,
     failures,
+  };
+}
+
+async function runPointerAudit(page, sel, viewport, refPointer) {
+  if (!refPointer?.required) return null;
+  const clipInfo = await getTargetClipSafe(page, sel, viewport);
+  if (!clipInfo) {
+    return {
+      tested: false,
+      referenceEffect: refPointer.effect || null,
+      failures: ['could not locate target bounding box for pointer sweep audit'],
+      passed: false,
+    };
+  }
+  const { clip, box } = clipInfo;
+  const effect = refPointer.effect || null;
+  const pe = refPointer.effectData || {};
+  const clampX = (x) => Math.min(viewport.width - 2, Math.max(2, Math.round(x)));
+  const clampY = (y) => Math.min(viewport.height - 2, Math.max(2, Math.round(y)));
+  const outside = (() => {
+    if (box.x >= 18) return { x: clampX(box.x - 14), y: clampY(box.y + 6) };
+    if (box.x + box.width <= viewport.width - 18) {
+      return { x: clampX(box.x + box.width + 14), y: clampY(box.y + 6) };
+    }
+    if (box.y >= 18) return { x: clampX(box.x + 6), y: clampY(box.y - 14) };
+    if (box.y + box.height <= viewport.height - 18) {
+      return { x: clampX(box.x + 6), y: clampY(box.y + box.height + 14) };
+    }
+    return { x: 2, y: 2 };
+  })();
+
+  const readTransform = async () => {
+    const raw = await page.evaluate((s) => {
+      const el = document.querySelector(s);
+      return el ? getComputedStyle(el).transform || 'none' : 'none';
+    }, sel);
+    return { raw, ...parseTransformMetrics(raw) };
+  };
+  const moveSample = async (fx, fy) => {
+    const px = clampX(clip.x + clip.width * fx);
+    const py = clampY(clip.y + clip.height * fy);
+    await page.mouse.move(px, py, { steps: 5 });
+    await sleep(110);
+    return readTransform();
+  };
+
+  await page.mouse.move(outside.x, outside.y);
+  await sleep(150);
+  const rest = await readTransform();
+  const left = await moveSample(0.2, 0.5);
+  const right = await moveSample(0.8, 0.5);
+  const top = await moveSample(0.5, 0.2);
+  const bottom = await moveSample(0.5, 0.8);
+  await page.mouse.move(outside.x, outside.y);
+  await sleep(280);
+  const reset = await readTransform();
+
+  const failures = [];
+  const tiltDeltaX = right.rotateYDeg - left.rotateYDeg;
+  const tiltDeltaY = bottom.rotateXDeg - top.rotateXDeg;
+  const magnetDeltaX = right.tx - left.tx;
+  const magnetDeltaY = bottom.ty - top.ty;
+
+  if (left.raw === right.raw) {
+    failures.push(
+      `pointer transform is identical at x=20% and x=80% (transform="${left.raw}"); frozen/static pointer response`,
+    );
+  }
+  if (effect === 'tilt') {
+    if (Math.abs(tiltDeltaX) < 0.05 && Math.abs(tiltDeltaY) < 0.05 && left.raw !== right.raw) {
+      failures.push(
+        `pointer tilt produced no measurable rotation change across sweep points (rotateY Δ=${round(tiltDeltaX, 2)}deg, rotateX Δ=${round(tiltDeltaY, 2)}deg)`,
+      );
+    }
+  } else if (effect === 'magnetic') {
+    if (Math.abs(magnetDeltaX) < 0.05 && Math.abs(magnetDeltaY) < 0.05 && left.raw !== right.raw) {
+      failures.push(
+        `pointer magnetic effect produced no measurable translation change across sweep points (tx Δ=${round(magnetDeltaX, 2)}px, ty Δ=${round(magnetDeltaY, 2)}px)`,
+      );
+    }
+  }
+
+  const refDirXFromPair = (pair, key, field) => {
+    const p = pe[pair];
+    const l = p?.left?.[field];
+    const r = p?.right?.[field];
+    if (Number.isFinite(Number(l)) && Number.isFinite(Number(r))) {
+      return signOf(Number(r) - Number(l));
+    }
+    return signOf(Number(pe[key]) || 0);
+  };
+  const refDirYFromPair = (pair, key, field) => {
+    const p = pe[pair];
+    const t = p?.top?.[field];
+    const b = p?.bottom?.[field];
+    if (Number.isFinite(Number(t)) && Number.isFinite(Number(b))) {
+      return signOf(Number(b) - Number(t));
+    }
+    return signOf(Number(pe[key]) || 0);
+  };
+
+  if (effect === 'tilt') {
+    const refDirX = refDirXFromPair('horizontalPair', 'tiltDirX', 'rotateYDeg');
+    const refDirY = refDirYFromPair('verticalPair', 'tiltDirY', 'rotateXDeg');
+    if (refDirX !== 0) {
+      const buildSign = signOf(tiltDeltaX, 0.05);
+      if (buildSign === 0) {
+        failures.push(
+          `pointer tilt horizontal rotation did not change between 20% and 80% (expected sign ${refDirX}; rotateY Δ=${round(tiltDeltaX, 2)}deg)`,
+        );
+      } else if (buildSign !== refDirX) {
+        failures.push(
+          `pointer tilt direction mismatch: reference rotates horizontally with sign ${refDirX}, build rotateY Δ=${round(tiltDeltaX, 2)}deg (sign ${buildSign}, opposite direction)`,
+        );
+      }
+    }
+    if (refDirY !== 0) {
+      const buildSign = signOf(tiltDeltaY, 0.05);
+      if (buildSign === 0) {
+        failures.push(
+          `pointer tilt vertical rotation did not change between 20% and 80% (expected sign ${refDirY}; rotateX Δ=${round(tiltDeltaY, 2)}deg)`,
+        );
+      } else if (buildSign !== refDirY) {
+        failures.push(
+          `pointer tilt vertical direction mismatch: reference sign ${refDirY}, build rotateX Δ=${round(tiltDeltaY, 2)}deg (sign ${buildSign})`,
+        );
+      }
+    }
+  } else if (effect === 'magnetic') {
+    const refDirX = refDirXFromPair('horizontalPair', 'magnetDirX', 'tx');
+    const refDirY = refDirYFromPair('verticalPair', 'magnetDirY', 'ty');
+    if (refDirX !== 0) {
+      const buildSign = signOf(magnetDeltaX, 0.05);
+      if (buildSign === 0) {
+        failures.push(
+          `pointer magnetic translation did not change between 20% and 80% (expected tx sign ${refDirX}; tx Δ=${round(magnetDeltaX, 2)}px)`,
+        );
+      } else if (buildSign !== refDirX) {
+        failures.push(
+          `pointer magnetic direction mismatch: reference translates horizontally with sign ${refDirX}, build tx Δ=${round(magnetDeltaX, 2)}px (sign ${buildSign}, opposite direction)`,
+        );
+      }
+    }
+    if (refDirY !== 0) {
+      const buildSign = signOf(magnetDeltaY, 0.05);
+      if (buildSign === 0) {
+        failures.push(
+          `pointer magnetic vertical translation did not change between 20% and 80% (expected ty sign ${refDirY}; ty Δ=${round(magnetDeltaY, 2)}px)`,
+        );
+      } else if (buildSign !== refDirY) {
+        failures.push(
+          `pointer magnetic vertical direction mismatch: reference sign ${refDirY}, build ty Δ=${round(magnetDeltaY, 2)}px (sign ${buildSign})`,
+        );
+      }
+    }
+  }
+
+  const resetDx = reset.tx - rest.tx;
+  const resetDy = reset.ty - rest.ty;
+  const resetRotX = reset.rotateXDeg - rest.rotateXDeg;
+  const resetRotY = reset.rotateYDeg - rest.rotateYDeg;
+  const resetClean =
+    reset.raw === rest.raw ||
+    (Math.abs(resetDx) <= 1.5 &&
+      Math.abs(resetDy) <= 1.5 &&
+      Math.abs(resetRotX) <= 1.0 &&
+      Math.abs(resetRotY) <= 1.0);
+  if (!resetClean) {
+    failures.push(
+      `pointer effect did not reset after pointer moved outside the component (residual tx=${round(resetDx, 2)}px, ty=${round(resetDy, 2)}px, rotateX=${round(resetRotX, 2)}deg, rotateY=${round(resetRotY, 2)}deg)`,
+    );
+  }
+
+  return {
+    tested: true,
+    referenceEffect: effect,
+    sweepTransformVariesExpected: refPointer.sweepVaries === true,
+    samples: {
+      rest: { raw: rest.raw, tx: round(rest.tx, 2), ty: round(rest.ty, 2), rotateXDeg: round(rest.rotateXDeg, 2), rotateYDeg: round(rest.rotateYDeg, 2) },
+      left: { raw: left.raw, tx: round(left.tx, 2), ty: round(left.ty, 2), rotateXDeg: round(left.rotateXDeg, 2), rotateYDeg: round(left.rotateYDeg, 2) },
+      right: { raw: right.raw, tx: round(right.tx, 2), ty: round(right.ty, 2), rotateXDeg: round(right.rotateXDeg, 2), rotateYDeg: round(right.rotateYDeg, 2) },
+      top: { raw: top.raw, tx: round(top.tx, 2), ty: round(top.ty, 2), rotateXDeg: round(top.rotateXDeg, 2), rotateYDeg: round(top.rotateYDeg, 2) },
+      bottom: { raw: bottom.raw, tx: round(bottom.tx, 2), ty: round(bottom.ty, 2), rotateXDeg: round(bottom.rotateXDeg, 2), rotateYDeg: round(bottom.rotateYDeg, 2) },
+      reset: { raw: reset.raw, tx: round(reset.tx, 2), ty: round(reset.ty, 2), rotateXDeg: round(reset.rotateXDeg, 2), rotateYDeg: round(reset.rotateYDeg, 2) },
+    },
+    deltas: {
+      tiltDeltaX: round(tiltDeltaX, 2),
+      tiltDeltaY: round(tiltDeltaY, 2),
+      magnetDeltaX: round(magnetDeltaX, 2),
+      magnetDeltaY: round(magnetDeltaY, 2),
+    },
+    resetClean,
+    failures,
+    passed: failures.length === 0,
+  };
+}
+
+async function runStepperAudit(page, sel, refStepper = null) {
+  const info = await page.evaluate(
+    ({ targetSel }) => {
+      const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return (
+          st.display !== 'none' &&
+          st.visibility !== 'hidden' &&
+          Number(st.opacity) > 0.02 &&
+          r.width >= 2 &&
+          r.height >= 2
+        );
+      };
+      const root = document.querySelector(targetSel);
+      if (!root) {
+        return {
+          found: false,
+          outputCount: 0,
+          hasTablist: false,
+          tabCount: 0,
+          radioCount: 0,
+        };
+      }
+      const DEC = /^(?:[-−–—]\s*\d*\s*%?|decrease|decrement|minus|subtract|remove|lower)$/i;
+      const INC = /^(?:\+\s*\d*\s*%?|increase|increment|plus|add|raise)$/i;
+      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
+        (b) =>
+          isVisible(b) &&
+          !b.disabled &&
+          b.getAttribute('aria-disabled') !== 'true',
+      );
+      const matches = (b, re) => {
+        const aria = (b.getAttribute('aria-label') || '').trim();
+        const txt = (b.textContent || '').trim();
+        return re.test(aria) || re.test(txt);
+      };
+      const outputs = [...root.querySelectorAll('output')].filter(isVisible);
+      const nativeDisplays = [
+        ...root.querySelectorAll('input[type="number"], [role="spinbutton"]'),
+      ].filter(
+        (el) =>
+          isVisible(el) &&
+          !el.disabled &&
+          el.getAttribute('aria-disabled') !== 'true',
+      );
+      const allDisplays = [...outputs, ...nativeDisplays];
+      let inc = btns.find((b) => matches(b, INC));
+      let dec = btns.find((b) => matches(b, DEC));
+      let display = allDisplays[0] || null;
+      if (!display) {
+        const cands = [
+          ...root.querySelectorAll(
+            'span, strong, b, em, div, p, code, kbd, [data-value], [aria-live], svg text',
+          ),
+        ].filter((el) => !el.closest('button') && !el.closest('output') && el.children.length === 0);
+        for (const el of cands) {
+          if (!isVisible(el) && el.tagName.toLowerCase() !== 'text') continue;
+          const t = (el.textContent || '').trim();
+          if (/^-?\d+(?:\.\d+)?\s*(?:%|[a-zA-Z]{1,4})?$/.test(t)) {
+            display = el;
+            break;
+          }
+        }
+      }
+      let usesRoot = false;
+      if (!display && inc && dec && /\d/.test(root.textContent || '')) {
+        display = root;
+        usesRoot = true;
+      }
+      if (inc) inc.setAttribute('data-uui-vstep-inc', '1');
+      if (dec) dec.setAttribute('data-uui-vstep-dec', '1');
+      if (display && display !== root) display.setAttribute('data-uui-vstep-out', '1');
+      const readVal = (el) => {
+        if (!el) return '';
+        const tag = el.tagName ? el.tagName.toLowerCase() : '';
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+          return String(el.value ?? '').trim();
+        }
+        if (el.getAttribute('role') === 'spinbutton') {
+          const v = el.getAttribute('aria-valuenow') ?? el.value ?? el.textContent;
+          return String(v ?? '').trim();
+        }
+        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt) return txt;
+        return String(el.value ?? '').trim();
+      };
+      const hasTablist = Boolean(
+        root.matches('[role="tablist"]') || root.querySelector('[role="tablist"]'),
+      );
+      return {
+        found: Boolean(inc && dec && display),
+        incFound: Boolean(inc),
+        decFound: Boolean(dec),
+        displayFound: Boolean(display),
+        usesRoot,
+        outputCount: allDisplays.length,
+        hasTablist,
+        tabCount: root.querySelectorAll('[role="tab"]').length,
+        radioCount: root.querySelectorAll('[role="radio"], input[type="radio"]').length,
+        initialText: display ? readVal(display) : '',
+      };
+    },
+    { targetSel: sel },
+  );
+
+  if (!info.found) {
+    if (!refStepper) return null;
+    const refCount = refStepper.initialValue ?? refStepper.value ?? null;
+    let msg;
+    if (info.hasTablist || info.tabCount > 0) {
+      msg = `reference is a numeric stepper${refCount !== null ? ` (initial value ${refCount})` : ''}, but build emitted role="tablist"/role="tab" (${info.tabCount} tabs, ${info.outputCount} <output>) instead of increment/decrement controls + numeric display`;
+    } else if (info.radioCount > 0) {
+      msg = `reference is a numeric stepper, but build emitted radio controls instead of increment/decrement controls + numeric display`;
+    } else {
+      msg = `reference is a numeric stepper, but build exposes no increment/decrement buttons and no <output>/numeric display (outputs=${info.outputCount})`;
+    }
+    return {
+      tested: false,
+      referenceCompared: true,
+      outputCount: info.outputCount,
+      incrementFound: Boolean(info.incFound),
+      decrementFound: Boolean(info.decFound),
+      failures: [msg],
+      passed: false,
+    };
+  }
+
+  const readValue = () =>
+    page.evaluate(
+      ({ targetSel, usesRoot }) => {
+        const root = document.querySelector(targetSel);
+        if (!root) return { text: '', num: null };
+        let el = null;
+        if (usesRoot) el = root;
+        else
+          el =
+            document.querySelector('[data-uui-vstep-out="1"]') ||
+            root.querySelector('output') ||
+            root.querySelector('input[type="number"], [role="spinbutton"]');
+        let text = '';
+        if (el) {
+          const tag = el.tagName ? el.tagName.toLowerCase() : '';
+          if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+            text = String(el.value ?? '').trim();
+          }
+          if (!text) text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!text && (tag === 'output' || el.getAttribute('role') === 'spinbutton')) {
+            text = String(el.value ?? el.getAttribute('aria-valuenow') ?? '').trim();
+          }
+        }
+        if (!text) text = (root.innerText || root.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+        const match = /(-?\d+(?:\.\d+)?)/.exec(text);
+        return { text, num: match ? Number(match[1]) : null };
+      },
+      { targetSel: sel, usesRoot: info.usesRoot },
+    );
+
+  const failures = [];
+  const initial = await readValue();
+  if (initial.num === null) {
+    failures.push(`stepper has no numeric value displayed (text="${initial.text}")`);
+  }
+  const refInitialValue = refStepper?.initialValue;
+  if (
+    initial.num !== null &&
+    refInitialValue !== null &&
+    refInitialValue !== undefined &&
+    Number.isFinite(Number(refInitialValue)) &&
+    Math.abs(initial.num - Number(refInitialValue)) > 1e-9
+  ) {
+    failures.push(
+      `stepper initial value mismatch: reference ${refInitialValue}, build ${initial.num} (text="${initial.text}")`,
+    );
+  }
+  await clickSelectorSafe(page, '[data-uui-vstep-inc="1"]');
+  await sleep(150);
+  const afterInc = await readValue();
+  if (initial.num !== null) {
+    if (afterInc.num === null) {
+      failures.push('stepper increment removed/hid the numeric display');
+    } else if (!(afterInc.num > initial.num)) {
+      failures.push(
+        `clicking stepper increment did not increase displayed numeric value (before ${initial.num}, after ${afterInc.num})`,
+      );
+    }
+  }
+  await clickSelectorSafe(page, '[data-uui-vstep-dec="1"]');
+  await sleep(150);
+  const afterDec = await readValue();
+  if (afterInc.num !== null) {
+    if (afterDec.num === null) {
+      failures.push('stepper decrement removed/hid the numeric display');
+    } else if (!(afterDec.num < afterInc.num)) {
+      failures.push(
+        `clicking stepper decrement did not decrease displayed numeric value (before ${afterInc.num}, after ${afterDec.num})`,
+      );
+    }
+  }
+
+  return {
+    tested: true,
+    referenceCompared: Boolean(refStepper),
+    outputCount: info.outputCount,
+    incrementFound: info.incFound,
+    decrementFound: info.decFound,
+    initialValue: initial.num,
+    initialText: initial.text,
+    afterIncrementValue: afterInc.num,
+    afterIncrementText: afterInc.text,
+    afterDecrementValue: afterDec.num,
+    afterDecrementText: afterDec.text,
+    referenceInitialValue: refStepper?.initialValue ?? refStepper?.value ?? null,
+    failures,
+    passed: failures.length === 0,
+  };
+}
+
+async function runCheckboxAudit(page, sel, refCheckboxes = null) {
+  const info = await page.evaluate((targetSel) => {
+    const isVisible = (el) => {
+      if (!(el instanceof Element)) return false;
+      const st = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return (
+        st.display !== 'none' &&
+        st.visibility !== 'hidden' &&
+        Number(st.opacity) > 0.02 &&
+        r.width >= 2 &&
+        r.height >= 2
+      );
+    };
+    const root = document.querySelector(targetSel);
+    if (!root) return { items: [] };
+    let raw = [...root.querySelectorAll('input[type="checkbox"], [role="checkbox"]')];
+    if (root.matches('input[type="checkbox"], [role="checkbox"]')) raw.unshift(root);
+    raw = [...new Set(raw)];
+    const items = [];
+    for (const el of raw) {
+      let labelVisible = false;
+      try {
+        if (el.labels && [...el.labels].some(isVisible)) labelVisible = true;
+      } catch {}
+      if (!labelVisible && el.closest('label') && isVisible(el.closest('label'))) {
+        labelVisible = true;
+      }
+      if (!labelVisible && el.id) {
+        try {
+          const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (l && isVisible(l)) labelVisible = true;
+        } catch {}
+      }
+      const visible = isVisible(el) || labelVisible;
+      if (!visible) continue;
+      const idx = items.length;
+      el.setAttribute('data-uui-vcb', String(idx));
+      const isInput = el.tagName.toLowerCase() === 'input';
+      let inputLabelsLength = null;
+      let associatedLabel = null;
+      if (isInput) {
+        try {
+          inputLabelsLength = el.labels ? el.labels.length : 0;
+        } catch {
+          inputLabelsLength = 0;
+        }
+        if (el.labels && el.labels.length) associatedLabel = el.labels[0];
+      }
+      if (!associatedLabel) associatedLabel = el.closest('label') || null;
+      if (!associatedLabel && el.id) {
+        try {
+          associatedLabel = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        } catch {}
+      }
+      if (!associatedLabel && el.getAttribute('aria-labelledby')) {
+        try {
+          associatedLabel = document.getElementById(el.getAttribute('aria-labelledby'));
+        } catch {}
+      }
+      let nearbyLabel = null;
+      if (associatedLabel) {
+        associatedLabel.setAttribute('data-uui-vcb-label', String(idx));
+      } else {
+        const parent = el.parentElement;
+        if (parent) {
+          nearbyLabel = [...parent.querySelectorAll('label')].find((l) => !l.contains(el)) || null;
+          if (!nearbyLabel && parent.tagName.toLowerCase() === 'label') nearbyLabel = parent;
+        }
+        if (!nearbyLabel && el.previousElementSibling?.tagName === 'LABEL') nearbyLabel = el.previousElementSibling;
+        if (!nearbyLabel && el.nextElementSibling?.tagName === 'LABEL') nearbyLabel = el.nextElementSibling;
+        if (nearbyLabel) nearbyLabel.setAttribute('data-uui-vcb-nearby-label', String(idx));
+      }
+      const checked = isInput ? Boolean(el.checked) : el.getAttribute('aria-checked') === 'true';
+      const disabled =
+        Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+      items.push({
+        index: idx,
+        isInput,
+        id: el.id || null,
+        checked,
+        disabled,
+        inputLabelsLength,
+        hasAssociatedLabel: Boolean(associatedLabel),
+        hasNearbyLabel: Boolean(nearbyLabel),
+        labelText:
+          (associatedLabel
+            ? associatedLabel.textContent || ''
+            : nearbyLabel
+              ? nearbyLabel.textContent || ''
+              : el.getAttribute('aria-label') || el.textContent || ''
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 120),
+      });
+    }
+    return { items };
+  }, sel);
+
+  const refItems = Array.isArray(refCheckboxes?.items) ? refCheckboxes.items : [];
+  if (info.items.length === 0) {
+    if (refCheckboxes) {
+      const refCount = refCheckboxes.count ?? refItems.length ?? null;
+      return {
+        tested: false,
+        referenceCompared: true,
+        count: 0,
+        initialStates: [],
+        labelTested: false,
+        independentToggleTested: false,
+        labelFailures: [],
+        failures: [
+          `reference has ${refCount || 'multiple'} checkbox control(s), but build exposes 0 checkbox controls (input[type=checkbox] or role=checkbox)`,
+        ],
+        passed: false,
+      };
+    }
+    return null;
+  }
+
+  const failures = [];
+  const labelFailures = [];
+  const addLabelFailure = (msg) => {
+    failures.push(msg);
+    labelFailures.push(msg);
+  };
+  const readStates = () =>
+    page.evaluate((targetSel) => {
+      const root = document.querySelector(targetSel);
+      if (!root) return [];
+      let els = [...root.querySelectorAll('[data-uui-vcb]')];
+      if (root.matches('[data-uui-vcb]')) els.unshift(root);
+      return els.map((el) => ({
+        idx: Number(el.getAttribute('data-uui-vcb')),
+        checked:
+          el.tagName.toLowerCase() === 'input'
+            ? Boolean(el.checked)
+            : el.getAttribute('aria-checked') === 'true',
+      }));
+    }, sel);
+
+  const buildInitial = info.items.map((it) => it.checked);
+  if (refCheckboxes) {
+    const refCount =
+      refCheckboxes.count ?? (refItems.length > 0 ? refItems.length : null);
+    if (refCount != null && info.items.length !== refCount) {
+      failures.push(
+        `checkbox count mismatch: reference ${refCount}, build ${info.items.length}`,
+      );
+    }
+    if (refItems.length > 0 && refItems.length === buildInitial.length) {
+      const refInitial = refItems.map((it) => Boolean(it.checked));
+      if (refInitial.some((v, i) => v !== buildInitial[i])) {
+        failures.push(
+          `checkbox initial checked states mismatch: reference [${refInitial.join(', ')}], build [${buildInitial.join(', ')}]`,
+        );
+      }
+    }
+  }
+
+  // Label association: when reference had labels, clicking the label must toggle checked state.
+  const shouldTestLabels = Boolean(
+    (refCheckboxes && (refCheckboxes.hadLabels || refCheckboxes.labelTogglesInput !== null)) ||
+      info.items.some((it) => it.hasAssociatedLabel || it.hasNearbyLabel),
+  );
+  let labelTested = false;
+  let labelTogglesInput = null;
+  if (shouldTestLabels) {
+    let allLabelsWorked = true;
+    const maxItems = Math.min(info.items.length, 6);
+    for (let i = 0; i < maxItems; i += 1) {
+      const item = info.items[i];
+      // Disabled checkboxes keep being counted/initial-state checked, but cannot be toggled.
+      if (item.disabled) continue;
+      const labelTag = await page.evaluate((idx) => {
+        if (document.querySelector(`[data-uui-vcb-label="${idx}"]`)) {
+          return { sel: `[data-uui-vcb-label="${idx}"]`, associated: true };
+        }
+        if (document.querySelector(`[data-uui-vcb-nearby-label="${idx}"]`)) {
+          return { sel: `[data-uui-vcb-nearby-label="${idx}"]`, associated: false };
+        }
+        return null;
+      }, item.index);
+      if (!labelTag) {
+        if (refCheckboxes?.hadLabels) {
+          addLabelFailure(
+            `checkbox "${item.labelText || `#${item.index + 1}`}" has no associated or nearby <label> element (input.labels.length=${item.inputLabelsLength})`,
+          );
+          allLabelsWorked = false;
+        }
+        continue;
+      }
+      labelTested = true;
+      const beforeAll = await readStates();
+      const before = beforeAll.find((s) => s.idx === item.index)?.checked;
+      await clickSelectorSafe(page, labelTag.sel);
+      await sleep(150);
+      const afterAll = await readStates();
+      const after = afterAll.find((s) => s.idx === item.index)?.checked;
+      const changed = before !== after;
+      const othersChanged = afterAll
+        .filter((s) => s.idx !== item.index)
+        .filter((s) => s.checked !== beforeAll.find((b) => b.idx === s.idx)?.checked)
+        .map((s) => s.idx);
+      if (!changed) {
+        addLabelFailure(
+          `clicking <label> for checkbox "${item.labelText || `#${item.index + 1}`}" did not toggle checked state (input.labels.length=${item.inputLabelsLength}, associated=${labelTag.associated})`,
+        );
+        allLabelsWorked = false;
+      }
+      if (othersChanged.length > 0) {
+        addLabelFailure(
+          `clicking <label> for checkbox #${item.index} unexpectedly changed checkbox(es) [${othersChanged.join(', ')}]`,
+        );
+        allLabelsWorked = false;
+      }
+      if (changed) {
+        await clickSelectorSafe(page, labelTag.sel);
+        await sleep(120);
+      }
+    }
+    labelTogglesInput = labelTested ? allLabelsWorked : null;
+  }
+
+  // Independent toggling: toggling the first enabled checkbox must not alter any other checkbox.
+  let independentToggleTested = false;
+  let independentTogglePassed = null;
+  const firstEnabledItem = info.items.find((it) => !it.disabled) || null;
+  if (firstEnabledItem) {
+    const targetIdx = firstEnabledItem.index;
+    const before = await readStates();
+    await page.evaluate(
+      ({ targetSel, targetIdx }) => {
+        const root = document.querySelector(targetSel);
+        if (!root) return;
+        const sel = `[data-uui-vcb="${targetIdx}"]`;
+        const el = (root.matches(sel) ? root : null) || root.querySelector(sel);
+        if (!el) return;
+        if (typeof el.click === 'function') el.click();
+        else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      },
+      { targetSel: sel, targetIdx },
+    );
+    await sleep(150);
+    const after = await readStates();
+    independentToggleTested = true;
+    const before0 = before.find((s) => s.idx === targetIdx)?.checked;
+    const after0 = after.find((s) => s.idx === targetIdx)?.checked;
+    const othersChanged = after
+      .filter((s) => s.idx !== targetIdx)
+      .filter((s) => s.checked !== before.find((b) => b.idx === s.idx)?.checked)
+      .map((s) => s.idx);
+    if (after0 === before0) {
+      failures.push(
+        `toggling checkbox "${firstEnabledItem.labelText || `#${targetIdx + 1}`}" directly did not change checked state`,
+      );
+    }
+    if (othersChanged.length > 0) {
+      failures.push(
+        `toggling checkbox #${targetIdx} unexpectedly changed checkbox(es) [${othersChanged.join(', ')}] (non-independent group)`,
+      );
+    }
+    independentTogglePassed = after0 !== before0 && othersChanged.length === 0;
+    if (after0 !== before0) {
+      await page.evaluate(
+        ({ targetSel, targetIdx }) => {
+          const root = document.querySelector(targetSel);
+          if (!root) return;
+          const sel = `[data-uui-vcb="${targetIdx}"]`;
+          const el = (root.matches(sel) ? root : null) || root.querySelector(sel);
+          el?.click?.();
+        },
+        { targetSel: sel, targetIdx },
+      );
+      await sleep(120);
+    }
+  }
+
+  return {
+    tested: true,
+    referenceCompared: Boolean(refCheckboxes),
+    count: info.items.length,
+    expectedCount: refCheckboxes?.count ?? (refItems.length || null),
+    initialStates: buildInitial,
+    referenceInitialStates: refItems.length > 0 ? refItems.map((it) => Boolean(it.checked)) : null,
+    items: info.items.map((it, i) => ({
+      index: i,
+      label: it.labelText,
+      checkedInitial: buildInitial[i],
+      inputLabelsLength: it.inputLabelsLength,
+      hasAssociatedLabel: it.hasAssociatedLabel,
+      hasNearbyLabel: it.hasNearbyLabel,
+    })),
+    labelTested,
+    labelTogglesInput,
+    labelFailures,
+    independentToggleTested,
+    independentTogglePassed,
+    failures,
+    passed: failures.length === 0,
+  };
+}
+
+async function runRadioAudit(page, sel, refRadio = null) {
+  const info = await page.evaluate((targetSel) => {
+    const isVisible = (el) => {
+      if (!(el instanceof Element)) return false;
+      const st = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return (
+        st.display !== 'none' &&
+        st.visibility !== 'hidden' &&
+        Number(st.opacity) > 0.02 &&
+        r.width >= 2 &&
+        r.height >= 2
+      );
+    };
+    const root = document.querySelector(targetSel);
+    if (!root) {
+      return {
+        items: [],
+        hasRadiogroup: false,
+        inputCount: 0,
+        roleRadioCount: 0,
+        hasTablist: false,
+        tabCount: 0,
+        orientation: null,
+      };
+    }
+    const visibleish = (el) =>
+      isVisible(el) ||
+      Boolean(el.closest('label') && isVisible(el.closest('label'))) ||
+      Boolean(el.labels && [...el.labels].some(isVisible));
+    let raw = [...root.querySelectorAll('[role="radio"], input[type="radio"]')];
+    if (root.matches('[role="radio"], input[type="radio"]')) raw.unshift(root);
+    raw = [...new Set(raw)];
+    const items = [];
+    for (const el of raw) {
+      if (!visibleish(el)) continue;
+      const idx = items.length;
+      el.setAttribute('data-uui-vrad', String(idx));
+      const isInput = el.tagName.toLowerCase() === 'input';
+      let label = null;
+      try {
+        if (isInput && el.labels && el.labels.length) label = el.labels[0];
+      } catch {}
+      if (!label) label = el.closest('label') || null;
+      if (!label && el.id) {
+        try {
+          label = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        } catch {}
+      }
+      items.push({
+        index: idx,
+        isInput,
+        id: el.id || null,
+        name: el.getAttribute('name') || null,
+        checked: isInput ? Boolean(el.checked) : el.getAttribute('aria-checked') === 'true',
+        label:
+          (label ? label.textContent || '' : el.getAttribute('aria-label') || el.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 80) || `Option ${idx + 1}`,
+        disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+      });
+    }
+    const radiogroupEl = root.matches('[role="radiogroup"]')
+      ? root
+      : root.querySelector('[role="radiogroup"]') ||
+        raw[0]?.closest('[role="radiogroup"], fieldset, form') ||
+        null;
+    const tablist = root.matches('[role="tablist"]') ? root : root.querySelector('[role="tablist"]');
+    return {
+      items,
+      hasRadiogroup: Boolean(radiogroupEl),
+      inputCount: items.filter((it) => it.isInput).length,
+      roleRadioCount: items.filter((it) => !it.isInput).length,
+      hasTablist: Boolean(tablist),
+      tabCount: root.querySelectorAll('[role="tab"]').length,
+      orientation: radiogroupEl?.getAttribute('aria-orientation') || null,
+    };
+  }, sel);
+
+  if (info.items.length === 0) {
+    if (refRadio) {
+      const refCount = refRadio.count || refRadio.items?.length || null;
+      const msg =
+        info.hasTablist || info.tabCount > 0
+          ? `reference is a radiogroup (${refCount || 'multiple'} options), but build emitted role="tablist"/role="tab" (${info.tabCount} tabs) instead of role="radiogroup"/radio controls`
+          : `reference is a radiogroup (${refCount || 'multiple'} options), but build exposes 0 radio controls (input[type=radio] or role=radio)`;
+      return {
+        tested: false,
+        referenceCompared: true,
+        count: 0,
+        items: [],
+        failures: [msg],
+        passed: false,
+      };
+    }
+    return null;
+  }
+
+  const failures = [];
+  const initialCheckedIdx = info.items.findIndex((it) => it.checked);
+  if (refRadio) {
+    if (info.inputCount === 0 && info.roleRadioCount > 0 && !info.hasRadiogroup) {
+      failures.push('role="radio" controls are not wrapped in a role="radiogroup" container');
+    }
+    const refCount = refRadio.count || (refRadio.items?.length || null);
+    if (refCount != null && info.items.length !== refCount) {
+      failures.push(
+        `radiogroup option count mismatch: reference ${refCount}, build ${info.items.length}`,
+      );
+    }
+    const checkedIdxs = info.items.filter((it) => it.checked).map((it) => it.index);
+    if (refRadio.initialIndex >= 0) {
+      if (checkedIdxs.length === 0) {
+        failures.push(
+          `radiogroup has no initially checked radio (reference option #${refRadio.initialIndex + 1} is checked)`,
+        );
+      } else if (checkedIdxs.length > 1) {
+        failures.push(
+          `radiogroup has ${checkedIdxs.length} radios checked simultaneously at rest`,
+        );
+      } else if (checkedIdxs[0] !== refRadio.initialIndex) {
+        failures.push(
+          `radiogroup initial checked option mismatch: reference #${refRadio.initialIndex + 1}${refRadio.items?.[refRadio.initialIndex]?.label ? ` (${refRadio.items[refRadio.initialIndex].label})` : ''}, build #${checkedIdxs[0] + 1}${info.items[checkedIdxs[0]]?.label ? ` (${info.items[checkedIdxs[0]].label})` : ''}`,
+        );
+      }
+    } else if (checkedIdxs.length > 1) {
+      failures.push(
+        `radiogroup has ${checkedIdxs.length} radios checked simultaneously at rest`,
+      );
+    }
+  } else if (info.items.filter((it) => it.checked).length > 1) {
+    failures.push('radiogroup has multiple radios checked simultaneously at rest');
+  }
+
+  const readStates = () =>
+    page.evaluate((targetSel) => {
+      const root = document.querySelector(targetSel);
+      if (!root) return { states: [], focusedIdx: -1 };
+      let els = [...root.querySelectorAll('[data-uui-vrad]')];
+      if (root.matches('[data-uui-vrad]')) els.unshift(root);
+      const states = els.map((el) => ({
+        idx: Number(el.getAttribute('data-uui-vrad')),
+        checked:
+          el.tagName.toLowerCase() === 'input'
+            ? Boolean(el.checked)
+            : el.getAttribute('aria-checked') === 'true',
+      }));
+      const active = document.activeElement;
+      let focusedIdx = -1;
+      if (active) {
+        for (const el of els) {
+          if (el === active || el.contains(active)) {
+            focusedIdx = Number(el.getAttribute('data-uui-vrad'));
+            break;
+          }
+        }
+      }
+      return { states, focusedIdx };
+    }, sel);
+
+  const clickRadio = async (idx) => {
+    await clickSelectorSafe(page, `[data-uui-vrad="${idx}"]`);
+    await sleep(150);
+  };
+
+  let clickedIndex = null;
+  let selectedAfterClick = null;
+  let selectionExclusive = null;
+  if (info.items.length >= 2) {
+    const enabled = info.items.filter((it) => !it.disabled);
+    const target =
+      enabled.find((it) => !it.checked) ||
+      enabled.find((it) => it.index !== initialCheckedIdx) ||
+      enabled[0] ||
+      info.items[0];
+    clickedIndex = target.index;
+    await clickRadio(clickedIndex);
+    const after = await readStates();
+    const checkedAfter = after.states.filter((s) => s.checked).map((s) => s.idx);
+    selectionExclusive = checkedAfter.length === 1;
+    selectedAfterClick = checkedAfter.length > 0 ? checkedAfter[0] : -1;
+    if (!selectionExclusive) {
+      failures.push(
+        `clicking radio option "${target.label}" left ${checkedAfter.length} radios checked simultaneously (expected exclusive selection of 1: [${checkedAfter.join(', ')}])`,
+      );
+    } else if (checkedAfter[0] !== clickedIndex) {
+      failures.push(
+        `clicking radio option "${target.label}" did not select it (selected index ${checkedAfter[0]}, expected ${clickedIndex})`,
+      );
+    }
+    if (initialCheckedIdx >= 0 && initialCheckedIdx !== clickedIndex) {
+      await clickRadio(initialCheckedIdx);
+    }
+  }
+
+  let keyboardTested = false;
+  let keyboardPassed = null;
+  let keyboardMethod = null;
+  let keyboardTargetLabel = null;
+  if (info.items.length >= 2) {
+    keyboardTested = true;
+    const cur = await readStates();
+    let currentIdx = cur.states.find((s) => s.checked)?.idx;
+    if (currentIdx === undefined || currentIdx < 0) currentIdx = initialCheckedIdx >= 0 ? initialCheckedIdx : 0;
+    await page
+      .locator(`[data-uui-vrad="${currentIdx}"]`)
+      .first()
+      .focus()
+      .catch(() => {});
+    await sleep(50);
+    let postFocus = await readStates();
+    if (postFocus.focusedIdx !== currentIdx) {
+      await page.evaluate((idx) => {
+        document.querySelector(`[data-uui-vrad="${idx}"]`)?.focus?.();
+      }, currentIdx);
+      await sleep(40);
+      postFocus = await readStates();
+    }
+    if (postFocus.focusedIdx !== currentIdx) {
+      keyboardPassed = false;
+      failures.push(
+        `keyboard focus failed: radio option "${info.items[currentIdx]?.label || currentIdx + 1}" is not keyboard-focusable`,
+      );
+    } else {
+      const pattern = String(refRadio?.keyboardPattern || '').toLowerCase();
+      const keys = pattern.includes('horizontal')
+        ? ['ArrowRight', 'ArrowDown', 'ArrowLeft']
+        : pattern.includes('vertical')
+          ? ['ArrowDown', 'ArrowRight', 'ArrowUp']
+          : ['ArrowRight', 'ArrowDown', 'ArrowLeft'];
+      let passed = false;
+      for (const key of keys) {
+        await page.evaluate(
+          ({ idx }) => {
+            document.querySelector(`[data-uui-vrad="${idx}"]`)?.focus?.();
+          },
+          { idx: currentIdx },
+        );
+        await sleep(40);
+        await page.keyboard.press(key);
+        await sleep(140);
+        const afterKey = await readStates();
+        const checkedNow = afterKey.states.filter((s) => s.checked);
+        const selectedIdx = checkedNow.length === 1 ? checkedNow[0].idx : -1;
+        const movedSelection = selectedIdx >= 0 && selectedIdx !== currentIdx;
+        const movedFocus = afterKey.focusedIdx >= 0 && afterKey.focusedIdx !== currentIdx;
+        if (movedSelection && checkedNow.length === 1) {
+          passed = true;
+          keyboardMethod = `${key}-select`;
+          keyboardTargetLabel = info.items[selectedIdx]?.label || `#${selectedIdx + 1}`;
+          break;
+        }
+        if (movedFocus && checkedNow.length <= 1) {
+          await page.keyboard.press(' ');
+          await sleep(120);
+          let afterAct = await readStates();
+          let checkedAct = afterAct.states.filter((s) => s.checked);
+          if (checkedAct.length === 1 && checkedAct[0].idx === afterKey.focusedIdx) {
+            passed = true;
+            keyboardMethod = `${key}+Space`;
+            keyboardTargetLabel =
+              info.items[afterKey.focusedIdx]?.label || `#${afterKey.focusedIdx + 1}`;
+            break;
+          }
+          await page.keyboard.press('Enter');
+          await sleep(120);
+          afterAct = await readStates();
+          checkedAct = afterAct.states.filter((s) => s.checked);
+          if (checkedAct.length === 1 && checkedAct[0].idx === afterKey.focusedIdx) {
+            passed = true;
+            keyboardMethod = `${key}+Enter`;
+            keyboardTargetLabel =
+              info.items[afterKey.focusedIdx]?.label || `#${afterKey.focusedIdx + 1}`;
+            break;
+          }
+        }
+      }
+      keyboardPassed = passed;
+      if (!keyboardPassed) {
+        failures.push(
+          `radio keyboard ArrowRight/ArrowDown navigation did not move selection/focus from option "${info.items[currentIdx]?.label || currentIdx + 1}"`,
+        );
+      }
+    }
+    const finalState = await readStates();
+    const finalChecked = finalState.states.find((s) => s.checked)?.idx;
+    if (initialCheckedIdx >= 0 && finalChecked !== initialCheckedIdx) {
+      await clickRadio(initialCheckedIdx);
+    }
+  }
+
+  return {
+    tested: true,
+    referenceCompared: Boolean(refRadio),
+    count: info.items.length,
+    expectedCount: refRadio?.count ?? (refRadio?.items?.length || null),
+    items: info.items.map((it) => ({
+      index: it.index,
+      label: it.label,
+      checkedInitial: it.checked,
+      isInput: it.isInput,
+      name: it.name,
+    })),
+    hasRadiogroup: info.hasRadiogroup,
+    initialCheckedIndex: initialCheckedIdx,
+    referenceInitialIndex: refRadio?.initialIndex ?? null,
+    clickedIndex,
+    selectedAfterClick,
+    selectionExclusive,
+    keyboardTested,
+    keyboardPassed,
+    keyboardMethod,
+    keyboardTargetLabel,
+    failures,
+    passed: failures.length === 0,
+  };
+}
+
+async function runDropdownAudit(page, sel, refDropdown = null) {
+  const meta = await page.evaluate((targetSel) => {
+    const isVisible = (el) => {
+      if (!(el instanceof Element)) return false;
+      const st = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return (
+        st.display !== 'none' &&
+        st.visibility !== 'hidden' &&
+        Number(st.opacity) > 0.02 &&
+        r.width >= 2 &&
+        r.height >= 2
+      );
+    };
+    const root = document.querySelector(targetSel);
+    if (!root) return { found: false };
+    const resolveMenu = (trigger) => {
+      const cid = trigger.getAttribute('aria-controls');
+      if (cid) {
+        try {
+          const m = document.getElementById(cid);
+          if (m) return m;
+        } catch {}
+      }
+      if (
+        trigger.nextElementSibling &&
+        trigger.nextElementSibling.matches('[role="menu"], [role="listbox"]')
+      ) {
+        return trigger.nextElementSibling;
+      }
+      if (trigger.parentElement) {
+        const m = trigger.parentElement.querySelector('[role="menu"], [role="listbox"]');
+        if (m) return m;
+      }
+      return null;
+    };
+    let triggers = [
+      ...root.querySelectorAll('[aria-haspopup], [aria-controls], [aria-expanded], [role="button"]'),
+    ];
+    if (root.matches('[aria-haspopup], [aria-controls], [aria-expanded], [role="button"]')) {
+      triggers.unshift(root);
+    }
+    triggers = [...new Set(triggers)];
+    let chosen = null;
+    let menu = null;
+    for (const el of triggers) {
+      if (!isVisible(el)) continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      const ha = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+      const hasPopup = ha === 'menu' || ha === 'listbox' || ha === 'true';
+      const candMenu = resolveMenu(el);
+      const cid = el.getAttribute('aria-controls');
+      let controlsMenu = false;
+      if (cid) {
+        try {
+          const t = document.getElementById(cid);
+          controlsMenu = Boolean(t && t.matches('[role="menu"], [role="listbox"]'));
+        } catch {}
+      }
+      if (
+        hasPopup ||
+        controlsMenu ||
+        (candMenu && el.hasAttribute('aria-expanded') && candMenu.matches('[role="menu"], [role="listbox"]'))
+      ) {
+        chosen = el;
+        menu = candMenu || (hasPopup ? root.querySelector('[role="menu"], [role="listbox"]') : null);
+        break;
+      }
+    }
+    if (!chosen) return { found: false };
+    chosen.setAttribute('data-uui-vdd-trigger', '1');
+    if (menu) {
+      menu.setAttribute('data-uui-vdd-menu', '1');
+      const itemEls = [
+        ...menu.querySelectorAll(
+          '[role="menuitem"], [role="option"], [role="menuitemcheckbox"], [role="menuitemradio"], button, a[href]',
+        ),
+      ].filter((el, i, arr) => arr.indexOf(el) === i);
+      itemEls.forEach((el, i) => el.setAttribute('data-uui-vdd-item', String(i)));
+    }
+    const itemEls = menu ? [...menu.querySelectorAll('[data-uui-vdd-item]')] : [];
+    return {
+      found: true,
+      triggerLabel:
+        (chosen.getAttribute('aria-label') || chosen.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 80) || 'menu',
+      hasPopupAttr: chosen.hasAttribute('aria-haspopup'),
+      hasExpandedAttr: chosen.hasAttribute('aria-expanded'),
+      initialExpandedAttr: chosen.getAttribute('aria-expanded'),
+      menuFound: Boolean(menu),
+      itemCount: itemEls.length,
+      hasTablist: Boolean(root.matches('[role="tablist"]') || root.querySelector('[role="tablist"]')),
+      tabCount: root.querySelectorAll('[role="tab"]').length,
+    };
+  }, sel);
+
+  if (!meta.found) {
+    if (refDropdown) {
+      const refItems = refDropdown.itemCount || (refDropdown.items?.length || 0);
+      const msg =
+        meta.hasTablist || meta.tabCount > 0
+          ? `reference is a dropdown menu ("${refDropdown.triggerLabel || 'Menu'}", ${refItems} items), but build emitted role="tablist"/role="tab" (${meta.tabCount} tabs) instead of a dropdown trigger + menu`
+          : `reference is a dropdown menu ("${refDropdown.triggerLabel || 'Menu'}", ${refItems} items), but build exposes no dropdown trigger/menu (aria-haspopup / role="menu" / role="listbox")`;
+      return {
+        tested: false,
+        referenceCompared: true,
+        triggerLabel: null,
+        failures: [msg],
+        passed: false,
+      };
+    }
+    return null;
+  }
+
+  const readState = () =>
+    page.evaluate((targetSel) => {
+      const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return (
+          st.display !== 'none' &&
+          st.visibility !== 'hidden' &&
+          Number(st.opacity) > 0.02 &&
+          r.width >= 1 &&
+          r.height >= 1
+        );
+      };
+      const trigger = document.querySelector('[data-uui-vdd-trigger="1"]');
+      if (!trigger) return { exists: false };
+      let menu = document.querySelector('[data-uui-vdd-menu="1"]');
+      if (!menu) {
+        const cid = trigger.getAttribute('aria-controls');
+        if (cid) {
+          try {
+            menu = document.getElementById(cid);
+          } catch {}
+        }
+      }
+      if (!menu && trigger.parentElement) {
+        menu = trigger.parentElement.querySelector('[role="menu"], [role="listbox"]');
+      }
+      const expandedAttr = trigger.getAttribute('aria-expanded');
+      let menuVisible = false;
+      if (menu) {
+        const st = getComputedStyle(menu);
+        const r = menu.getBoundingClientRect();
+        menuVisible =
+          !menu.hidden &&
+          st.display !== 'none' &&
+          st.visibility !== 'hidden' &&
+          Number(st.opacity) > 0.02 &&
+          r.width >= 1 &&
+          r.height >= 1;
+      }
+      const itemEls = menu
+        ? [
+            ...new Set([
+              ...menu.querySelectorAll('[data-uui-vdd-item]'),
+              ...menu.querySelectorAll(
+                '[role="menuitem"], [role="option"], button, a[href]',
+              ),
+            ]),
+          ]
+        : [];
+      const active = document.activeElement;
+      let focusedItemIdx = -1;
+      if (menu && active && menu.contains(active)) {
+        const tagged = [...menu.querySelectorAll('[data-uui-vdd-item]')];
+        focusedItemIdx = tagged.findIndex((el) => el === active || el.contains(active));
+      }
+      return {
+        exists: true,
+        hasExpandedAttr: trigger.hasAttribute('aria-expanded'),
+        expandedAttr,
+        expandedBool: expandedAttr === 'true',
+        menuVisible,
+        visibleItems: itemEls.filter(isVisible).length,
+        visibleItemLabels: itemEls
+          .filter(isVisible)
+          .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+          .filter(Boolean),
+        itemCount: itemEls.length,
+        focusedItemIdx,
+      };
+    }, sel);
+
+  const failures = [];
+  const before = await readState();
+  await clickSelectorSafe(page, '[data-uui-vdd-trigger="1"]');
+  await sleep(170);
+  const after = await readState();
+
+  if (!before.hasExpandedAttr || !after.hasExpandedAttr) {
+    failures.push(
+      `dropdown trigger is missing aria-expanded attribute (before=${before.expandedAttr}, after=${after.expandedAttr})`,
+    );
+  } else if (before.expandedAttr === after.expandedAttr) {
+    failures.push(
+      `clicking dropdown trigger did not toggle aria-expanded (stayed "${before.expandedAttr}")`,
+    );
+  }
+  if (before.menuVisible === after.menuVisible) {
+    failures.push(
+      `clicking dropdown trigger did not toggle menu visibility (stayed ${before.menuVisible ? 'visible' : 'hidden'})`,
+    );
+  }
+
+  const isOpenState = (st) => st.expandedBool || st.menuVisible;
+  let openState = null;
+  let closedState = null;
+  if (isOpenState(after) && !isOpenState(before)) {
+    openState = after;
+    closedState = before;
+  } else if (isOpenState(before) && !isOpenState(after)) {
+    openState = before;
+    closedState = after;
+  } else if (isOpenState(after)) {
+    openState = after;
+    closedState = null;
+  } else if (isOpenState(before)) {
+    openState = before;
+    closedState = after;
+  } else {
+    openState = after;
+    closedState = before;
+  }
+
+  if (!openState.menuVisible) {
+    failures.push(
+      `dropdown menu is not visible when open (aria-expanded="${openState.expandedAttr}", menuVisible=false)`,
+    );
+  } else if (openState.visibleItems < 1) {
+    failures.push(
+      `dropdown menu opened but no menu items are visible (visibleItems=0, itemCount=${openState.itemCount})`,
+    );
+  }
+  if (refDropdown && refDropdown.itemCount > 0) {
+    if (openState.itemCount < refDropdown.itemCount) {
+      failures.push(
+        `dropdown item count mismatch: reference ${refDropdown.itemCount}, build open menu has ${openState.itemCount}`,
+      );
+    }
+    const norm = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const refLabels = (Array.isArray(refDropdown.items) ? refDropdown.items : [])
+      .map((it) => (typeof it === 'string' ? it : it?.label ?? it?.text ?? ''))
+      .map((s) => String(s).trim())
+      .filter(Boolean);
+    if (refLabels.length > 0) {
+      const actualLabels = Array.isArray(openState.visibleItemLabels)
+        ? openState.visibleItemLabels
+        : [];
+      const actualNorm = actualLabels.map(norm);
+      const missingLabels = refLabels.filter((lbl) => {
+        const n = norm(lbl);
+        return !actualNorm.some((a) => a === n || a.includes(n) || n.includes(a));
+      });
+      if (missingLabels.length > 0) {
+        failures.push(
+          `dropdown visible item labels mismatch reference: missing [${missingLabels.join(', ')}], found [${actualLabels.join(', ')}]`,
+        );
+      }
+    }
+  }
+  if (closedState && (closedState.menuVisible || closedState.visibleItems > 0)) {
+    failures.push(
+      `dropdown menu remains visible while closed (menuVisible=${closedState.menuVisible}, visibleItems=${closedState.visibleItems})`,
+    );
+  }
+
+  let keyboardTested = false;
+  let keyboardPassed = null;
+  let keyboardMethod = null;
+  let cur = await readState();
+  if (!(cur.expandedBool && cur.menuVisible)) {
+    await clickSelectorSafe(page, '[data-uui-vdd-trigger="1"]');
+    await sleep(150);
+    cur = await readState();
+  }
+  keyboardTested = true;
+  await page.locator('[data-uui-vdd-trigger="1"]').first().focus().catch(() => {});
+  await sleep(40);
+  await page.keyboard.press('Escape');
+  await sleep(150);
+  const afterEsc = await readState();
+  const escapeClosed = !afterEsc.expandedBool && !afterEsc.menuVisible;
+  if (escapeClosed) {
+    keyboardPassed = true;
+    keyboardMethod = 'escape';
+  } else {
+    await page.locator('[data-uui-vdd-trigger="1"]').first().focus().catch(() => {});
+    await sleep(30);
+    await page.keyboard.press('ArrowDown');
+    await sleep(150);
+    const afterArrow = await readState();
+    if (afterArrow.focusedItemIdx >= 0) {
+      keyboardPassed = true;
+      keyboardMethod = 'arrowdown';
+    } else if (!cur.menuVisible && afterArrow.menuVisible) {
+      keyboardPassed = true;
+      keyboardMethod = 'arrowdown-open';
+    } else {
+      keyboardPassed = false;
+      failures.push(
+        'dropdown keyboard Escape did not close the open menu and ArrowDown did not navigate menu items',
+      );
+    }
+  }
+
+  // Restore initial open/closed state.
+  const initialOpen = isOpenState(before);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const st = await readState();
+    if (isOpenState(st) === initialOpen) break;
+    await clickSelectorSafe(page, '[data-uui-vdd-trigger="1"]');
+    await sleep(120);
+  }
+
+  return {
+    tested: true,
+    referenceCompared: Boolean(refDropdown),
+    triggerLabel: meta.triggerLabel,
+    menuFound: meta.menuFound,
+    itemCount: meta.itemCount,
+    openVisibleItems: openState.visibleItems,
+    toggledAriaExpanded: before.expandedAttr !== after.expandedAttr,
+    toggledMenuVisibility: before.menuVisible !== after.menuVisible,
+    keyboardTested,
+    keyboardPassed,
+    keyboardMethod,
+    failures,
+    passed: failures.length === 0,
   };
 }
 
@@ -1311,6 +3616,11 @@ let tabAudit = null;
 let switchAudit = null;
 let accordionAudit = null;
 let rangeAudit = null;
+let pointerAudit = null;
+let stepperAudit = null;
+let checkboxAudit = null;
+let radioAudit = null;
+let dropdownAudit = null;
 
 const pushUnique = (arr, item) => {
   if (!arr.includes(item)) arr.push(item);
@@ -1350,6 +3660,7 @@ const attachListeners = (targetPage, originUrl, { ignoreAbortedNonGet = false } 
 
 try {
   if (serveDirPath) {
+    previewConsistency = await checkPreviewConsistency(serveDirPath);
     tempServer = await serveDirectory(serveDirPath, values.entry.trim(), { autoBundleReact: true });
     const servedUrl = new URL(tempServer.url);
     if (!servedUrl.searchParams.has('bare')) {
@@ -1358,6 +3669,17 @@ try {
     buildUrl = parseHttpUrl(servedUrl.href, 'Build URL');
   }
   isRemoteBuild = !(isPrivateHost(buildUrl.hostname) || buildUrl.hostname === '::1');
+  if (!serveDirPath) {
+    previewConsistency = {
+      status: isRemoteBuild ? 'UNVERIFIED' : 'NOT_APPLICABLE',
+      observed: false,
+      details: isRemoteBuild
+        ? 'Remote build: local preview bundle consistency unavailable'
+        : 'No --serve directory: local preview bundle consistency not evaluated',
+      reason: null,
+      error: null,
+    };
+  }
 
   browser = await launchBrowser();
   const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
@@ -1620,8 +3942,12 @@ try {
 
     if (!isRemoteBuild) {
       switchAudit = await runSwitchAudit(livePage, selectorUsed);
-      accordionAudit = await runAccordionAudit(livePage, selectorUsed);
+      accordionAudit = await runAccordionAudit(livePage, selectorUsed, getRefAccordion());
       rangeAudit = await runRangeAudit(livePage, selectorUsed);
+      checkboxAudit = await runCheckboxAudit(livePage, selectorUsed, getRefCheckboxes());
+      radioAudit = await runRadioAudit(livePage, selectorUsed, getRefRadio());
+      stepperAudit = await runStepperAudit(livePage, selectorUsed, getRefStepper());
+      dropdownAudit = await runDropdownAudit(livePage, selectorUsed, getRefDropdown());
 
       const liveHasRenderAt = await livePage.evaluate(() => typeof window.renderAt === 'function');
       const clipInfo = await getTargetClipSafe(livePage, selectorUsed, viewport);
@@ -1730,6 +4056,13 @@ try {
           await livePage.evaluate(() => window.resumeLoop?.()).catch(() => {});
         }
       }
+
+      pointerAudit = await runPointerAudit(
+        livePage,
+        selectorUsed,
+        viewport,
+        getRefPointerRequirement(),
+      );
     }
 
     await livePage.close();
@@ -1818,8 +4151,20 @@ try {
     if (switchAudit) controlsDetected.push('switch');
     if (accordionAudit) controlsDetected.push('accordion');
     if (rangeAudit) controlsDetected.push('range');
+    if (checkboxAudit) controlsDetected.push('checkbox');
+    if (radioAudit) controlsDetected.push('radio');
+    if (stepperAudit) controlsDetected.push('stepper');
+    if (dropdownAudit) controlsDetected.push('dropdown');
+    if (pointerAudit) controlsDetected.push('pointer');
 
-    const kbdAudits = [tabAudit, switchAudit, accordionAudit, rangeAudit].filter((a) => a && a.keyboardTested);
+    const kbdAudits = [
+      tabAudit,
+      switchAudit,
+      accordionAudit,
+      rangeAudit,
+      radioAudit,
+      dropdownAudit,
+    ].filter((a) => a && a.keyboardTested);
     const keyboardTested = kbdAudits.length > 0;
     const keyboardPassed = keyboardTested ? kbdAudits.every((a) => a.keyboardPassed === true) : null;
 
@@ -1852,6 +4197,11 @@ try {
       switches: switchAudit,
       accordions: accordionAudit,
       ranges: rangeAudit,
+      checkboxes: checkboxAudit,
+      radios: radioAudit,
+      steppers: stepperAudit,
+      dropdowns: dropdownAudit,
+      pointer: pointerAudit,
     };
     await writeJson(join(outDir, 'live-probe.json'), liveAudit);
   }
@@ -1950,10 +4300,25 @@ const health = {
 // Collect all hard blockers with explicit failure reasoning.
 const blockers = [...healthIssues];
 
-if (compileCheck.ran && !compileCheck.passed) {
+const compilationStatus =
+  compileCheck.status || (compileCheck.ran ? (compileCheck.passed ? 'PASS' : 'FAIL') : 'NOT_APPLICABLE');
+
+if (compilationStatus === 'FAIL' || (compileCheck.ran && compileCheck.passed === false)) {
   blockers.push(
     `TypeScript compilation failed (${compileCheck.errorCount} error(s)): ${compileCheck.diagnostics[0] || 'tsc error'}`,
   );
+}
+
+const previewCheck = {
+  status: previewConsistency.status || 'UNVERIFIED',
+  observed: Boolean(previewConsistency.observed),
+  details: previewConsistency.details || 'preview bundle consistency not evaluated',
+  reason: previewConsistency.reason || null,
+  error: previewConsistency.error || null,
+  rebuilt: Boolean(previewConsistency.rebuilt),
+};
+if (previewCheck.status === 'FAIL') {
+  blockers.push(`preview consistency failed: ${previewCheck.details}`);
 }
 
 if (sizeMismatchFrames.length > 0) {
@@ -1963,7 +4328,19 @@ if (sizeMismatchFrames.length > 0) {
   );
 }
 
-if (compared.length > 0 && (meanMae > 18 || meanMismatchPercent > 15 || (meanForegroundMae !== null && meanForegroundMae > 26))) {
+const visualWithinStrict =
+  compared.length > 0 &&
+  meanMae <= 8 &&
+  meanMismatchPercent <= 5 &&
+  (meanForegroundMae === null || meanForegroundMae <= 12);
+const visualWithinSubstitutions =
+  compared.length > 0 &&
+  sizeMismatchFrames.length === 0 &&
+  meanMae <= 18 &&
+  meanMismatchPercent <= 15 &&
+  (meanForegroundMae === null || meanForegroundMae <= 26);
+
+if (compared.length > 0 && !visualWithinSubstitutions) {
   blockers.push(
     `visual diff exceeds threshold (meanMAE=${meanMae}/255 [max 18], fgMAE=${meanForegroundMae}/255 [max 26], meanMismatch=${meanMismatchPercent}% [max 15%])`,
   );
@@ -1974,6 +4351,9 @@ if (renderAtError) {
 }
 
 const changingVideoRequiresMotion = referenceMode === 'video' && refVideoChanges === true;
+const motionOk =
+  !changingVideoRequiresMotion ||
+  (buildHasActualMotion && (!renderAtSupported || renderAtDeterministic !== false));
 if (changingVideoRequiresMotion) {
   if (!renderAtSupported && !buildHasActualMotion) {
     blockers.push('animated video reference produced stationary build frames and window.renderAt(t) is not supported');
@@ -2027,45 +4407,469 @@ if (rangeAudit && !rangeAudit.passed) {
     blockers.push(`range control failed: ${reason}`);
   }
 }
+if (pointerAudit && !pointerAudit.passed) {
+  for (const reason of pointerAudit.failures || []) {
+    blockers.push(`pointer interaction failed: ${reason}`);
+  }
+}
+if (stepperAudit && !stepperAudit.passed) {
+  for (const reason of stepperAudit.failures || []) {
+    blockers.push(`stepper control failed: ${reason}`);
+  }
+}
+if (checkboxAudit && !checkboxAudit.passed) {
+  for (const reason of checkboxAudit.failures || []) {
+    blockers.push(`checkbox control failed: ${reason}`);
+  }
+}
+if (radioAudit && !radioAudit.passed) {
+  for (const reason of radioAudit.failures || []) {
+    blockers.push(`radio group control failed: ${reason}`);
+  }
+}
+if (dropdownAudit && !dropdownAudit.passed) {
+  for (const reason of dropdownAudit.failures || []) {
+    blockers.push(`dropdown control failed: ${reason}`);
+  }
+}
+
+// ─── INTEGRATION READINESS (exports/package/svg IDs/external requests/compile) ───
+const integrationFailures = [];
+if (compilationStatus === 'FAIL') integrationFailures.push('TypeScript compilation failed');
+if (uniqueExternalRequests.length > 0) {
+  integrationFailures.push(`${uniqueExternalRequests.length} external request(s) detected`);
+}
+if (liveAudit && liveAudit.svgIdUnique === false) {
+  integrationFailures.push(`duplicate SVG IDs: ${(liveAudit.duplicateSvgIds || []).join(', ')}`);
+}
+if (serveDirPath) {
+  const pkgPath = join(serveDirPath, 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+      if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+        integrationFailures.push('package.json is not a JSON object');
+      } else if (!pkg.name) {
+        integrationFailures.push('package.json is missing "name"');
+      }
+    } catch (err) {
+      integrationFailures.push(`package.json is invalid JSON: ${String(err.message || err).split('\n')[0]}`);
+    }
+  }
+  let topEntries = [];
+  try {
+    topEntries = readdirSync(serveDirPath, { withFileTypes: true }).filter((e) => e.isFile());
+  } catch {}
+  const componentTsx = topEntries.filter(
+    (e) =>
+      extname(e.name).toLowerCase() === '.tsx' &&
+      e.name !== 'preview-entry.tsx' &&
+      e.name !== 'Example.tsx',
+  );
+  if (componentTsx.length > 0) {
+    let hasDefaultExport = false;
+    for (const e of componentTsx) {
+      const src = await readFile(join(serveDirPath, e.name), 'utf8').catch(() => '');
+      if (/export\s+default\b/.test(src)) {
+        hasDefaultExport = true;
+        break;
+      }
+    }
+    if (!hasDefaultExport) {
+      integrationFailures.push(
+        `no default export found in component .tsx (${componentTsx.map((e) => e.name).join(', ')})`,
+      );
+    }
+  } else {
+    const jsSources = topEntries.filter(
+      (e) =>
+        ['.js', '.mjs'].includes(extname(e.name).toLowerCase()) &&
+        !e.name.startsWith('preview.bundle'),
+    );
+    if (jsSources.length > 0) {
+      let hasExport = false;
+      for (const e of jsSources) {
+        const src = await readFile(join(serveDirPath, e.name), 'utf8').catch(() => '');
+        if (/export\s+(?:default|\{|function|const|class)/.test(src)) {
+          hasExport = true;
+          break;
+        }
+      }
+      if (!hasExport) {
+        integrationFailures.push(
+          `no export statement found in emitted JS (${jsSources.map((e) => e.name).join(', ')})`,
+        );
+      }
+    }
+  }
+}
+for (const issue of integrationFailures) {
+  blockers.push(`integration readiness failed: ${issue}`);
+}
+
+// ─── EXPLICIT CHECK BREAKDOWN ───
+const visualCheck =
+  compared.length === 0
+    ? {
+        status: 'UNVERIFIED',
+        observed: false,
+        details: 'No explicit reference provided; visual fidelity unverified',
+        substitutions: false,
+      }
+    : sizeMismatchFrames.length > 0 || !visualWithinSubstitutions
+      ? {
+          status: 'FAIL',
+          observed: true,
+          details: `meanMAE=${meanMae}/255, fgMAE=${meanForegroundMae}/255, mismatch=${meanMismatchPercent}%, sizeMismatches=${sizeMismatchFrames.length}`,
+          substitutions: false,
+        }
+      : {
+          status: 'PASS',
+          observed: true,
+          substitutions: !visualWithinStrict,
+          details: `meanMAE=${meanMae}/255, fgMAE=${meanForegroundMae}/255, mismatch=${meanMismatchPercent}%${
+            visualWithinStrict ? '' : ' (within substitutions band, not strict band)'
+          }`,
+        };
+
+const geometryCheck =
+  compared.length === 0
+    ? {
+        status: 'UNVERIFIED',
+        observed: false,
+        details: 'No explicit reference provided; geometry/size unverified',
+      }
+    : sizeMismatchFrames.length > 0
+      ? {
+          status: 'FAIL',
+          observed: true,
+          details: `size mismatch on ${sizeMismatchFrames.length}/${compared.length} frame(s)`,
+        }
+      : {
+          status: 'PASS',
+          observed: true,
+          details: `Reference and build dimensions matched on ${compared.length} frame(s)`,
+        };
+
+const compilationCheck = {
+  status: compilationStatus,
+  observed: compilationStatus === 'PASS' || compilationStatus === 'FAIL',
+  details:
+    compilationStatus === 'PASS'
+      ? `tsc --noEmit --strict passed (${compileCheck.filesChecked.length} file(s): ${compileCheck.filesChecked.join(', ')})`
+      : compilationStatus === 'FAIL'
+        ? `tsc failed with ${compileCheck.errorCount} error(s): ${compileCheck.diagnostics?.[0] || 'error'}`
+        : compilationStatus === 'SKIPPED'
+          ? `TypeScript compilation skipped (${compileCheck.reason || '--skip-typecheck'})`
+          : compilationStatus === 'NOT_APPLICABLE'
+            ? 'No .tsx sources (plain HTML/static target)'
+            : `TypeScript compilation unverified (${compileCheck.reason || 'unavailable'})`,
+  reason: compileCheck.reason || null,
+  filesChecked: compileCheck.filesChecked || [],
+  errorCount: compileCheck.errorCount || 0,
+  skipped: compilationStatus === 'SKIPPED',
+};
+
+const runtimeHealthCheck = {
+  status: previewHealth,
+  observed: true,
+  details: healthIssues.length > 0 ? healthIssues.join('; ') : 'No console, page, network, or external-request errors',
+};
+
+const motionCheck = changingVideoRequiresMotion
+  ? {
+      status: motionOk ? 'PASS' : 'FAIL',
+      observed: true,
+      details: `framesVary=${framesVary}, actualMotion=${buildHasActualMotion}, renderAtSupported=${renderAtSupported}, renderAtDeterministic=${renderAtDeterministic}`,
+    }
+  : {
+      status: 'NOT_APPLICABLE',
+      observed: false,
+      details:
+        referenceMode === 'video'
+          ? 'Reference video is stationary; no animation motion required'
+          : 'No animated-video reference; motion check not applicable',
+    };
+
+const reducedMotionCheck = values['no-live']
+  ? {
+      status: 'SKIPPED',
+      observed: false,
+      details: 'Skipped via --no-live',
+    }
+  : !liveAudit
+    ? {
+        status: 'SKIPPED',
+        observed: false,
+        details: 'Live reduced-motion audit unavailable',
+      }
+    : liveAudit.reducedMotionSupported
+      ? {
+          status: 'PASS',
+          observed: true,
+          details: `Stable for ${liveAudit.reducedMotionSpanMs}ms under prefers-reduced-motion (hashEqual=${liveAudit.reducedMotionHashEqual}, maxMAE=${liveAudit.reducedMotionMaxMae})`,
+        }
+      : {
+          status: 'FAIL',
+          observed: true,
+          details: `prefers-reduced-motion failed (hashEqual=${liveAudit.reducedMotionHashEqual}, maxMAE=${liveAudit.reducedMotionMaxMae}, maxBoxShift=${liveAudit.reducedMotionMaxBoxShift})`,
+        };
+
+const refRequires = {
+  tabs: expectedTabs.length > 0,
+  accordion: Boolean(getRefAccordion()),
+  stepper: Boolean(getRefStepper()),
+  checkbox: Boolean(getRefCheckboxes()),
+  radio: Boolean(getRefRadio()),
+  dropdown: Boolean(getRefDropdown()),
+  pointer: Boolean(getRefPointerRequirement().required),
+};
+const refHasBehavior = Object.values(refRequires).some(Boolean);
+const auditEntries = [
+  ['tabs', tabAudit, refRequires.tabs],
+  ['switch', switchAudit, false],
+  ['accordion', accordionAudit, refRequires.accordion],
+  ['range', rangeAudit, false],
+  ['checkbox', checkboxAudit, refRequires.checkbox],
+  ['radio', radioAudit, refRequires.radio],
+  ['stepper', stepperAudit, refRequires.stepper],
+  ['dropdown', dropdownAudit, refRequires.dropdown],
+  ['pointer', pointerAudit, refRequires.pointer],
+];
+const presentAudits = auditEntries.filter(([, audit]) => audit);
+const failedAudits = presentAudits.filter(([, audit]) => audit.passed === false);
+const missingRequiredAudits = auditEntries
+  .filter(([, audit, required]) => required && !audit)
+  .map(([key]) => key);
+
+let functionalStatus = 'NOT_APPLICABLE';
+let functionalObserved = false;
+let functionalDetails = 'No interactive controls or behavioral reference requirements detected';
+if (failedAudits.length > 0) {
+  functionalStatus = 'FAIL';
+  functionalObserved = true;
+  const firstFailure = failedAudits[0][1]?.failures?.[0] || 'audit failed';
+  functionalDetails = `Failed audit(s): ${failedAudits
+    .map(([key, audit]) => `${key} (${audit.failures?.[0] || 'failed'})`)
+    .join('; ')}`;
+  void firstFailure;
+} else if (values['no-live']) {
+  functionalStatus = 'SKIPPED';
+  functionalDetails = refHasBehavior
+    ? 'Reference requires behavioral checks, but live interaction audit was skipped (--no-live)'
+    : 'Live interaction audit skipped (--no-live)';
+} else if (isRemoteBuild) {
+  functionalStatus = 'UNVERIFIED';
+  functionalDetails = 'Remote build origin: interactive functional audits skipped';
+} else if (presentAudits.length > 0) {
+  functionalStatus = 'PASS';
+  functionalObserved = true;
+  functionalDetails = `Passed functional audits: ${presentAudits.map(([key]) => key).join(', ')}`;
+} else if (missingRequiredAudits.length > 0) {
+  functionalStatus = 'UNVERIFIED';
+  functionalDetails = `Required functional audits did not run: ${missingRequiredAudits.join(', ')}`;
+}
+
+const accessibilityFailures = [];
+for (const [key, audit] of [
+  ['tabs', tabAudit],
+  ['switch', switchAudit],
+  ['accordion', accordionAudit],
+  ['range', rangeAudit],
+  ['radio', radioAudit],
+  ['dropdown', dropdownAudit],
+]) {
+  if (audit && audit.keyboardTested && audit.keyboardPassed === false) {
+    accessibilityFailures.push(`${key} keyboard navigation failed`);
+  }
+}
+if (checkboxAudit && Array.isArray(checkboxAudit.labelFailures) && checkboxAudit.labelFailures.length > 0) {
+  accessibilityFailures.push(`checkbox label association failed: ${checkboxAudit.labelFailures[0]}`);
+}
+if (liveAudit && liveAudit.svgIdUnique === false) {
+  accessibilityFailures.push(`duplicate SVG IDs: ${(liveAudit.duplicateSvgIds || []).join(', ')}`);
+}
+const hasInteractiveControls = Boolean(
+  tabAudit ||
+    switchAudit ||
+    accordionAudit ||
+    rangeAudit ||
+    checkboxAudit ||
+    radioAudit ||
+    stepperAudit ||
+    dropdownAudit,
+);
+let accessibilityStatus = 'NOT_APPLICABLE';
+let accessibilityObserved = false;
+let accessibilityDetails = 'No interactive controls with keyboard/ARIA/label semantics';
+if (values['no-live']) {
+  accessibilityStatus = 'SKIPPED';
+  accessibilityDetails = 'Skipped via --no-live';
+} else if (isRemoteBuild) {
+  accessibilityStatus = 'SKIPPED';
+  accessibilityDetails = 'Remote build: keyboard/ARIA/label probes skipped';
+} else if (accessibilityFailures.length > 0) {
+  accessibilityStatus = 'FAIL';
+  accessibilityObserved = true;
+  accessibilityDetails = accessibilityFailures.join('; ');
+} else if (hasInteractiveControls) {
+  accessibilityStatus = 'PASS';
+  accessibilityObserved = true;
+  accessibilityDetails = `Keyboard/ARIA/label checks passed for: ${presentAudits
+    .filter(([key]) => !['pointer'].includes(key))
+    .map(([key]) => key)
+    .join(', ')}`;
+}
+if (accessibilityFailures.length > 0) {
+  blockers.push(`accessibility failed: ${accessibilityFailures.join('; ')}`);
+}
+
+const integrationReadinessCheck = {
+  status:
+    integrationFailures.length > 0
+      ? 'FAIL'
+      : compilationStatus === 'SKIPPED' || compilationStatus === 'UNVERIFIED'
+        ? 'UNVERIFIED'
+        : 'PASS',
+  observed: true,
+  details:
+    integrationFailures.length > 0
+      ? integrationFailures.join('; ')
+      : compilationStatus === 'SKIPPED' || compilationStatus === 'UNVERIFIED'
+        ? `Compilation status is ${compilationStatus}; integration compile check unverified`
+        : `Clean exports/package, unique SVG IDs, zero external requests, compilation=${compilationStatus}`,
+};
+
+const checks = {
+  visual: visualCheck,
+  geometry: geometryCheck,
+  compilation: compilationCheck,
+  runtimeHealth: runtimeHealthCheck,
+  previewConsistency: previewCheck,
+  motion: motionCheck,
+  reducedMotion: reducedMotionCheck,
+  functionalBehavior: {
+    status: functionalStatus,
+    observed: functionalObserved,
+    inferred: Boolean(refHasBehavior && !functionalObserved),
+    details: functionalDetails,
+  },
+  accessibility: {
+    status: accessibilityStatus,
+    observed: accessibilityObserved,
+    details: accessibilityDetails,
+  },
+  integrationReadiness: integrationReadinessCheck,
+};
+
+const observedChecks = Object.entries(checks)
+  .filter(([, check]) => check.status === 'PASS')
+  .map(([key]) => key);
+const unverifiedChecks = Object.entries(checks)
+  .filter(([, check]) => check.status === 'UNVERIFIED')
+  .map(([key]) => key);
+const skippedChecks = Object.entries(checks)
+  .filter(([, check]) => check.status === 'SKIPPED')
+  .map(([key]) => key);
+const failedChecks = Object.entries(checks)
+  .filter(([, check]) => check.status === 'FAIL')
+  .map(([key]) => key);
 
 let verdict = 'UNVERIFIED';
 const verdictReasons = [];
 
-if (blockers.length > 0) {
+if (blockers.length > 0 || failedChecks.length > 0) {
   verdict = 'NOT READY';
   verdictReasons.push(...blockers);
-} else if (compared.length === 0) {
-  verdict = 'UNVERIFIED';
-  verdictReasons.push('No explicit reference provided (--ref-url, --ref-video, or --ref-image); visual fidelity is unverified');
-  if (values['no-live']) {
-    verdictReasons.push('Live interaction and reduced-motion audit skipped (--no-live)');
-  } else if (isRemoteBuild) {
-    verdictReasons.push('Remote build origin: unsafe interactive probes skipped');
+  if (blockers.length === 0) {
+    verdictReasons.push(...failedChecks.map((key) => `${key} check failed: ${checks[key].details}`));
   }
-} else if (values['no-live']) {
-  verdict = 'UNVERIFIED';
-  verdictReasons.push('Live interaction and reduced-motion audit skipped (--no-live); cannot mark READY');
-} else if (isRemoteBuild) {
-  verdict = 'UNVERIFIED';
-  verdictReasons.push('Unsafe interactive probes skipped on remote build origin; live interaction readiness is unverified');
-} else if (meanMae <= 8 && meanMismatchPercent <= 5 && (meanForegroundMae === null || meanForegroundMae <= 12)) {
-  verdict = 'READY';
-  verdictReasons.push('All visual, foreground, size, TypeScript, runtime health, reduced-motion, and control checks passed');
 } else {
-  verdict = 'READY WITH SUBSTITUTIONS';
-  verdictReasons.push(
-    `Visual diff within substitutions band (meanMAE=${meanMae}/255 [target <=8], fgMAE=${meanForegroundMae}/255 [target <=12], meanMismatch=${meanMismatchPercent}% [target <=5%])`,
-  );
+  const unverifiedReasons = [];
+  const addUnverifiedReason = (msg) => {
+    if (msg && !unverifiedReasons.includes(msg)) unverifiedReasons.push(msg);
+  };
+  if (compared.length === 0) {
+    addUnverifiedReason(
+      'No explicit reference provided (--ref-url, --ref-video, or --ref-image); visual fidelity is unverified',
+    );
+  }
+  if (values['no-live']) {
+    addUnverifiedReason('Live interaction and reduced-motion audit skipped (--no-live); cannot mark READY');
+  }
+  if (isRemoteBuild) {
+    addUnverifiedReason(
+      'Unsafe interactive probes skipped on remote build origin; live interaction readiness is unverified',
+    );
+  }
+  for (const key of unverifiedChecks) {
+    if (key === 'compilation') {
+      addUnverifiedReason(
+        `TypeScript compilation unverified: ${compileCheck.reason || 'tsc unavailable'}`,
+      );
+    } else if (key === 'visual' || key === 'geometry') {
+      if (compared.length > 0) addUnverifiedReason(`${key} unverified: ${checks[key].details}`);
+    } else {
+      addUnverifiedReason(`${key} unverified: ${checks[key].details}`);
+    }
+  }
+  if (checks.compilation.status === 'SKIPPED') {
+    addUnverifiedReason(
+      `TypeScript compilation skipped: ${compileCheck.reason || '--skip-typecheck'}`,
+    );
+  }
+  for (const key of skippedChecks) {
+    if (['reducedMotion', 'functionalBehavior', 'accessibility'].includes(key)) {
+      if (!values['no-live'] && !isRemoteBuild) {
+        addUnverifiedReason(`${key} skipped: ${checks[key].details}`);
+      }
+    } else {
+      addUnverifiedReason(`${key} skipped: ${checks[key].details}`);
+    }
+  }
+  if (unverifiedReasons.length > 0) {
+    verdict = 'UNVERIFIED';
+    verdictReasons.push(...unverifiedReasons);
+  } else {
+    const nonPassing = Object.entries(checks).filter(
+      ([, check]) => !['PASS', 'NOT_APPLICABLE'].includes(check.status),
+    );
+    if (nonPassing.length > 0) {
+      verdict = 'NOT READY';
+      verdictReasons.push(
+        ...nonPassing.map(([key, check]) => `${key} check is ${check.status}: ${check.details}`),
+      );
+    } else if (
+      checks.visual.status === 'PASS' &&
+      !checks.visual.substitutions &&
+      visualWithinStrict
+    ) {
+      verdict = 'READY';
+      verdictReasons.push(`All observed checks passed: ${observedChecks.join(', ')}`);
+    } else if (checks.visual.status === 'PASS' && visualWithinSubstitutions) {
+      verdict = 'READY WITH SUBSTITUTIONS';
+      verdictReasons.push(
+        `Visual diff within substitutions band (meanMAE=${meanMae}/255 [target <=8], fgMAE=${meanForegroundMae}/255 [target <=12], meanMismatch=${meanMismatchPercent}% [target <=5%])`,
+      );
+      verdictReasons.push(
+        `All observed non-visual checks passed: ${observedChecks
+          .filter((key) => key !== 'visual')
+          .join(', ')}`,
+      );
+      verdictReasons.push('Cosmetic visual differences explicitly documented in diagnostics/nextFixes');
+    } else {
+      verdict = 'NOT READY';
+      verdictReasons.push(
+        'Visual check did not meet READY or READY WITH SUBSTITUTIONS thresholds',
+      );
+    }
+  }
 }
 
 const visualStatus =
-  compared.length === 0
-    ? 'UNVERIFIED'
-    : sizeMismatchFrames.length > 0 || meanMae > 18 || meanMismatchPercent > 15
-      ? 'FAIL'
-      : meanMae <= 8 && meanMismatchPercent <= 5 && (meanForegroundMae === null || meanForegroundMae <= 12)
-        ? 'PASS'
-        : 'PASS_WITH_SUBSTITUTIONS';
+  visualCheck.status === 'PASS' && visualCheck.substitutions
+    ? 'PASS_WITH_SUBSTITUTIONS'
+    : visualCheck.status;
 
 const liveStatus = values['no-live']
   ? 'SKIPPED'
@@ -2078,14 +4882,27 @@ const liveStatus = values['no-live']
         (!tabAudit || tabAudit.passed) &&
         (!switchAudit || switchAudit.passed) &&
         (!accordionAudit || accordionAudit.passed) &&
-        (!rangeAudit || rangeAudit.passed)
+        (!rangeAudit || rangeAudit.passed) &&
+        (!checkboxAudit || checkboxAudit.passed) &&
+        (!radioAudit || radioAudit.passed) &&
+        (!stepperAudit || stepperAudit.passed) &&
+        (!dropdownAudit || dropdownAudit.passed) &&
+        (!pointerAudit || pointerAudit.passed)
       ? 'PASS'
       : 'FAIL';
 
+const compileSummary =
+  compilationStatus === 'PASS'
+    ? ', tsc=PASS'
+    : compilationStatus === 'FAIL'
+      ? ', tsc=FAIL'
+      : compilationStatus === 'SKIPPED'
+        ? ', tsc=SKIPPED'
+        : '';
 const summaryLine =
   compared.length > 0
-    ? `meanMAE=${meanMae}/255, fgMAE=${meanForegroundMae}/255, mismatch=${meanMismatchPercent}%, health=${previewHealth}${compileCheck.ran ? `, tsc=${compileCheck.passed ? 'PASS' : 'FAIL'}` : ''}`
-    : `No reference compared; previewHealth=${previewHealth}${compileCheck.ran ? `, tsc=${compileCheck.passed ? 'PASS' : 'FAIL'}` : ''}`;
+    ? `meanMAE=${meanMae}/255, fgMAE=${meanForegroundMae}/255, mismatch=${meanMismatchPercent}%, health=${previewHealth}${compileSummary}`
+    : `No reference compared; previewHealth=${previewHealth}${compileSummary}`;
 
 const report = {
   buildUrl: buildUrl.href,
@@ -2096,7 +4913,14 @@ const report = {
   isRemoteBuild,
   previewHealth,
   summary: summaryLine,
+  verdict,
+  verdictReasons,
+  checks,
+  observedChecks,
+  unverifiedChecks,
+  skippedChecks,
   compileCheck,
+  previewConsistency: previewCheck,
   reference: {
     mode: referenceMode,
     source: referenceSource,
@@ -2147,11 +4971,14 @@ const report = {
   switchAudit,
   accordionAudit,
   rangeAudit,
+  pointerAudit,
+  stepperAudit,
+  checkboxAudit,
+  radioAudit,
+  dropdownAudit,
   frames: frameResults,
   blockers,
   failureReasons: [...blockers],
-  verdictReasons,
-  verdict,
 };
 
 await writeJson(join(outDir, 'report.json'), report);
@@ -2163,13 +4990,68 @@ const shouldSyncPreview =
   (values['sync-preview'] || existsSync(join(serveDirPath, 'preview.html')));
 
 if (shouldSyncPreview) {
+  const realServeDir = await realpath(serveDirPath);
   const previewVerifyDir = join(serveDirPath, 'verification');
+  let verifyDirStat = null;
+  try {
+    verifyDirStat = await lstat(previewVerifyDir);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (verifyDirStat?.isSymbolicLink()) {
+    fail(
+      `refusing to sync verification artifacts: ${previewVerifyDir} is a symlink`,
+    );
+  }
+  if (verifyDirStat && !verifyDirStat.isDirectory()) {
+    fail(
+      `refusing to sync verification artifacts: ${previewVerifyDir} is not a directory`,
+    );
+  }
   await mkdir(previewVerifyDir, { recursive: true });
+  let realPreviewVerifyDir;
+  try {
+    realPreviewVerifyDir = await realpath(previewVerifyDir);
+  } catch (err) {
+    fail(
+      `cannot resolve verification sync directory ${previewVerifyDir}: ${err.message}`,
+    );
+  }
+  if (!isPathContained(realServeDir, realPreviewVerifyDir)) {
+    fail(
+      `refusing to sync verification artifacts outside --serve directory: ${previewVerifyDir}`,
+    );
+  }
+  const assertSafeSyncTarget = async (targetPath, label) => {
+    const parentReal = await realpath(dirname(targetPath));
+    if (!isPathContained(realServeDir, parentReal)) {
+      fail(
+        `refusing to write verification artifact "${label}" outside --serve directory`,
+      );
+    }
+    let targetStat = null;
+    try {
+      targetStat = await lstat(targetPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (targetStat?.isSymbolicLink()) {
+      fail(
+        `refusing to write verification artifact "${label}" through a symlink`,
+      );
+    }
+  };
+  await assertSafeSyncTarget(join(previewVerifyDir, 'report.json'), 'report.json');
   await writeJson(join(previewVerifyDir, 'report.json'), report);
   for (const fname of ['comparison.png', 'ref-0.png', 'build-0.png']) {
     const src = join(outDir, fname);
+    const dst = join(previewVerifyDir, fname);
     if (existsSync(src)) {
-      await copyFile(src, join(previewVerifyDir, fname)).catch(() => {});
+      await assertSafeSyncTarget(dst, fname);
+      await copyFile(src, dst).catch(() => {});
+    } else {
+      // Remove stale copied artifact if this run did not produce a fresh one.
+      await unlink(dst).catch(() => {});
     }
   }
 }
@@ -2182,6 +5064,18 @@ if (compileCheck.ran) {
   console.log(
     `- TypeScript check: ${compileCheck.passed ? 'PASS' : `FAIL (${compileCheck.errorCount} error(s))`} [${compileCheck.filesChecked.join(', ')}]`,
   );
+} else if (compilationStatus === 'SKIPPED') {
+  console.log(`- TypeScript check: SKIPPED (${compileCheck.reason || '--skip-typecheck'})`);
+} else if (compilationStatus === 'UNVERIFIED') {
+  console.log(`- TypeScript check: UNVERIFIED (${compileCheck.reason || 'unavailable'})`);
+}
+console.log(
+  `- Checks: ${Object.entries(checks)
+    .map(([key, value]) => `${key}=${value.status}`)
+    .join(' | ')}`,
+);
+if (previewCheck.status === 'FAIL') {
+  console.log(`- Preview consistency: FAIL (${previewCheck.details})`);
 }
 if (compared.length > 0) {
   console.log(

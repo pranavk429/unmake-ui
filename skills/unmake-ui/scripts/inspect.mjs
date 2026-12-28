@@ -82,9 +82,16 @@ const irPath = join(uuiDir, 'component.ir.json');
 
 const emitLines = (lines) => {
   const safeLimit = Math.min(78, lineLimit);
-  const clipped = lines.slice(0, safeLimit);
-  if (lines.length > safeLimit) {
-    clipped.push(`... (${lines.length - safeLimit} more lines in ${uuiDir}/)`);
+  // Split any embedded CR/LF so physical output lines can never exceed safeLimit.
+  const physical = [];
+  for (const line of lines) {
+    for (const part of String(line).split(/\r?\n/)) {
+      physical.push(part);
+    }
+  }
+  const clipped = physical.slice(0, safeLimit);
+  if (physical.length > safeLimit) {
+    clipped.push(`... (${physical.length - safeLimit} more lines in ${uuiDir}/)`);
   }
   console.log(clipped.join('\n'));
 };
@@ -812,8 +819,35 @@ if (cmd === 'diff') {
     `Visual diff: meanMAE=${r.meanMae ?? 'n/a'}/255 | fgMAE=${r.meanForegroundMae ?? 'n/a'}/255 | maxMAE=${r.maxMae ?? 'n/a'}/255 | mismatch=${r.meanMismatchPercent ?? 'n/a'}%`,
     `Health: consoleErrors=${(r.consoleErrors || []).length}, pageErrors=${(r.pageErrors || []).length}, failedReq=${(r.failedRequests || []).length}, externalReq=${(r.externalRequests || []).length}`,
   ];
-  if (r.compileCheck?.ran) {
-    out.push(`TypeScript: passed=${r.compileCheck.passed} | errors=${r.compileCheck.errorCount}${r.compileCheck.diagnostics?.[0] ? ` (${r.compileCheck.diagnostics[0].slice(0, 90)})` : ''}`);
+  if (r.checks) {
+    out.push(
+      `Checks: ${Object.entries(r.checks)
+        .map(([k, v]) => `${k}=${v?.status || 'UNKNOWN'}${v?.substitutions ? '(subs)' : ''}`)
+        .join(' | ')}`,
+    );
+    if (r.observedChecks?.length) out.push(`Observed PASS: ${r.observedChecks.join(', ')}`);
+    if (r.skippedChecks?.length) out.push(`Skipped: ${r.skippedChecks.join(', ')}`);
+    if (r.unverifiedChecks?.length) out.push(`Unverified: ${r.unverifiedChecks.join(', ')}`);
+  }
+  const cc = r.compileCheck;
+  if (cc) {
+    const ccStatus =
+      cc.status ||
+      (cc.ran ? (cc.passed ? 'PASS' : 'FAIL') : cc.skipped ? 'SKIPPED' : 'NOT_APPLICABLE');
+    if (ccStatus === 'FAIL') {
+      out.push(
+        `TypeScript: FAIL | errors=${cc.errorCount ?? 0}${cc.diagnostics?.[0] ? ` (${String(cc.diagnostics[0]).slice(0, 90)})` : ''}`,
+      );
+    } else if (ccStatus === 'PASS') {
+      out.push(`TypeScript: PASS | files=${(cc.filesChecked || []).length} | errors=0`);
+    } else {
+      out.push(`TypeScript: ${ccStatus}${cc.reason ? ` (${String(cc.reason).slice(0, 90)})` : ''}`);
+    }
+  }
+  if (r.previewConsistency) {
+    out.push(
+      `Preview consistency: ${r.previewConsistency.status || 'UNKNOWN'}${r.previewConsistency.details ? ` — ${String(r.previewConsistency.details).slice(0, 100)}` : ''}`,
+    );
   }
   if (r.diagnostics) {
     const d = r.diagnostics;
@@ -834,6 +868,29 @@ if (cmd === 'diff') {
     );
     out.push(
       `Controls: detected=[${(la.controlsDetected || []).join(',') || 'none'}] | kbdTested=${Boolean(la.keyboardTested)} | kbdPassed=${la.keyboardPassed ?? 'n/a'} | svgIdsUnique=${la.svgIdUnique ?? true}`,
+    );
+  }
+  const functionalAudits = [
+    ['accordion', r.accordionAudit],
+    ['stepper', r.stepperAudit],
+    ['checkbox', r.checkboxAudit],
+    ['radio', r.radioAudit],
+    ['dropdown', r.dropdownAudit],
+    ['pointer', r.pointerAudit],
+  ].filter(([, audit]) => audit);
+  if (functionalAudits.length > 0) {
+    out.push(
+      `Functional audits: ${functionalAudits
+        .map(
+          ([name, audit]) =>
+            `${name}=${audit.passed ? 'PASS' : 'FAIL'}${audit.failures?.[0] ? ` (${String(audit.failures[0]).slice(0, 80)})` : ''}`,
+        )
+        .join(' | ')}`,
+    );
+  }
+  if (r.observedChecks || r.skippedChecks || r.unverifiedChecks) {
+    out.push(
+      `Evidence: observed=${(r.observedChecks || []).length} skipped=[${(r.skippedChecks || []).join(',') || '-'}] unverified=[${(r.unverifiedChecks || []).join(',') || '-'}]`,
     );
   }
   if (r.blockers?.length) out.push(`Blockers: ${r.blockers.slice(0, 4).join('; ')}`);
