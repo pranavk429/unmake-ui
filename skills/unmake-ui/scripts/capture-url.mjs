@@ -123,24 +123,40 @@ async function comparePngBuffers(bufA, bufB) {
   }
 }
 
-/** Extracts 2D translation (tx, ty) in px from a computed CSS matrix(...) or matrix3d(...) transform string. */
+/** Extracts 2D translation (tx, ty) and 3D rotation angles (rotateX/Y in degrees) from a computed CSS transform. */
 function parseTransformTranslation(transformStr) {
-  if (!transformStr || transformStr === 'none') return { tx: 0, ty: 0 };
+  if (!transformStr || transformStr === 'none') {
+    return { tx: 0, ty: 0, rotateXDeg: 0, rotateYDeg: 0, is3d: false };
+  }
   const m3d = /^matrix3d\(([^)]+)\)$/.exec(transformStr.trim());
   if (m3d) {
     const vals = m3d[1].split(',').map((s) => Number(s.trim()));
-    if (vals.length === 16 && Number.isFinite(vals[12]) && Number.isFinite(vals[13])) {
-      return { tx: vals[12], ty: vals[13] };
+    if (vals.length === 16) {
+      // CSS matrix3d arguments are column-major:
+      // col1 = vals[0..3], col2 = vals[4..7], col3 = vals[8..11], translation = vals[12..14].
+      const tx = Number.isFinite(vals[12]) ? vals[12] : 0;
+      const ty = Number.isFinite(vals[13]) ? vals[13] : 0;
+      const rotateYDeg =
+        Number.isFinite(vals[0]) && Number.isFinite(vals[8])
+          ? (Math.atan2(vals[8], vals[0]) * 180) / Math.PI
+          : 0;
+      const sinX = Number.isFinite(vals[6]) ? vals[6] : 0;
+      const cosXApprox = Math.hypot(
+        Number.isFinite(vals[2]) ? vals[2] : 0,
+        Number.isFinite(vals[10]) ? vals[10] : 0,
+      );
+      const rotateXDeg = (Math.atan2(sinX, cosXApprox) * 180) / Math.PI;
+      return { tx, ty, rotateXDeg, rotateYDeg, is3d: true };
     }
   }
   const m2d = /^matrix\(([^)]+)\)$/.exec(transformStr.trim());
   if (m2d) {
     const vals = m2d[1].split(',').map((s) => Number(s.trim()));
     if (vals.length === 6 && Number.isFinite(vals[4]) && Number.isFinite(vals[5])) {
-      return { tx: vals[4], ty: vals[5] };
+      return { tx: vals[4], ty: vals[5], rotateXDeg: 0, rotateYDeg: 0, is3d: false };
     }
   }
-  return { tx: 0, ty: 0 };
+  return { tx: 0, ty: 0, rotateXDeg: 0, rotateYDeg: 0, is3d: false };
 }
 
 /** Pre-load target-scoped WebGL1/2 Render-Pass DAG + Uniform Snapshot + Texture + WebGPU forensics hook. */
@@ -881,6 +897,8 @@ let probeReport = {
   widgets: [],
   animations: [],
   waapiAnimations: [],
+  behavioralEvidence: {},
+  pointerEffect: null,
   states: {},
 };
 const extractedHandlers = [];
@@ -1279,12 +1297,40 @@ try {
     const outPt = pickOutsidePoint(clipX, clipY, clipW, clipH, viewport);
     const centerX = clipX + clipW / 2;
     const centerY = clipY + clipH / 2;
+    // Prefer a point inside the root that is NOT on an interactive child control, so
+    // hover/press/drag probing never toggles checkboxes/radios/accordions as a side effect.
+    const safePoint = await page.evaluate((sel) => {
+      const root = document.querySelector(sel);
+      if (!root) return null;
+      const r = root.getBoundingClientRect();
+      const interactiveSel =
+        'button, a[href], input, select, textarea, summary, label, [role="tab"], [role="switch"], [role="button"], [role="radio"], [role="checkbox"], [role="menuitem"], [role="option"], [role="slider"]';
+      if (root.matches(interactiveSel)) {
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      }
+      const xs = [0.5, 0.08, 0.92, 0.25, 0.75, 0.15, 0.85];
+      const ys = [0.06, 0.5, 0.94, 0.25, 0.75, 0.15, 0.85];
+      for (const fy of ys) {
+        for (const fx of xs) {
+          const x = r.left + r.width * fx;
+          const y = r.top + r.height * fy;
+          if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) continue;
+          const el = document.elementFromPoint(x, y);
+          if (!el || (el !== root && !root.contains(el))) continue;
+          const hit = el.closest(interactiveSel);
+          if (!hit || hit === root) return { x, y };
+        }
+      }
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }, activeSel);
+    const probeX = safePoint?.x ?? centerX;
+    const probeY = safePoint?.y ?? centerY;
 
     // 1. Hover + Active (Press) on root component.
     await page.mouse.move(outPt.x, outPt.y);
     await sleep(120);
     const restSnap = await snapNode(activeSel);
-    await page.mouse.move(centerX, centerY, { steps: 6 });
+    await page.mouse.move(probeX, probeY, { steps: 6 });
     await sleep(220);
     const hoverSnap = await snapNode(activeSel);
     uniformTrace.hover = { t: Date.now(), uniforms: await snapshotTargetUniforms() };
@@ -1315,6 +1361,8 @@ try {
         type: 'png',
       });
     }
+    // Release outside the component so the press probe never fires a click on a child control.
+    await page.mouse.move(outPt.x, outPt.y);
     await page.mouse.up();
     await sleep(120);
     probeReport.press.push({ selector: activeSel, changed: rootPressChanged, changes: pressChanges });
@@ -1396,20 +1444,27 @@ try {
       await sleep(60);
     }
 
-    // 3. 5-point pointer-sweep across the component (calibrated against idle baseline).
+    // 3. Pointer-sweep across the component (corners + horizontal/vertical mid pairs for tilt/magnetic directionality).
     await page.mouse.move(outPt.x, outPt.y);
     await sleep(100);
+    const restSnapForSweep = await snapNode(activeSel);
+    const restTransformInfo = parseTransformTranslation(restSnapForSweep?.transform);
     const points = [
       [0.15, 0.2],
       [0.85, 0.2],
       [0.5, 0.5],
       [0.15, 0.8],
       [0.85, 0.8],
+      [0.2, 0.5],
+      [0.8, 0.5],
+      [0.5, 0.2],
+      [0.5, 0.8],
     ];
     const sweepTransforms = new Set();
     const sweepVars = new Set();
     const sweepStyleSigs = new Set();
     const sweepShots = [];
+    const sweepSamples = [];
     for (const [fx, fy] of points) {
       await page.mouse.move(clipX + clipW * fx, clipY + clipH * fy, { steps: 5 });
       await sleep(140);
@@ -1421,6 +1476,16 @@ try {
           JSON.stringify([s.transform, s.boxShadow, s.backgroundColor, s.filter, s.opacity]),
         );
       }
+      const tInfo = parseTransformTranslation(s?.transform);
+      sweepSamples.push({
+        fx,
+        fy,
+        tx: round(tInfo.tx - restTransformInfo.tx, 2),
+        ty: round(tInfo.ty - restTransformInfo.ty, 2),
+        rotateXDeg: round(tInfo.rotateXDeg - restTransformInfo.rotateXDeg, 2),
+        rotateYDeg: round(tInfo.rotateYDeg - restTransformInfo.rotateYDeg, 2),
+        rawTransform: s?.transform || 'none',
+      });
       const uSnap = await snapshotTargetUniforms();
       uniformTrace.sweep.push({ fx, fy, uniforms: uSnap });
       const shot = await page.screenshot({
@@ -1429,6 +1494,96 @@ try {
       });
       sweepShots.push(shot);
     }
+
+    const sampleAt = (fx, fy) =>
+      sweepSamples.find((p) => Math.abs(p.fx - fx) < 1e-6 && Math.abs(p.fy - fy) < 1e-6);
+    const leftSample = sampleAt(0.2, 0.5);
+    const rightSample = sampleAt(0.8, 0.5);
+    const topSample = sampleAt(0.5, 0.2);
+    const bottomSample = sampleAt(0.5, 0.8);
+    const maxAbsRotX = Math.max(...sweepSamples.map((p) => Math.abs(p.rotateXDeg)), 0);
+    const maxAbsRotY = Math.max(...sweepSamples.map((p) => Math.abs(p.rotateYDeg)), 0);
+    const maxAbsRot = Math.max(maxAbsRotX, maxAbsRotY);
+    const tiltDeltaX =
+      rightSample && leftSample ? rightSample.rotateYDeg - leftSample.rotateYDeg : 0;
+    const tiltDeltaY =
+      bottomSample && topSample ? bottomSample.rotateXDeg - topSample.rotateXDeg : 0;
+    const txVals = sweepSamples.map((p) => p.tx);
+    const tyVals = sweepSamples.map((p) => p.ty);
+    const magnetRangeX = txVals.length ? Math.max(...txVals) - Math.min(...txVals) : 0;
+    const magnetRangeY = tyVals.length ? Math.max(...tyVals) - Math.min(...tyVals) : 0;
+    const magnetDeltaX = rightSample && leftSample ? rightSample.tx - leftSample.tx : 0;
+    const magnetDeltaY = bottomSample && topSample ? bottomSample.ty - topSample.ty : 0;
+    const hasTilt = maxAbsRot > 0.25 || Math.abs(tiltDeltaX) > 0.4 || Math.abs(tiltDeltaY) > 0.4;
+    const hasMagnet =
+      !hasTilt &&
+      ((magnetRangeX > 0.5 && Math.abs(magnetDeltaX) > 0.3) ||
+        (magnetRangeY > 0.5 && Math.abs(magnetDeltaY) > 0.3) ||
+        magnetRangeX > 1.5 ||
+        magnetRangeY > 1.5);
+    const pointerEffectName = hasTilt ? 'tilt' : hasMagnet ? 'magnetic' : 'none';
+    const pointerEffectEvidence = {
+      effect: pointerEffectName,
+      pointerEffect: pointerEffectName,
+      tiltDegrees: hasTilt ? round(maxAbsRot, 2) : 0,
+      tiltDirX: hasTilt ? Math.sign(tiltDeltaX) || 0 : 0,
+      tiltDirY: hasTilt ? Math.sign(tiltDeltaY) || 0 : 0,
+      tiltRangeDeg: { x: round(tiltDeltaX, 2), y: round(tiltDeltaY, 2) },
+      magnetRangePx: { x: round(magnetRangeX, 2), y: round(magnetRangeY, 2) },
+      magnetDirX: Math.sign(magnetDeltaX) || 0,
+      magnetDirY: Math.sign(magnetDeltaY) || 0,
+      magnetDeltaPx: { x: round(magnetDeltaX, 2), y: round(magnetDeltaY, 2) },
+      restTransform: restSnapForSweep?.transform || 'none',
+      horizontalPair: {
+        left: leftSample
+          ? {
+              tx: leftSample.tx,
+              ty: leftSample.ty,
+              rotateXDeg: leftSample.rotateXDeg,
+              rotateYDeg: leftSample.rotateYDeg,
+            }
+          : null,
+        right: rightSample
+          ? {
+              tx: rightSample.tx,
+              ty: rightSample.ty,
+              rotateXDeg: rightSample.rotateXDeg,
+              rotateYDeg: rightSample.rotateYDeg,
+            }
+          : null,
+      },
+      verticalPair: {
+        top: topSample
+          ? {
+              tx: topSample.tx,
+              ty: topSample.ty,
+              rotateXDeg: topSample.rotateXDeg,
+              rotateYDeg: topSample.rotateYDeg,
+            }
+          : null,
+        bottom: bottomSample
+          ? {
+              tx: bottomSample.tx,
+              ty: bottomSample.ty,
+              rotateXDeg: bottomSample.rotateXDeg,
+              rotateYDeg: bottomSample.rotateYDeg,
+            }
+          : null,
+      },
+      samples: sweepSamples.map((p) => ({
+        fx: p.fx,
+        fy: p.fy,
+        tx: p.tx,
+        ty: p.ty,
+        rotateXDeg: p.rotateXDeg,
+        rotateYDeg: p.rotateYDeg,
+      })),
+    };
+    probeReport.behavioralEvidence = {
+      ...(probeReport.behavioralEvidence || {}),
+      pointerEffect: pointerEffectEvidence,
+    };
+    probeReport.pointerEffect = pointerEffectEvidence;
 
     let maxSweepPixelDiff = 0;
     for (let i = 1; i < sweepShots.length; i += 1) {
@@ -1471,10 +1626,13 @@ try {
       idlePixelDiff: round(idleDiff.meanAbsDiff, 5),
       changed: transformVaries || cssVarsVary || stylesVary || uniformsVary || pixelsVaryBeyondIdle,
       sampleTransforms: [...sweepTransforms].slice(0, 3),
+      pointerEffect: pointerEffectName,
+      maxRotationDeg: round(maxAbsRot, 2),
+      translationRangePx: { x: round(magnetRangeX, 2), y: round(magnetRangeY, 2) },
     });
 
     // 4. Drag probe — require actual position/layout shift or pointer-correlated translation!
-    await page.mouse.move(centerX, centerY);
+    await page.mouse.move(probeX, probeY);
     await sleep(80);
     const beforeDrag = await snapNode(activeSel);
     const beforeDragShot = await page.screenshot({
@@ -1482,10 +1640,10 @@ try {
       type: 'png',
     });
 
-    const dragTargetX = centerX + 56 <= viewport.width - 10 ? centerX + 56 : Math.max(10, centerX - 56);
-    const dragTargetY = centerY + 28 <= viewport.height - 10 ? centerY + 28 : Math.max(10, centerY - 28);
-    const dragDx = dragTargetX - centerX;
-    const dragDy = dragTargetY - centerY;
+    const dragTargetX = probeX + 56 <= viewport.width - 10 ? probeX + 56 : Math.max(10, probeX - 56);
+    const dragTargetY = probeY + 28 <= viewport.height - 10 ? probeY + 28 : Math.max(10, probeY - 28);
+    const dragDx = dragTargetX - probeX;
+    const dragDy = dragTargetY - probeY;
     const dragLen = Math.max(1, Math.hypot(dragDx, dragDy));
 
     await page.mouse.down();
@@ -1498,6 +1656,9 @@ try {
       type: 'png',
     });
     await page.mouse.up();
+    await sleep(120);
+    // Move pointer back outside the component so no stale hover/tilt/magnet transform remains.
+    await page.mouse.move(outPt.x, outPt.y);
     await sleep(120);
 
     const dragDelta = diffSnaps(beforeDrag, duringDrag);
@@ -1534,6 +1695,853 @@ try {
       pixelsChanged: dragShotDiff.meanAbsDiff > 0.004,
     };
 
+    // 4b. Dedicated behavioral evidence probes (accordion, dropdown, checkboxes, radiogroup, stepper).
+    const behavioral = probeReport.behavioralEvidence || (probeReport.behavioralEvidence = {});
+
+    const clickSelector = async (selector) => {
+      const loc = page.locator(selector).first();
+      const ok = await loc.click({ timeout: 1200 }).then(() => true).catch(() => false);
+      if (!ok) {
+        await page.evaluate((s) => {
+          const el = document.querySelector(s);
+          if (el && typeof el.click === 'function') el.click();
+        }, selector);
+      }
+    };
+
+    // 4b-1. Accordion: probe multi-open behavior and reveal hidden answer text.
+    const accordionMeta = await page.evaluate(({ sel }) => {
+      const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) >= 0.02 && r.width >= 2 && r.height >= 2;
+      };
+      const root = document.querySelector(sel);
+      if (!root) return { triggers: [] };
+      const isDropdownTrigger = (el) => {
+        const ha = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+        if (ha === 'menu' || ha === 'listbox' || ha === 'true') return true;
+        const cid = el.getAttribute('aria-controls');
+        if (cid) {
+          const t = document.getElementById(cid);
+          if (t && t.matches('[role="menu"], [role="listbox"]')) return true;
+        }
+        return false;
+      };
+      const raw = [...root.querySelectorAll('summary, [aria-expanded]')].filter(
+        (el) => isVisible(el) && !isDropdownTrigger(el) && (el.getAttribute('role') || '').toLowerCase() !== 'combobox',
+      );
+      const triggers = raw.map((el, i) => {
+        el.setAttribute('data-uui-acc', String(i));
+        const expanded =
+          el.getAttribute('aria-expanded') === 'true' ||
+          (el.tagName === 'SUMMARY' &&
+            el.parentElement?.tagName === 'DETAILS' &&
+            el.parentElement.hasAttribute('open'));
+        let panel = null;
+        const cid = el.getAttribute('aria-controls');
+        if (cid) {
+          try {
+            panel = document.getElementById(cid);
+          } catch {}
+        }
+        if (!panel && el.tagName === 'SUMMARY' && el.parentElement?.tagName === 'DETAILS') {
+          panel =
+            [...el.parentElement.children].find(
+              (c) => c !== el && c.tagName !== 'SUMMARY',
+            ) || el.parentElement;
+        }
+        if (!panel) panel = el.nextElementSibling;
+        if (!panel && el.parentElement) {
+          panel = el.parentElement.querySelector(
+            '[role="region"], [class*="panel"], [class*="content"], [class*="body"]',
+          );
+        }
+        const label = (el.getAttribute('aria-label') || el.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 80);
+        return {
+          index: i,
+          id: el.id || null,
+          label,
+          expanded,
+          panelId: panel?.id || null,
+          content: panel ? (panel.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600) : '',
+        };
+      });
+      return { triggers };
+    }, { sel: activeSel });
+
+    if (accordionMeta.triggers.length > 0) {
+      const readAccStates = () =>
+        page.evaluate(
+          ({ sel }) => {
+            const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) >= 0.02 && r.width >= 2 && r.height >= 2;
+      };
+            const root = document.querySelector(sel);
+            if (!root) return [];
+            return [...root.querySelectorAll('[data-uui-acc]')]
+              .filter(isVisible)
+              .map((el) => ({
+                idx: Number(el.getAttribute('data-uui-acc')),
+                expanded:
+                  el.getAttribute('aria-expanded') === 'true' ||
+                  (el.tagName === 'SUMMARY' &&
+                    el.parentElement?.tagName === 'DETAILS' &&
+                    el.parentElement.hasAttribute('open')),
+              }));
+          },
+          { sel: activeSel },
+        );
+      const readAccPanelText = (idx) =>
+        page.evaluate((i) => {
+          const el = document.querySelector(`[data-uui-acc="${i}"]`);
+          if (!el) return '';
+          let panel = null;
+          const cid = el.getAttribute('aria-controls');
+          if (cid) {
+            try {
+              panel = document.getElementById(cid);
+            } catch {}
+          }
+          if (!panel && el.tagName === 'SUMMARY' && el.parentElement?.tagName === 'DETAILS') {
+            panel =
+              [...el.parentElement.children].find(
+                (c) => c !== el && c.tagName !== 'SUMMARY',
+              ) || el.parentElement;
+          }
+          if (!panel) panel = el.nextElementSibling;
+          if (!panel && el.parentElement) {
+            panel = el.parentElement.querySelector(
+              '[role="region"], [class*="panel"], [class*="content"], [class*="body"]',
+            );
+          }
+          return panel ? (panel.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600) : '';
+        }, idx);
+
+      const initialAccStates = await readAccStates();
+      const stateByIndex = new Map(initialAccStates.map((s) => [s.idx, s.expanded]));
+      const isExpandedNow = async (idx) => {
+        const states = await readAccStates();
+        return Boolean(states.find((s) => s.idx === idx)?.expanded);
+      };
+
+      // Determine allowMultiple using the first two triggers.
+      let allowMultiple = null;
+      if (accordionMeta.triggers.length >= 2) {
+        const firstIdx = accordionMeta.triggers[0].index;
+        const secondIdx = accordionMeta.triggers[1].index;
+        if (!(await isExpandedNow(firstIdx))) {
+          await clickSelector(`[data-uui-acc="${firstIdx}"]`);
+          await sleep(150);
+        }
+        let firstOpen = await isExpandedNow(firstIdx);
+        let secondOpen = await isExpandedNow(secondIdx);
+        if (firstOpen) {
+          if (!secondOpen) {
+            await clickSelector(`[data-uui-acc="${secondIdx}"]`);
+            await sleep(150);
+            firstOpen = await isExpandedNow(firstIdx);
+            secondOpen = await isExpandedNow(secondIdx);
+          }
+          if (firstOpen && secondOpen) allowMultiple = true;
+          else if (!firstOpen && secondOpen) allowMultiple = false;
+        }
+      }
+
+      // Reveal answers for up to 4 triggers (click collapsed triggers, read newly revealed text).
+      const revealedByIndex = new Map();
+      const accProbeItems = [];
+      for (const t of accordionMeta.triggers.slice(0, 4)) {
+        const beforeOpen = await isExpandedNow(t.index);
+        if (!beforeOpen) {
+          await clickSelector(`[data-uui-acc="${t.index}"]`);
+          await sleep(150);
+        }
+        const afterOpen = await isExpandedNow(t.index);
+        let content = await readAccPanelText(t.index);
+        if (!content || content.length < t.content.length) content = t.content || content;
+        revealedByIndex.set(t.index, content);
+        accProbeItems.push({
+          index: t.index,
+          id: t.id,
+          triggerId: t.id,
+          panelId: t.panelId,
+          label: t.label,
+          expandedBefore: beforeOpen,
+          expandedAfter: afterOpen,
+          content,
+        });
+      }
+
+      // Restore initial expanded states cleanly (up to 3 passes).
+      for (let pass = 0; pass < 3; pass += 1) {
+        const current = await readAccStates();
+        const mismatched = current.filter((s) => stateByIndex.get(s.idx) !== s.expanded);
+        if (mismatched.length === 0) break;
+        for (const m of mismatched) {
+          await clickSelector(`[data-uui-acc="${m.idx}"]`);
+          await sleep(120);
+        }
+      }
+      const restoredStates = await readAccStates();
+      const accCtrl = (blueprint.controls || []).find((c) => c.kind === 'accordion');
+      const mergeBlueprintAccItem = (item, idx) => {
+        const bpItem = accCtrl?.items?.[idx];
+        if (!bpItem) return item;
+        return {
+          ...item,
+          id: bpItem.id ?? bpItem.triggerId ?? item.id,
+          triggerId: bpItem.triggerId ?? bpItem.id ?? item.triggerId,
+          panelId: bpItem.panelId ?? item.panelId,
+          label: bpItem.label || item.label,
+          title: bpItem.title || bpItem.label || item.title,
+          expanded: typeof bpItem.expanded === 'boolean' ? bpItem.expanded : item.expanded,
+        };
+      };
+      const accBehavior = {
+        kind: 'accordion',
+        labels: accordionMeta.triggers.map((t) => t.label),
+        items: accordionMeta.triggers
+          .map((t, idx) =>
+            mergeBlueprintAccItem(
+              {
+                id: t.id,
+                triggerId: t.id,
+                panelId: t.panelId,
+                label: t.label,
+                title: t.label,
+                expanded: t.expanded,
+                content: revealedByIndex.get(t.index) || t.content,
+              },
+              idx,
+            ),
+          ),
+        initialExpanded: initialAccStates.map((s) => s.expanded),
+        probedItems: accProbeItems.map((it, idx) => mergeBlueprintAccItem(it, idx)),
+        allowMultiple,
+        restored: restoredStates.every((s) => stateByIndex.get(s.idx) === s.expanded),
+        keyboardPattern: 'space-enter',
+      };
+      accBehavior.labels = accBehavior.items.map((it) => it.label);
+      behavioral.accordion = accBehavior;
+      if (accCtrl) {
+        if (typeof allowMultiple === 'boolean') accCtrl.allowMultiple = allowMultiple;
+        if (Array.isArray(accCtrl.items)) {
+          accCtrl.items = accCtrl.items.map((it, idx) => {
+            const measured =
+              accBehavior.items.find(
+                (b) => (it.id && b.id === it.id) || (it.triggerId && b.triggerId === it.triggerId),
+              ) || accBehavior.items[idx];
+            if (!measured) return it;
+            return {
+              ...it,
+              content:
+                measured.content && measured.content.length > String(it.content || '').length
+                  ? measured.content
+                  : it.content,
+            };
+          });
+        } else {
+          accCtrl.items = accBehavior.items;
+        }
+      }
+    }
+
+    // 4b-2. Dropdown: verify open/close toggle and menu item availability.
+    const dropdownMeta = await page.evaluate(({ sel }) => {
+      const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) >= 0.02 && r.width >= 2 && r.height >= 2;
+      };
+      const root = document.querySelector(sel);
+      if (!root) return null;
+      const triggers = [...root.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"], [aria-haspopup="true"], [aria-controls]')].filter(
+        (el) => {
+          if (!isVisible(el)) return false;
+          const ha = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+          if (ha === 'menu' || ha === 'listbox' || ha === 'true') return true;
+          const cid = el.getAttribute('aria-controls');
+          if (!cid) return false;
+          try {
+            const t = document.getElementById(cid);
+            return Boolean(t && t.matches('[role="menu"], [role="listbox"]'));
+          } catch {
+            return false;
+          }
+        },
+      );
+      if (!triggers.length) return null;
+      const trigger = triggers[0];
+      trigger.setAttribute('data-uui-dd-trigger', '1');
+      const cid = trigger.getAttribute('aria-controls');
+      let menu = null;
+      if (cid) {
+        try {
+          menu = document.getElementById(cid);
+        } catch {}
+      }
+      if (!menu && trigger.parentElement) {
+        menu = trigger.parentElement.querySelector('[role="menu"], [role="listbox"]');
+      }
+      if (
+        !menu &&
+        trigger.nextElementSibling &&
+        trigger.nextElementSibling.matches('[role="menu"], [role="listbox"]')
+      ) {
+        menu = trigger.nextElementSibling;
+      }
+      const menuVisible = (m) => {
+        if (!m) return false;
+        const st = getComputedStyle(m);
+        const r = m.getBoundingClientRect();
+        return !m.hidden && st.display !== 'none' && st.visibility !== 'hidden' && r.width >= 1 && r.height >= 1;
+      };
+      const itemEls = menu
+        ? [...menu.querySelectorAll('[role="menuitem"], [role="option"], button, a[href]')].filter(
+            (el, i, arr) => arr.indexOf(el) === i,
+          )
+        : [];
+      return {
+        triggerLabel: (trigger.getAttribute('aria-label') || trigger.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 80),
+        expanded: trigger.getAttribute('aria-expanded') === 'true' || menuVisible(menu),
+        menuId: menu?.id || null,
+        menuVisible: menuVisible(menu),
+        itemCount: itemEls.length,
+        items: itemEls.map((el) => ({
+          label: (el.getAttribute('aria-label') || el.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 80),
+          role: el.getAttribute('role') || null,
+        })),
+      };
+    }, { sel: activeSel });
+
+    if (dropdownMeta) {
+      const readDdState = () =>
+        page.evaluate(
+          ({ sel }) => {
+            const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) >= 0.02 && r.width >= 2 && r.height >= 2;
+      };
+            const root = document.querySelector(sel);
+            const trigger = root?.querySelector('[data-uui-dd-trigger="1"]');
+            if (!trigger) return { expanded: false, menuVisible: false, visibleItems: 0 };
+            const cid = trigger.getAttribute('aria-controls');
+            let menu = null;
+            if (cid) {
+              try {
+                menu = document.getElementById(cid);
+              } catch {}
+            }
+            if (!menu && trigger.parentElement) {
+              menu = trigger.parentElement.querySelector('[role="menu"], [role="listbox"]');
+            }
+            if (!menu && trigger.nextElementSibling?.matches?.('[role="menu"], [role="listbox"]')) {
+              menu = trigger.nextElementSibling;
+            }
+            const mVisible = (m) => {
+              if (!m) return false;
+              const st = getComputedStyle(m);
+              const r = m.getBoundingClientRect();
+              return !m.hidden && st.display !== 'none' && st.visibility !== 'hidden' && r.width >= 1 && r.height >= 1;
+            };
+            const items = menu
+              ? [...menu.querySelectorAll('[role="menuitem"], [role="option"], button, a[href]')].filter(
+                  (el, i, arr) => arr.indexOf(el) === i,
+                )
+              : [];
+            return {
+              expanded: trigger.getAttribute('aria-expanded') === 'true' || mVisible(menu),
+              menuVisible: mVisible(menu),
+              visibleItems: items.filter((el) => isVisible(el)).length,
+              items: items.map((el) => ({
+                label: (el.getAttribute('aria-label') || el.textContent || '')
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 80),
+                role: el.getAttribute('role') || null,
+              })),
+            };
+          },
+          { sel: activeSel },
+        );
+      const ddBefore = await readDdState();
+      await clickSelector('[data-uui-dd-trigger="1"]');
+      await sleep(160);
+      const ddAfter = await readDdState();
+      const ddToggled =
+        ddBefore.expanded !== ddAfter.expanded || ddBefore.menuVisible !== ddAfter.menuVisible;
+      // Conditionally-mounted menus only exist in the DOM while open: collect live items now,
+      // BEFORE restoring/closing the menu, and propagate them into the blueprint control.
+      const observedItems =
+        Array.isArray(ddAfter.items) && ddAfter.items.length > 0
+          ? ddAfter.items
+          : Array.isArray(ddBefore.items) && ddBefore.items.length > 0
+            ? ddBefore.items
+            : dropdownMeta.items || [];
+      const observedItemCount = observedItems.length;
+      if (observedItemCount > 0) {
+        const ddCtrlLive = (blueprint.controls || []).find((c) => c.kind === 'dropdown');
+        if (ddCtrlLive) {
+          const existingItems = Array.isArray(ddCtrlLive.items) ? ddCtrlLive.items : [];
+          ddCtrlLive.items = observedItems.map((it, idx) => ({
+            ...(existingItems[idx] || {}),
+            id: existingItems[idx]?.id ?? null,
+            label: it.label || existingItems[idx]?.label || '',
+            role: it.role || existingItems[idx]?.role || null,
+          }));
+        }
+      }
+      // Restore initial open/closed state.
+      if (ddToggled) {
+        await clickSelector('[data-uui-dd-trigger="1"]');
+        await sleep(140);
+      }
+      const ddRestored = await readDdState();
+      behavioral.dropdown = {
+        kind: 'dropdown',
+        triggerLabel: dropdownMeta.triggerLabel,
+        menuId: dropdownMeta.menuId,
+        expandedBefore: ddBefore.expanded,
+        expandedAfter: ddAfter.expanded,
+        menuVisibleBefore: ddBefore.menuVisible,
+        menuVisibleAfter: ddAfter.menuVisible,
+        visibleItemsBefore: ddBefore.visibleItems,
+        visibleItemsAfter: ddAfter.visibleItems,
+        itemCount: observedItemCount || dropdownMeta.itemCount,
+        items: observedItems,
+        toggled: ddToggled,
+        restored: ddRestored.expanded === ddBefore.expanded && ddRestored.menuVisible === ddBefore.menuVisible,
+      };
+      const ddCtrl = (blueprint.controls || []).find((c) => c.kind === 'dropdown');
+      if (ddCtrl) {
+        ddCtrl.expanded = ddBefore.expanded;
+        ddCtrl.toggled = ddToggled;
+        if (observedItemCount > 0) {
+          const existingItems = Array.isArray(ddCtrl.items) ? ddCtrl.items : [];
+          ddCtrl.items = observedItems.map((it, idx) => ({
+            ...(existingItems[idx] || {}),
+            id: existingItems[idx]?.id ?? null,
+            label: it.label || existingItems[idx]?.label || '',
+            role: it.role || existingItems[idx]?.role || null,
+          }));
+          behavioral.dropdown.items = ddCtrl.items.map((it) => ({
+            id: it.id ?? null,
+            label: it.label || '',
+            role: it.role || null,
+          }));
+        }
+      }
+    }
+
+    // 4b-3. Checkboxes: verify initial checked states + label association behavior.
+    const checkboxMeta = await page.evaluate(({ sel }) => {
+      const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) >= 0.02 && r.width >= 2 && r.height >= 2;
+      };
+      const root = document.querySelector(sel);
+      if (!root) return { items: [] };
+      const els = [...root.querySelectorAll('input[type="checkbox"], [role="checkbox"]')].filter(
+        (el) => isVisible(el) || (el.closest('label') && isVisible(el.closest('label'))),
+      );
+      const items = els.map((el, i) => {
+        el.setAttribute('data-uui-cb', String(i));
+        const isInput = el.tagName.toLowerCase() === 'input';
+        let label = null;
+        try {
+          if (el.labels && el.labels.length) label = el.labels[0];
+        } catch {}
+        if (!label) label = el.closest('label');
+        if (!label && el.id) {
+          try {
+            label = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          } catch {}
+        }
+        if (label) label.setAttribute('data-uui-cb-label', String(i));
+        return {
+          index: i,
+          id: el.id || null,
+          label: label
+            ? (label.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+            : (el.getAttribute('aria-label') || '').slice(0, 80),
+          checked: isInput
+            ? Boolean(el.checked)
+            : el.getAttribute('aria-checked') === 'true',
+          hasLabel: Boolean(label),
+        };
+      });
+      return { items };
+    }, { sel: activeSel });
+
+    if (checkboxMeta.items.length > 0) {
+      const readCbStates = () =>
+        page.evaluate((sel) => {
+          const root = document.querySelector(sel);
+          if (!root) return [];
+          return [...root.querySelectorAll('[data-uui-cb]')].map((el) => ({
+            idx: Number(el.getAttribute('data-uui-cb')),
+            checked:
+              el.tagName.toLowerCase() === 'input'
+                ? Boolean(el.checked)
+                : el.getAttribute('aria-checked') === 'true',
+          }));
+        }, activeSel);
+      const cbBefore = await readCbStates();
+      const target = checkboxMeta.items[0];
+      let labelTogglesInput = null;
+      let cbChanged = false;
+      let cbAfter = cbBefore;
+      const labelSelector = `[data-uui-cb-label="${target.index}"]`;
+      const labelExists = await page.locator(labelSelector).count().catch(() => 0);
+      if (labelExists > 0) {
+        await clickSelector(labelSelector);
+      } else {
+        await clickSelector(`[data-uui-cb="${target.index}"]`);
+      }
+      await sleep(150);
+      cbAfter = await readCbStates();
+      cbChanged = cbAfter.find((s) => s.idx === target.index)?.checked !== target.checked;
+      if (labelExists > 0) labelTogglesInput = cbChanged;
+      // Restore initial state.
+      if (cbChanged) {
+        if (labelExists > 0) await clickSelector(labelSelector);
+        else await clickSelector(`[data-uui-cb="${target.index}"]`);
+        await sleep(120);
+      }
+      const cbRestored = await readCbStates();
+      behavioral.checkboxes = {
+        kind: checkboxMeta.items.length > 1 ? 'checkbox-group' : 'checkbox',
+        count: checkboxMeta.items.length,
+        items: checkboxMeta.items.map((it) => {
+          const before = cbBefore.find((s) => s.idx === it.index);
+          const after = cbAfter.find((s) => s.idx === it.index);
+          return {
+            index: it.index,
+            id: it.id,
+            label: it.label,
+            checkedBefore: Boolean(before?.checked ?? it.checked),
+            checkedAfter: Boolean(after?.checked ?? it.checked),
+          };
+        }),
+        testedIndex: target.index,
+        labelTogglesInput,
+        changed: cbChanged,
+        restored: cbRestored.every(
+          (s) => s.checked === Boolean(cbBefore.find((b) => b.idx === s.idx)?.checked),
+        ),
+      };
+    }
+
+    // 4b-4. Radiogroup: verify exclusive selection behavior + restore.
+    const radioMeta = await page.evaluate(({ sel }) => {
+      const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) >= 0.02 && r.width >= 2 && r.height >= 2;
+      };
+      const root = document.querySelector(sel);
+      if (!root) return { items: [] };
+      const els = [...root.querySelectorAll('[role="radio"], input[type="radio"]')].filter(
+        (el) => isVisible(el) || (el.closest('label') && isVisible(el.closest('label'))),
+      );
+      const items = els.map((el, i) => {
+        el.setAttribute('data-uui-radio', String(i));
+        const isInput = el.tagName.toLowerCase() === 'input';
+        return {
+          index: i,
+          id: el.id || null,
+          checked: isInput
+            ? Boolean(el.checked)
+            : el.getAttribute('aria-checked') === 'true',
+          label: (
+            el.getAttribute('aria-label') ||
+            (isInput && el.labels?.[0] ? el.labels[0].textContent : '') ||
+            (el.closest('label')?.textContent || '') ||
+            el.textContent ||
+            ''
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 80),
+        };
+      });
+      return { items };
+    }, { sel: activeSel });
+
+    if (radioMeta.items.length > 0) {
+      const readRadioStates = () =>
+        page.evaluate((sel) => {
+          const root = document.querySelector(sel);
+          if (!root) return [];
+          return [...root.querySelectorAll('[data-uui-radio]')].map((el) => ({
+            idx: Number(el.getAttribute('data-uui-radio')),
+            checked:
+              el.tagName.toLowerCase() === 'input'
+                ? Boolean(el.checked)
+                : el.getAttribute('aria-checked') === 'true',
+          }));
+        }, activeSel);
+      // Use clean pre-probe blueprint radiogroup initial index if available (guards against accidental press/drag click drift).
+      const bpRadioCtrl = (blueprint.controls || []).find((c) => c.kind === 'radiogroup');
+      const bpInitialIdx =
+        bpRadioCtrl && Number.isInteger(bpRadioCtrl.activeIndex) && bpRadioCtrl.activeIndex >= 0 && bpRadioCtrl.activeIndex < radioMeta.items.length
+          ? bpRadioCtrl.activeIndex
+          : null;
+      if (bpInitialIdx !== null && !radioMeta.items[bpInitialIdx]?.checked) {
+        await clickSelector(`[data-uui-radio="${bpInitialIdx}"]`);
+        await sleep(130);
+        radioMeta.items.forEach((it, idx) => {
+          it.checked = idx === bpInitialIdx;
+        });
+      }
+      const initialIndex = Math.max(
+        0,
+        bpInitialIdx !== null ? bpInitialIdx : radioMeta.items.findIndex((it) => it.checked),
+      );
+      const initialHasChecked = bpInitialIdx !== null || radioMeta.items.some((it) => it.checked);
+      const clickIdx =
+        radioMeta.items.find((it) => !it.checked)?.index ??
+        (radioMeta.items.length > 1 ? 1 : 0);
+      await clickSelector(`[data-uui-radio="${clickIdx}"]`);
+      await sleep(150);
+      const afterRadioStates = await readRadioStates();
+      const checkedIdxAfter = afterRadioStates.find((s) => s.checked)?.idx ?? -1;
+      const selectionExclusive = afterRadioStates.filter((s) => s.checked).length === 1;
+      // Restore initial selection.
+      if (initialHasChecked && initialIndex !== clickIdx) {
+        await clickSelector(`[data-uui-radio="${initialIndex}"]`);
+        await sleep(130);
+      }
+      behavioral.radiogroup = {
+        kind: 'radiogroup',
+        count: radioMeta.items.length,
+        items: radioMeta.items,
+        initialIndex: initialHasChecked ? initialIndex : -1,
+        clickedIndex: clickIdx,
+        selectedAfterClick: checkedIdxAfter,
+        selectionExclusive,
+        changed: checkedIdxAfter === clickIdx,
+      };
+    }
+
+    // 4b-5. Stepper: click increment/decrement and verify numeric display change (+ restore).
+    const stepperCtrls = (blueprint.controls || []).filter((c) => c.kind === 'stepper');
+    let stepperCtrl = stepperCtrls[0] || null;
+    if (!stepperCtrl) {
+      // Fallback: infer a stepper from +/- buttons even if static numeric display detection missed.
+      const inferred = await page.evaluate(({ sel }) => {
+        const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) >= 0.02 && r.width >= 2 && r.height >= 2;
+      };
+        const root = document.querySelector(sel);
+        if (!root) return null;
+        const DEC = /^(?:[-−–—]\s*\d*\s*%?|decrease|decrement|minus|subtract|remove|lower)$/i;
+        const INC = /^(?:\+\s*\d*\s*%?|increase|increment|plus|add|raise)$/i;
+        const btns = [...root.querySelectorAll('button, [role="button"]')].filter(isVisible);
+        const find = (re) =>
+          btns.find((b) => {
+            const aria = (b.getAttribute('aria-label') || '').trim();
+            const txt = (b.textContent || '').trim();
+            return re.test(aria) || re.test(txt);
+          });
+        const inc = find(INC);
+        const dec = find(DEC);
+        if (!inc || !dec) return null;
+        inc.setAttribute('data-uui-step-inc', '1');
+        dec.setAttribute('data-uui-step-dec', '1');
+        return { found: true };
+      }, { sel: activeSel });
+      if (inferred?.found) {
+        {
+          const readRootNumericText = () =>
+            page.evaluate((sel) => {
+              const root = document.querySelector(sel);
+              if (!root) return '';
+              return (root.innerText || root.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+            }, activeSel);
+          const beforeText = await readRootNumericText();
+          const numsBefore = (beforeText.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+          await clickSelector('[data-uui-step-inc="1"]');
+          await sleep(150);
+          const afterIncText = await readRootNumericText();
+          const numsAfter = (afterIncText.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+          let changedIndex = -1;
+          for (let i = 0; i < Math.min(numsBefore.length, numsAfter.length); i += 1) {
+            if (numsBefore[i] !== numsAfter[i]) {
+              changedIndex = i;
+              break;
+            }
+          }
+          if (changedIndex >= 0) {
+            await clickSelector('[data-uui-step-dec="1"]');
+            await sleep(140);
+            const afterDecText = await readRootNumericText();
+            const numsAfterDec = (afterDecText.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+            const step = Math.abs(numsAfter[changedIndex] - numsBefore[changedIndex]);
+            stepperCtrl = {
+              kind: 'stepper',
+              labels: ['Stepper'],
+              activeIndex: 0,
+              value: numsBefore[changedIndex],
+              min: null,
+              max: null,
+              step: Number.isFinite(step) && step > 0 ? step : 1,
+              unit: '',
+              keyboardPattern: 'space-enter',
+            };
+            blueprint.controls = [...(blueprint.controls || []), stepperCtrl];
+            const initialText = beforeText;
+            behavioral.stepper = {
+              kind: 'stepper',
+              initialValue: numsBefore[changedIndex],
+              initialText,
+              afterIncrementValue: numsAfter[changedIndex],
+              afterIncrementText: afterIncText,
+              afterDecrementValue: numsAfterDec[changedIndex] ?? null,
+              afterDecrementText: afterDecText,
+              step: stepperCtrl.step,
+              min: null,
+              max: null,
+              unit: '',
+              changed: true,
+              restored: numsAfterDec[changedIndex] === numsBefore[changedIndex],
+            };
+          } else {
+            await clickSelector('[data-uui-step-dec="1"]');
+          }
+        }
+      }
+    } else {
+      const stepperMeta = await page.evaluate(
+        ({ sel, incSel, decSel, outSel }) => {
+          const isVisible = (el) => {
+        if (!(el instanceof Element)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) >= 0.02 && r.width >= 2 && r.height >= 2;
+      };
+          const q = (s) => {
+            try {
+              return s ? document.querySelector(s) : null;
+            } catch {
+              return null;
+            }
+          };
+          let inc = q(incSel);
+          let dec = q(decSel);
+          let out = q(outSel);
+          if (!inc || !dec || !out) {
+            const root = document.querySelector(sel);
+            if (!root) return { found: false };
+            const btns = [...root.querySelectorAll('button, [role="button"]')].filter(isVisible);
+            const DEC = /^(?:[-−–—]\s*\d*\s*%?|decrease|decrement|minus|subtract|remove|lower)$/i;
+            const INC = /^(?:\+\s*\d*\s*%?|increase|increment|plus|add|raise)$/i;
+            const find = (re) =>
+              btns.find((b) => {
+                const aria = (b.getAttribute('aria-label') || '').trim();
+                const txt = (b.textContent || '').trim();
+                return re.test(aria) || re.test(txt);
+              });
+            inc = inc || find(INC);
+            dec = dec || find(DEC);
+            out = out || root.querySelector('output');
+          }
+          if (!inc || !dec || !out) return { found: false };
+          inc.setAttribute('data-uui-step-inc', '1');
+          dec.setAttribute('data-uui-step-dec', '1');
+          out.setAttribute('data-uui-step-out', '1');
+          const read = (el) =>
+            el.tagName.toLowerCase() === 'output'
+              ? String(el.value ?? el.textContent ?? '').trim()
+              : String(el.textContent || '').trim();
+          return { found: true, initialText: read(out) };
+        },
+        {
+          sel: activeSel,
+          incSel: stepperCtrl.incrementSelector || null,
+          decSel: stepperCtrl.decrementSelector || null,
+          outSel: stepperCtrl.outputSelector || null,
+        },
+      );
+      if (stepperMeta.found) {
+        const readStepperText = () =>
+          page.evaluate(() => {
+            const el = document.querySelector('[data-uui-step-out="1"]');
+            if (!el) return '';
+            return el.tagName.toLowerCase() === 'output'
+              ? String(el.value ?? el.textContent ?? '').trim()
+              : String(el.textContent || '').trim();
+          });
+        await clickSelector('[data-uui-step-inc="1"]');
+        await sleep(150);
+        const afterIncText = await readStepperText();
+        await clickSelector('[data-uui-step-dec="1"]');
+        await sleep(150);
+        const afterDecText = await readStepperText();
+        const parseNum = (t) => {
+          const m = /(-?\d+(?:\.\d+)?)/.exec(String(t || ''));
+          return m ? Number(m[1]) : null;
+        };
+        const initialValue = parseNum(stepperMeta.initialText);
+        const afterIncValue = parseNum(afterIncText);
+        const afterDecValue = parseNum(afterDecText);
+        const changed =
+          initialValue !== null && afterIncValue !== null && initialValue !== afterIncValue;
+        const stepMeasured =
+          changed && initialValue !== null && afterIncValue !== null
+            ? Math.abs(afterIncValue - initialValue)
+            : Number(stepperCtrl.step) || 1;
+        behavioral.stepper = {
+          kind: 'stepper',
+          initialValue,
+          initialText: stepperMeta.initialText,
+          afterIncrementValue: afterIncValue,
+          afterIncrementText: afterIncText,
+          afterDecrementValue: afterDecValue,
+          afterDecrementText: afterDecText,
+          step: stepMeasured > 0 ? stepMeasured : 1,
+          min: stepperCtrl.min ?? null,
+          max: stepperCtrl.max ?? null,
+          unit: stepperCtrl.unit || '',
+          changed,
+          restored: afterDecValue === initialValue,
+        };
+        stepperCtrl.step = behavioral.stepper.step;
+        if (initialValue !== null) stepperCtrl.value = initialValue;
+        stepperCtrl.interactive = changed;
+      }
+    }
+    await page.evaluate(() => {
+      for (const el of document.querySelectorAll(
+        '[data-uui-step-inc], [data-uui-step-dec], [data-uui-step-out], [data-uui-acc], [data-uui-dd-trigger], [data-uui-cb], [data-uui-radio], [role="menuitem"], [role="option"]',
+      )) {
+        el.setAttribute('data-uui-skip-probe', '1');
+      }
+    });
+
     // 5. Safe interactive control state capture (tabs, toggles, accordions, buttons) + restore!
     const controlMeta = await page.evaluate((sel) => {
       const root = document.querySelector(sel);
@@ -1569,7 +2577,9 @@ try {
 
       const els = [
         ...root.querySelectorAll('[role="tab"], [role="switch"], button, summary, input[type="checkbox"], input[type="radio"]'),
-      ].slice(0, 6);
+      ]
+        .filter((el) => !el.hasAttribute('data-uui-skip-probe'))
+        .slice(0, 6);
 
       let initialSelectedStyles = null;
       let initialUnselectedStyles = null;
@@ -1643,7 +2653,7 @@ try {
       }, ctl.idx);
 
       await loc.click({ timeout: 2000 }).catch(() => {});
-      await sleep(140);
+      await sleep(280);
 
       const after = await page.evaluate((sel) => (document.querySelector(sel)?.innerText || '').slice(0, 240), activeSel);
       const afterAttrs = await page.evaluate((idx) => {
@@ -1697,26 +2707,28 @@ try {
         responded,
       });
 
-      if (responded && !capturedSelectedShot) {
-        capturedSelectedShot = true;
-        if (afterAttrs?.fullStyles) {
-          if (!capturedStates.selectedControl) capturedStates.selectedControl = afterAttrs.fullStyles;
-          if (!capturedStates.unselectedControl) capturedStates.unselectedControl = ctl.initialStyles;
-          const transitionDiff = {};
-          for (const [k, v] of Object.entries(afterAttrs.fullStyles)) {
-            if (ctl.initialStyles?.[k] !== v) transitionDiff[k] = v;
+      if (responded) {
+        if (!capturedSelectedShot) {
+          capturedSelectedShot = true;
+          if (afterAttrs?.fullStyles) {
+            if (!capturedStates.selectedControl) capturedStates.selectedControl = afterAttrs.fullStyles;
+            if (!capturedStates.unselectedControl) capturedStates.unselectedControl = ctl.initialStyles;
+            const transitionDiff = {};
+            for (const [k, v] of Object.entries(afterAttrs.fullStyles)) {
+              if (ctl.initialStyles?.[k] !== v) transitionDiff[k] = v;
+            }
+            if (Object.keys(transitionDiff).length > 0) {
+              capturedStates.selected = { ...(capturedStates.selected || {}), ...transitionDiff };
+            }
           }
-          if (Object.keys(transitionDiff).length > 0) {
-            capturedStates.selected = { ...(capturedStates.selected || {}), ...transitionDiff };
-          }
+          await page.screenshot({
+            path: join(outDir, 'selected.png'),
+            clip: { x: clipX, y: clipY, width: clipW, height: clipH },
+            type: 'png',
+          });
         }
-        await page.screenshot({
-          path: join(outDir, 'selected.png'),
-          clip: { x: clipX, y: clipY, width: clipW, height: clipH },
-          type: 'png',
-        });
 
-        // Restore original control state cleanly.
+        // Restore original control state cleanly after every responded probe.
         if (controlMeta.initialSelectedIdx >= 0 && controlMeta.initialSelectedIdx !== ctl.idx) {
           await page
             .locator(`[data-uui-ctl="${controlMeta.initialSelectedIdx}"]`)
@@ -1729,7 +2741,8 @@ try {
           ctl.tag === 'summary' ||
           beforeAttrs?.ariaPressed !== afterAttrs?.ariaPressed ||
           beforeAttrs?.ariaChecked !== afterAttrs?.ariaChecked ||
-          beforeAttrs?.ariaExpanded !== afterAttrs?.ariaExpanded
+          beforeAttrs?.ariaExpanded !== afterAttrs?.ariaExpanded ||
+          before !== after
         ) {
           await loc.click({ timeout: 2000 }).catch(() => {});
           await sleep(100);
@@ -1740,8 +2753,23 @@ try {
     // Clean up temporary probe attributes and disable navigation guard.
     await page.evaluate(() => {
       window.__uuiGuardActive = false;
-      for (const el of document.querySelectorAll('[data-uui-ctl]')) {
-        el.removeAttribute('data-uui-ctl');
+      for (const el of document.querySelectorAll(
+        '[data-uui-ctl], [data-uui-acc], [data-uui-dd-trigger], [data-uui-cb], [data-uui-cb-label], [data-uui-radio], [data-uui-step-inc], [data-uui-step-dec], [data-uui-step-out], [data-uui-skip-probe]',
+      )) {
+        for (const attr of [
+          'data-uui-ctl',
+          'data-uui-acc',
+          'data-uui-dd-trigger',
+          'data-uui-cb',
+          'data-uui-cb-label',
+          'data-uui-radio',
+          'data-uui-step-inc',
+          'data-uui-step-dec',
+          'data-uui-step-out',
+          'data-uui-skip-probe',
+        ]) {
+          el.removeAttribute(attr);
+        }
       }
     });
   }

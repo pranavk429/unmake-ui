@@ -386,6 +386,8 @@ export function browserExtractComponentBlueprint({
       textDecoration: s.textDecorationLine && s.textDecorationLine !== 'none' ? s.textDecorationLine : undefined,
       transition: s.transitionDuration && s.transitionDuration !== '0s' ? `${s.transitionProperty} ${s.transitionDuration} ${s.transitionTimingFunction}` : undefined,
       animation: s.animationName && s.animationName !== 'none' ? `${s.animationName} ${s.animationDuration} ${s.animationTimingFunction}` : undefined,
+      animationDirection: s.animationDirection && s.animationDirection !== 'normal' ? s.animationDirection : undefined,
+      animationDelay: s.animationDelay && s.animationDelay !== '0s' ? s.animationDelay : undefined,
     };
   };
 
@@ -426,6 +428,8 @@ export function browserExtractComponentBlueprint({
       zIndex: keep(s.zIndex, 'auto'),
       pointerEvents: keep(s.pointerEvents, 'auto'),
       animation: s.animationName && s.animationName !== 'none' ? `${s.animationName} ${s.animationDuration} ${s.animationTimingFunction}` : undefined,
+      animationDirection: s.animationDirection && s.animationDirection !== 'normal' ? s.animationDirection : undefined,
+      animationDelay: s.animationDelay && s.animationDelay !== '0s' ? s.animationDelay : undefined,
     };
     const cleaned = {};
     for (const [k, v] of Object.entries(out)) {
@@ -508,6 +512,11 @@ export function browserExtractComponentBlueprint({
     return '';
   };
 
+  const compactTextOf = (el, maxLen = 600) => {
+    if (!(el instanceof Element)) return '';
+    return String(el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+  };
+
   const parseBoolAttr = (el, attr) => {
     if (!el.hasAttribute(attr)) return null;
     const v = String(el.getAttribute(attr) || '').trim().toLowerCase();
@@ -536,9 +545,8 @@ export function browserExtractComponentBlueprint({
     })
     .slice(0, maxElements);
 
-  const elements = visibleCandidates.map((el, idx) => {
+  const semanticFieldsOf = (el) => {
     const tag = el.tagName.toLowerCase();
-    const text = directTextOf(el);
     const inputType = tag === 'input' ? (el.getAttribute('type') || 'text') : null;
     const ariaChecked = parseBoolAttr(el, 'aria-checked');
     const checked =
@@ -547,27 +555,137 @@ export function browserExtractComponentBlueprint({
         : tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')
           ? Boolean(el.checked)
           : null;
+    const rawValue =
+      tag === 'input' || tag === 'select' || tag === 'textarea'
+        ? String(el.value ?? '')
+        : tag === 'output'
+          ? String(el.value ?? el.textContent ?? '').trim()
+          : el.getAttribute('value');
+    return {
+      domId: el.id || null,
+      inputType,
+      ariaChecked: checked,
+      checked: checked !== null ? checked : undefined,
+      inputName: el.getAttribute('name') || null,
+      inputValue: rawValue !== null && rawValue !== undefined ? String(rawValue) : null,
+      placeholder: el.getAttribute('placeholder') || null,
+      disabled: Boolean(
+        el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true',
+      ),
+      required: Boolean(
+        el.required || el.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
+      ),
+      min: el.getAttribute('min') ?? null,
+      max: el.getAttribute('max') ?? null,
+      step: el.getAttribute('step') ?? null,
+      pattern: el.getAttribute('pattern') ?? null,
+      ...(tag === 'select'
+        ? {
+            options: [...el.querySelectorAll('option')].slice(0, 100).map((opt) => ({
+              value: String(opt.value ?? opt.getAttribute('value') ?? opt.textContent ?? '').slice(0, 400),
+              text: String(opt.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+              selected: Boolean(opt.selected),
+              disabled: Boolean(opt.disabled || opt.hasAttribute('disabled')),
+            })),
+          }
+        : {}),
+      ...(tag === 'label' ? { htmlFor: el.getAttribute('for') || el.htmlFor || null } : {}),
+      ...(tag === 'button' || (tag === 'input' && ['submit', 'reset', 'button'].includes(inputType || ''))
+        ? { buttonType: el.getAttribute('type') || (tag === 'button' ? 'submit' : null) }
+        : {}),
+    };
+  };
+
+  const elements = [];
+  const elementEls = [];
+  const elToNodeId = new Map();
+
+  const makeElementRecord = (el, idx, { hidden = false, controlledById = null } = {}) => {
+    const tag = el.tagName.toLowerCase();
+    const text = hidden ? compactTextOf(el, 600) : directTextOf(el);
     return {
       id: el.id || `node-${idx}`,
       index: idx,
       tag,
       role: el.getAttribute('role') || null,
       selector: selectorOf(el),
+      domId: el.id || null,
       rect: rectOf(el),
       text: text || undefined,
+      ...(hidden ? { fullText: compactTextOf(el, 1200) || undefined, hidden: true } : { hidden: false }),
       ariaSelected: parseBoolAttr(el, 'aria-selected'),
       ariaPressed: parseBoolAttr(el, 'aria-pressed'),
       ariaExpanded: parseBoolAttr(el, 'aria-expanded'),
-      ariaChecked: checked,
       ariaLabel: el.getAttribute('aria-label') || null,
       href: tag === 'a' ? el.getAttribute('href') : null,
-      inputType,
+      ...semanticFieldsOf(el),
+      ...(controlledById ? { controlledById } : {}),
       styles: pickStyles(el),
       pseudoBefore: pickPseudoStyles(el, '::before'),
       pseudoAfter: pickPseudoStyles(el, '::after'),
       svgMarkup: tag === 'svg' ? safeSvgMarkup(el, 4000) : null,
     };
+  };
+
+  visibleCandidates.forEach((el, idx) => {
+    const rec = makeElementRecord(el, idx, { hidden: false });
+    elements.push(rec);
+    elementEls.push(el);
+    elToNodeId.set(el, rec.id);
   });
+
+  // Adds an element (even hidden/display:none controlled panels or menu items) to the blueprint.
+  const ensureElementRecord = (el, { controlledById = null, forceHidden = false } = {}) => {
+    if (!(el instanceof Element)) return null;
+    if (elToNodeId.has(el)) {
+      const existingId = elToNodeId.get(el);
+      const rec = elements.find((r) => r.id === existingId);
+      if (rec) {
+        if (controlledById && !rec.controlledById) rec.controlledById = controlledById;
+        if (forceHidden) {
+          rec.hidden = true;
+          rec.fullText = rec.fullText || compactTextOf(el, 1200) || undefined;
+          if (!rec.text) rec.text = compactTextOf(el, 600) || undefined;
+        }
+      }
+      return existingId;
+    }
+    const hidden = forceHidden || !isVisible(el);
+    const idx = elements.length;
+    const rec = makeElementRecord(el, idx, { hidden, controlledById });
+    elements.push(rec);
+    elementEls.push(el);
+    elToNodeId.set(el, rec.id);
+    return rec.id;
+  };
+
+  const getAssociatedLabel = (el) => {
+    if (!(el instanceof Element)) return null;
+    const labels = [];
+    try {
+      if (el.labels && el.labels.length) labels.push(...el.labels);
+    } catch {}
+    const closest = el.closest('label');
+    if (closest && !labels.includes(closest)) labels.push(closest);
+    if (el.id) {
+      for (const l of root.querySelectorAll('label[for]')) {
+        if (l.getAttribute('for') === el.id && !labels.includes(l)) labels.push(l);
+      }
+      try {
+        const docLabel = document.querySelector(`label[for="${cssEscape(el.id)}"]`);
+        if (docLabel && !labels.includes(docLabel)) labels.push(docLabel);
+      } catch {}
+    }
+    return labels[0] || null;
+  };
+
+  const labelTextOf = (label, fallback = '') => {
+    if (!(label instanceof Element)) return fallback;
+    const t = String(label.textContent || '').replace(/\s+/g, ' ').trim();
+    if (t) return t.slice(0, 80);
+    const aria = (label.getAttribute('aria-label') || '').trim();
+    return aria ? aria.slice(0, 80) : fallback;
+  };
 
   // Bounded semantic DOM tree (max 40 nodes, depth <= 5).
   let treeNodeCount = 0;
@@ -584,7 +702,6 @@ export function browserExtractComponentBlueprint({
     treeNodeCount += 1;
 
     const r = el.getBoundingClientRect();
-    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text') : null;
     const node = {
       id: myId,
       tag,
@@ -595,7 +712,7 @@ export function browserExtractComponentBlueprint({
       ariaExpanded: parseBoolAttr(el, 'aria-expanded'),
       ariaLabel: el.getAttribute('aria-label') || null,
       href: tag === 'a' ? el.getAttribute('href') : null,
-      inputType,
+      ...semanticFieldsOf(el),
       rect: {
         x: round1(r.left - rootRect.left),
         y: round1(r.top - rootRect.top),
@@ -647,6 +764,73 @@ export function browserExtractComponentBlueprint({
     }
     return false;
   };
+  const hasExplicitSelectionState = (el) => {
+    if (
+      el.hasAttribute('aria-pressed') ||
+      el.hasAttribute('aria-selected') ||
+      el.hasAttribute('aria-checked')
+    ) {
+      return true;
+    }
+    const ds = (el.getAttribute('data-state') || '').toLowerCase();
+    if (ds === 'active' || ds === 'on' || ds === 'checked' || ds === 'open') return true;
+    if (el.getAttribute('data-active') === 'true') return true;
+    if (
+      el.classList &&
+      (el.classList.contains('active') ||
+        el.classList.contains('is-active') ||
+        el.classList.contains('selected'))
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const isDisabledEl = (el) =>
+    Boolean(el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true');
+
+  const findControlledPanel = (trigger) => {
+    const controlsId = trigger.getAttribute('aria-controls');
+    if (controlsId) {
+      let byId = null;
+      try {
+        byId = document.getElementById(controlsId);
+      } catch {}
+      if (!byId) {
+        try {
+          byId = root.querySelector(`#${cssEscape(controlsId)}`);
+        } catch {}
+      }
+      if (byId) return byId;
+    }
+    if (trigger.tagName.toLowerCase() === 'summary') {
+      const details = trigger.parentElement;
+      if (details && details.tagName.toLowerCase() === 'details') {
+        const kids = [...details.children].filter(
+          (c) => c !== trigger && c.tagName.toLowerCase() !== 'summary',
+        );
+        return kids[0] || details;
+      }
+    }
+    let sib = trigger.nextElementSibling;
+    while (sib) {
+      const sibTag = sib.tagName.toLowerCase();
+      if (sibTag !== 'script' && sibTag !== 'style') {
+        if (!sib.matches('button, summary, [aria-expanded]')) return sib;
+      }
+      sib = sib.nextElementSibling;
+    }
+    const parent = trigger.parentElement;
+    if (parent && parent !== root) {
+      const candidates = parent.querySelectorAll(
+        '[role="region"], .panel, [class*="panel"], [class*="content"], [class*="body"]',
+      );
+      for (const c of candidates) {
+        if (c === trigger || c.contains(trigger)) continue;
+        return c;
+      }
+    }
+    return null;
+  };
 
   // 1. Tabs ([role="tab"])
   const tabEls = [...root.querySelectorAll('[role="tab"]')].filter(isVisible);
@@ -663,81 +847,649 @@ export function browserExtractComponentBlueprint({
     });
   }
 
-  // 2. Toggle ([role="switch"] or checkbox)
-  const toggleEls = [
-    ...(root.getAttribute('role') === 'switch' ? [root] : []),
-    ...root.querySelectorAll('[role="switch"], input[type="checkbox"]'),
-  ].filter((e) => !claimedControlEls.has(e) && isVisible(e));
-  for (const sw of toggleEls.slice(0, 4)) {
-    claimedControlEls.add(sw);
-    const checked =
-      sw.getAttribute('aria-checked') === 'true' ||
-      (sw.tagName === 'INPUT' && Boolean(sw.checked)) ||
-      isControlActive(sw);
+  // 2. Dropdowns ([aria-haspopup="menu"|"listbox"] / [role="menu"] / [role="listbox"])
+  //    MUST be detected before accordions so a menu trigger with aria-expanded is never lumped into an accordion.
+  const dropdownTriggers = [];
+  const seenDropdownTriggers = new Set();
+  const addDropdownTrigger = (t) => {
+    if (!(t instanceof Element)) return;
+    if (!root.contains(t) || seenDropdownTriggers.has(t) || claimedControlEls.has(t)) return;
+    seenDropdownTriggers.add(t);
+    dropdownTriggers.push(t);
+  };
+  for (const t of root.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="listbox"], [aria-haspopup="true"]')) {
+    if (isVisible(t)) addDropdownTrigger(t);
+  }
+  const menuEls = [...root.querySelectorAll('[role="menu"], [role="listbox"]')];
+  for (const t of root.querySelectorAll('[aria-controls]')) {
+    if (!isVisible(t) || claimedControlEls.has(t)) continue;
+    const cid = t.getAttribute('aria-controls');
+    if (!cid) continue;
+    let target = null;
+    try {
+      target = document.getElementById(cid);
+    } catch {}
+    if (!target) continue;
+    if (target.matches('[role="menu"], [role="listbox"]')) addDropdownTrigger(t);
+  }
+  for (const m of menuEls) {
+    if (dropdownTriggers.length > 0) continue;
+    let cand = null;
+    if (m.previousElementSibling && m.previousElementSibling.matches('button, [role="button"], [aria-expanded]')) {
+      cand = m.previousElementSibling;
+    }
+    if (!cand && m.parentElement) {
+      cand = m.parentElement.querySelector('button, [role="button"], [aria-expanded]');
+    }
+    if (cand && isVisible(cand)) addDropdownTrigger(cand);
+  }
+  for (const trigger of dropdownTriggers.slice(0, 4)) {
+    if (claimedControlEls.has(trigger) || !isVisible(trigger)) continue;
+    let menu = null;
+    const cid = trigger.getAttribute('aria-controls');
+    if (cid) {
+      try {
+        menu = document.getElementById(cid);
+      } catch {}
+    }
+    if (!menu && trigger.nextElementSibling && trigger.nextElementSibling.matches('[role="menu"], [role="listbox"]')) {
+      menu = trigger.nextElementSibling;
+    }
+    if (!menu && trigger.parentElement) {
+      menu = trigger.parentElement.querySelector('[role="menu"], [role="listbox"]');
+    }
+    if (!menu && trigger.getAttribute('aria-haspopup')) {
+      menu = root.querySelector('[role="menu"], [role="listbox"]');
+    }
+    const expanded =
+      trigger.getAttribute('aria-expanded') === 'true' || (menu ? isVisible(menu) : false);
+    const triggerId = elToNodeId.get(trigger) || ensureElementRecord(trigger) || null;
+    let menuId = null;
+    let itemEls = [];
+    if (menu) {
+      menuId = elToNodeId.get(menu) || ensureElementRecord(menu, { controlledById: triggerId });
+      itemEls = [
+        ...menu.querySelectorAll(
+          '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], button, a[href]',
+        ),
+      ].filter(
+        (el, i, arr) => arr.indexOf(el) === i && !el.querySelector('[role="menuitem"], [role="option"]'),
+      );
+      if (itemEls.length === 0) {
+        itemEls = [...menu.querySelectorAll('button, a[href], li, [tabindex]')].filter(
+          (el, i, arr) => arr.indexOf(el) === i,
+        );
+      }
+    }
+    const items = itemEls.slice(0, 24).map((item) => {
+      const itemId = elToNodeId.get(item) || ensureElementRecord(item, { controlledById: triggerId });
+      const itemLabel = (
+        item.getAttribute('aria-label') ||
+        item.textContent ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80);
+      return {
+        id: itemId,
+        label: itemLabel,
+        role:
+          item.getAttribute('role') ||
+          (item.tagName.toLowerCase() === 'a' ? 'menuitem' : null),
+        ...(item.hasAttribute('aria-selected')
+          ? { selected: item.getAttribute('aria-selected') === 'true' }
+          : {}),
+        ...(isDisabledEl(item) ? { disabled: true } : {}),
+      };
+    });
+    itemEls.forEach((e) => claimedControlEls.add(e));
+    claimedControlEls.add(trigger);
     controls.push({
-      kind: 'toggle',
-      labels: [labelOf(sw, 'Toggle')],
+      kind: 'dropdown',
+      labels: [labelOf(trigger, 'Menu')],
       activeIndex: 0,
-      checked,
+      triggerId,
+      menuId,
+      triggerLabel: labelOf(trigger, 'Menu'),
+      expanded,
+      items,
+      keyboardPattern: 'arrow-vertical',
+    });
+  }
+
+  // 3. Accordion (summary or [aria-expanded]) — extract hidden panel answers too!
+  const accEls = [...root.querySelectorAll('summary, [aria-expanded]')].filter(
+    (e) => !claimedControlEls.has(e) && isVisible(e),
+  );
+  if (accEls.length > 0) {
+    accEls.forEach((e) => claimedControlEls.add(e));
+    const items = accEls.slice(0, 12).map((e, i) => {
+      const triggerId = elToNodeId.get(e) || ensureElementRecord(e) || null;
+      const label = labelOf(e, `Section ${i + 1}`);
+      const expanded =
+        e.getAttribute('aria-expanded') === 'true' ||
+        (e.tagName === 'SUMMARY' &&
+          e.parentElement?.tagName.toLowerCase() === 'details' &&
+          e.parentElement.hasAttribute('open'));
+      const panel = findControlledPanel(e);
+      let panelId = null;
+      let content = '';
+      if (panel) {
+        const panelHidden =
+          !expanded &&
+          (e.tagName === 'SUMMARY' || !isVisible(panel) || Boolean(panel.closest('details:not([open])')));
+        panelId =
+          elToNodeId.get(panel) ||
+          ensureElementRecord(panel, { controlledById: triggerId, forceHidden: panelHidden });
+        if (panelHidden) {
+          const rec = elements.find((r) => r.id === panelId);
+          if (rec) {
+            rec.hidden = true;
+            rec.fullText = rec.fullText || compactTextOf(panel, 1200) || undefined;
+          }
+        }
+        if (e.tagName === 'SUMMARY' && panel.tagName.toLowerCase() === 'details') {
+          const full = compactTextOf(panel);
+          const title = compactTextOf(e);
+          content = title && full.startsWith(title) ? full.slice(title.length).trim() : full;
+        } else {
+          content = compactTextOf(panel);
+        }
+        if (panelId) {
+          const rec = elements.find((r) => r.id === panelId);
+          if (rec) {
+            if (!rec.controlledById) rec.controlledById = triggerId;
+            rec.panelId = rec.panelId || panelId;
+          }
+        }
+      }
+      return {
+        id: triggerId,
+        triggerId,
+        panelId,
+        label,
+        title: label,
+        expanded,
+        content,
+      };
+    });
+    const activeIdx = Math.max(0, items.findIndex((it) => it.expanded));
+    controls.push({
+      kind: 'accordion',
+      labels: items.map((it) => it.label),
+      activeIndex: activeIdx,
+      items,
       keyboardPattern: 'space-enter',
     });
   }
 
-  // 3. Slider ([role="slider"] or input[type="range"])
+  // 4. Radiogroups ([role="radiogroup"], [role="radio"], input[type="radio"]) — BEFORE segmented/buttons!
+  // Group independently by input[name] and nearest [role="radiogroup"] / <fieldset> ancestor so
+  // two separate radio groups in one component never merge into a single group.
+  const radioEls = [...root.querySelectorAll('[role="radio"], input[type="radio"]')].filter(
+    (e) =>
+      !claimedControlEls.has(e) &&
+      (isVisible(e) ||
+        (e.labels && [...e.labels].some(isVisible)) ||
+        (e.closest('label') ? isVisible(e.closest('label')) : false)),
+  );
+  if (radioEls.length >= 1) {
+    const radioAncestorKeys = new Map();
+    const radioBuckets = new Map();
+    const radioBucketKeyOf = (el) => {
+      const name = (el.getAttribute('name') || '').trim();
+      const anc = el.closest('[role="radiogroup"], fieldset');
+      let ancKey = '';
+      if (anc && root.contains(anc)) {
+        if (!radioAncestorKeys.has(anc)) radioAncestorKeys.set(anc, `anc${radioAncestorKeys.size}`);
+        ancKey = radioAncestorKeys.get(anc);
+      } else if (root.getAttribute('role') === 'radiogroup') {
+        ancKey = 'root';
+      }
+      return `${name ? `name:${name}` : ''}|${ancKey}`;
+    };
+    for (const el of radioEls) {
+      const key = radioBucketKeyOf(el);
+      if (!radioBuckets.has(key)) {
+        const anc = el.closest('[role="radiogroup"], fieldset');
+        radioBuckets.set(key, {
+          key,
+          root: anc && root.contains(anc) ? anc : root.getAttribute('role') === 'radiogroup' ? root : null,
+          els: [],
+        });
+      }
+      radioBuckets.get(key).els.push(el);
+    }
+    let radioGroupIdx = 0;
+    for (const bucket of radioBuckets.values()) {
+      const groupId = `radio-group-${radioGroupIdx}`;
+      radioGroupIdx += 1;
+      const groupEls = bucket.els;
+      const radioGroupRoot = bucket.root;
+      const items = groupEls.slice(0, 16).map((el, i) => {
+        const isInput = el.tagName.toLowerCase() === 'input';
+        const labelEl = getAssociatedLabel(el);
+        const nodeId = elToNodeId.get(el) || ensureElementRecord(el) || null;
+        const labelNodeId = labelEl
+          ? elToNodeId.get(labelEl) || ensureElementRecord(labelEl, { controlledById: nodeId })
+          : null;
+        const label = labelEl
+          ? labelTextOf(labelEl, el.getAttribute('aria-label') || `Option ${i + 1}`)
+          : isInput
+            ? el.getAttribute('aria-label') || `Option ${i + 1}`
+            : labelOf(el, `Option ${i + 1}`);
+        const checked = isInput
+          ? Boolean(el.checked)
+          : el.getAttribute('aria-checked') === 'true' || isControlActive(el);
+        return {
+          id: nodeId,
+          label,
+          checked,
+          disabled: isDisabledEl(el),
+          inputBased: isInput,
+          labelNodeId,
+          radioGroup: groupId,
+          ...(el.getAttribute('name') ? { name: el.getAttribute('name') } : {}),
+          ...(el.getAttribute('value') ? { value: el.getAttribute('value') } : {}),
+        };
+      });
+      groupEls.forEach((e) => {
+        claimedControlEls.add(e);
+        const recId = elToNodeId.get(e);
+        if (recId) {
+          const rec = elements.find((r) => r.id === recId);
+          if (rec) rec.radioGroup = groupId;
+        }
+      });
+      const activeIdx = Math.max(0, items.findIndex((it) => it.checked));
+      const orientAttr = radioGroupRoot?.getAttribute('aria-orientation');
+      let keyboardPattern =
+        orientAttr === 'horizontal'
+          ? 'arrow-horizontal'
+          : orientAttr === 'vertical'
+            ? 'arrow-vertical'
+            : 'arrow-vertical';
+      if (!orientAttr && groupEls.length >= 2) {
+        const r0 = groupEls[0].getBoundingClientRect();
+        const r1 = groupEls[1].getBoundingClientRect();
+        const dx = Math.abs(r1.left + r1.width / 2 - (r0.left + r0.width / 2));
+        const dy = Math.abs(r1.top + r1.height / 2 - (r0.top + r0.height / 2));
+        keyboardPattern = dx > dy ? 'arrow-horizontal' : 'arrow-vertical';
+      }
+      controls.push({
+        kind: 'radiogroup',
+        labels: items.map((it) => it.label),
+        activeIndex: activeIdx,
+        items,
+        value: items[activeIdx]?.label || null,
+        keyboardPattern,
+        radioGroup: groupId,
+      });
+    }
+  }
+
+  // 5. Checkboxes: multi-checkbox groups (or checkboxes inside a fieldset/form) are NEVER collapsed into a single toggle.
+  const checkboxEls = [...root.querySelectorAll('input[type="checkbox"], [role="checkbox"]')].filter(
+    (e) =>
+      !claimedControlEls.has(e) &&
+      (isVisible(e) ||
+        (e.labels && [...e.labels].some(isVisible)) ||
+        (e.closest('label') ? isVisible(e.closest('label')) : false)),
+  );
+  if (checkboxEls.length > 0) {
+    const underFormOrFieldset = checkboxEls.some((el) => el.closest('fieldset, form'));
+    const asGroup = checkboxEls.length >= 2 || underFormOrFieldset;
+    if (asGroup) {
+      const items = checkboxEls.slice(0, 24).map((el, i) => {
+        const isInput = el.tagName.toLowerCase() === 'input';
+        const labelEl = getAssociatedLabel(el);
+        const nodeId = elToNodeId.get(el) || ensureElementRecord(el) || null;
+        const labelNodeId = labelEl
+          ? elToNodeId.get(labelEl) || ensureElementRecord(labelEl, { controlledById: nodeId })
+          : null;
+        const label = labelEl
+          ? labelTextOf(labelEl, el.getAttribute('aria-label') || `Option ${i + 1}`)
+          : el.getAttribute('aria-label') || labelOf(el, `Option ${i + 1}`);
+        const checked = isInput
+          ? Boolean(el.checked)
+          : el.getAttribute('aria-checked') === 'true' || isControlActive(el);
+        return {
+          id: nodeId,
+          label,
+          checked,
+          disabled: isDisabledEl(el),
+          labelNodeId,
+          inputBased: isInput,
+          ...(el.getAttribute('name') ? { name: el.getAttribute('name') } : {}),
+          ...(el.getAttribute('value') ? { value: el.getAttribute('value') } : {}),
+        };
+      });
+      checkboxEls.forEach((e) => claimedControlEls.add(e));
+      const activeIdx = items.findIndex((it) => it.checked);
+      controls.push({
+        kind: 'checkbox-group',
+        labels: items.map((it) => it.label),
+        activeIndex: Math.max(0, activeIdx),
+        items,
+        keyboardPattern: 'space-enter',
+      });
+    } else if (checkboxEls.length === 1) {
+      // Single custom role="checkbox" keeps checkbox semantics (never forced into role="switch").
+      const cb = checkboxEls[0];
+      const isInput = cb.tagName.toLowerCase() === 'input';
+      const roleAttr = (cb.getAttribute('role') || '').toLowerCase();
+      if (!isInput && roleAttr === 'checkbox') {
+        const labelEl = getAssociatedLabel(cb);
+        const nodeId = elToNodeId.get(cb) || ensureElementRecord(cb) || null;
+        const labelNodeId = labelEl
+          ? elToNodeId.get(labelEl) || ensureElementRecord(labelEl, { controlledById: nodeId })
+          : null;
+        const label = labelEl
+          ? labelTextOf(labelEl, cb.getAttribute('aria-label') || 'Checkbox')
+          : cb.getAttribute('aria-label') || labelOf(cb, 'Checkbox');
+        const checked = cb.getAttribute('aria-checked') === 'true' || isControlActive(cb);
+        claimedControlEls.add(cb);
+        controls.push({
+          kind: 'checkbox',
+          labels: [label],
+          activeIndex: 0,
+          checked,
+          ...(nodeId ? { nodeId } : {}),
+          ...(labelNodeId ? { labelNodeId } : {}),
+          keyboardPattern: 'space-enter',
+        });
+      }
+    }
+  }
+
+  // 6. Toggle ([role="switch"] or single checkbox / [role="checkbox"])
+  const toggleEls = [
+    ...(root.getAttribute('role') === 'switch' ? [root] : []),
+    ...root.querySelectorAll('[role="switch"], [role="checkbox"], input[type="checkbox"]'),
+  ].filter((e) => !claimedControlEls.has(e) && isVisible(e));
+  for (const sw of toggleEls.slice(0, 4)) {
+    claimedControlEls.add(sw);
+    const isInput = sw.tagName.toLowerCase() === 'input';
+    const labelEl = getAssociatedLabel(sw);
+    const nodeId = elToNodeId.get(sw) || ensureElementRecord(sw) || null;
+    const labelNodeId = labelEl
+      ? elToNodeId.get(labelEl) || ensureElementRecord(labelEl, { controlledById: nodeId })
+      : null;
+    const checked =
+      sw.getAttribute('aria-checked') === 'true' ||
+      (isInput && Boolean(sw.checked)) ||
+      isControlActive(sw);
+    controls.push({
+      kind: 'toggle',
+      labels: [
+        labelEl
+          ? labelTextOf(labelEl, sw.getAttribute('aria-label') || 'Toggle')
+          : labelOf(sw, 'Toggle'),
+      ],
+      activeIndex: 0,
+      checked,
+      ...(nodeId ? { nodeId } : {}),
+      ...(labelNodeId ? { labelNodeId } : {}),
+      keyboardPattern: 'space-enter',
+    });
+  }
+
+  // 7. Slider ([role="slider"] or input[type="range"])
   const sliderEls = [
     ...(root.getAttribute('role') === 'slider' ? [root] : []),
     ...root.querySelectorAll('[role="slider"], input[type="range"]'),
   ].filter((e) => !claimedControlEls.has(e) && isVisible(e));
   for (const sl of sliderEls.slice(0, 4)) {
     claimedControlEls.add(sl);
+    const isInput = sl.tagName.toLowerCase() === 'input';
+    const labelEl = getAssociatedLabel(sl);
     controls.push({
       kind: 'slider',
-      labels: [labelOf(sl, 'Slider')],
+      labels: [
+        labelEl
+          ? labelTextOf(labelEl, sl.getAttribute('aria-label') || 'Slider')
+          : labelOf(sl, 'Slider'),
+      ],
       activeIndex: 0,
-      keyboardPattern: sl.getAttribute('aria-orientation') === 'vertical' ? 'arrow-vertical' : 'arrow-horizontal',
+      ...(isInput
+        ? {
+            value: Number(sl.value),
+            min: sl.getAttribute('min') !== null ? Number(sl.getAttribute('min')) : null,
+            max: sl.getAttribute('max') !== null ? Number(sl.getAttribute('max')) : null,
+            step: sl.getAttribute('step') !== null ? Number(sl.getAttribute('step')) : null,
+          }
+        : {}),
+      keyboardPattern:
+        sl.getAttribute('aria-orientation') === 'vertical' ? 'arrow-vertical' : 'arrow-horizontal',
     });
   }
 
-  // 4. Accordion (summary or [aria-expanded])
-  const accEls = [...root.querySelectorAll('summary, [aria-expanded]')].filter(
+  // 8. Stepper / quantity counter (output or numeric display + decrement/increment buttons)
+  const DEC_LABEL_RE = /^(?:[-−–—]\s*\d*\s*%?|decrease|decrement|minus|subtract|remove|lower)$/i;
+  const INC_LABEL_RE = /^(?:\+\s*\d*\s*%?|increase|increment|plus|add|raise)$/i;
+  const buttonTexts = (b) => ({
+    aria: (b.getAttribute('aria-label') || '').trim(),
+    txt: (b.innerText || b.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 40),
+  });
+  const unclaimedButtons = [...root.querySelectorAll('button, [role="button"]')].filter(
     (e) => !claimedControlEls.has(e) && isVisible(e),
   );
-  if (accEls.length > 0) {
-    accEls.forEach((e) => claimedControlEls.add(e));
-    const activeIdx = Math.max(
-      0,
-      accEls.findIndex(
-        (e) =>
-          e.getAttribute('aria-expanded') === 'true' ||
-          (e.tagName === 'SUMMARY' && e.parentElement?.hasAttribute('open')),
+  const decButtons = unclaimedButtons.filter((b) => {
+    const { aria, txt } = buttonTexts(b);
+    return DEC_LABEL_RE.test(aria) || DEC_LABEL_RE.test(txt);
+  });
+  const incButtons = unclaimedButtons.filter((b) => {
+    const { aria, txt } = buttonTexts(b);
+    return INC_LABEL_RE.test(aria) || INC_LABEL_RE.test(txt);
+  });
+  const findNumericDisplay = (container) => {
+    if (!container) return null;
+    const outputs = [...container.querySelectorAll('output')].filter((o) => !o.closest('button'));
+    if (outputs.length) return outputs[0];
+    const candidateEls = [
+      ...container.querySelectorAll(
+        'span, strong, b, em, div, p, code, kbd, [data-value], [aria-live], svg text',
       ),
+    ].filter((el) => !el.closest('button') && !el.closest('output'));
+    for (const el of candidateEls) {
+      if (el.children.length > 0) continue;
+      if (!isVisible(el) && el.tagName.toLowerCase() !== 'text') continue;
+      const t = compactTextOf(el, 40);
+      if (/^-?\d+(?:\.\d+)?\s*(?:%|[a-zA-Z]{1,4})?$/.test(t)) return el;
+    }
+    return null;
+  };
+  const usedStepperBtns = new Set();
+  const stepperGroups = [];
+  for (const dec of decButtons) {
+    if (usedStepperBtns.has(dec)) continue;
+    let container = dec.parentElement;
+    let inc = incButtons.find(
+      (b) => b !== dec && b.parentElement === container && !usedStepperBtns.has(b),
     );
+    let display = findNumericDisplay(container);
+    let climb = 0;
+    while ((!inc || !display) && container && container !== root && climb < 2) {
+      container = container.parentElement;
+      climb += 1;
+      if (!inc) {
+        inc = incButtons.find(
+          (b) => b !== dec && container.contains(b) && !usedStepperBtns.has(b),
+        );
+      }
+      if (!display) display = findNumericDisplay(container);
+    }
+    if (!inc) {
+      inc = incButtons.find(
+        (b) => b !== dec && container && container.contains(b) && !usedStepperBtns.has(b),
+      );
+    }
+    if (!inc || !display) continue;
+    if (container && container.contains(dec) && container.contains(inc)) {
+      usedStepperBtns.add(dec);
+      usedStepperBtns.add(inc);
+      stepperGroups.push({ container, dec, inc, display });
+    }
+  }
+  for (const { container, dec, inc, display } of stepperGroups.slice(0, 4)) {
+    if (claimedControlEls.has(dec) || claimedControlEls.has(inc)) continue;
+    const displayTag = display.tagName.toLowerCase();
+    const displayText =
+      displayTag === 'output'
+        ? String(display.value ?? display.textContent ?? '').trim()
+        : compactTextOf(display, 40);
+    const numMatch = /(-?\d+(?:\.\d+)?)\s*([%a-zA-Z$€£]*)/.exec(displayText);
+    const value = numMatch ? Number(numMatch[1]) : null;
+    const unit = numMatch && numMatch[2] ? numMatch[2].trim() : '';
+    const decInfo = buttonTexts(dec);
+    const incInfo = buttonTexts(inc);
+    const decText = compactTextOf(dec, 40);
+    const incText = compactTextOf(inc, 40);
+    const parseStepNum = (s) => {
+      const m = /(\d+(?:\.\d+)?)/.exec(String(s || ''));
+      return m ? Number(m[1]) : null;
+    };
+    let step = 1;
+    const sInc = parseStepNum(incInfo.aria) ?? parseStepNum(incText);
+    if (sInc !== null && sInc > 0 && (incText.includes('%') || incInfo.aria.includes('%') || unit === '%')) {
+      step = sInc;
+    } else if (sInc !== null && sInc > 0 && sInc !== 1) {
+      step = sInc;
+    }
+    const parseOptNum = (raw) =>
+      raw !== null && raw !== undefined && raw !== '' && Number.isFinite(Number(raw))
+        ? Number(raw)
+        : null;
+    const minAttr =
+      display.getAttribute('min') ?? display.getAttribute('data-min') ?? container.getAttribute('data-min');
+    const maxAttr =
+      display.getAttribute('max') ?? display.getAttribute('data-max') ?? container.getAttribute('data-max');
+    const containerId = elToNodeId.get(container) || ensureElementRecord(container) || null;
+    const decId = elToNodeId.get(dec) || ensureElementRecord(dec) || null;
+    const incId = elToNodeId.get(inc) || ensureElementRecord(inc) || null;
+    const outId = elToNodeId.get(display) || ensureElementRecord(display) || null;
+    claimedControlEls.add(dec);
+    claimedControlEls.add(inc);
+    if (display !== container) claimedControlEls.add(display);
     controls.push({
-      kind: 'accordion',
-      labels: accEls.map((e, i) => labelOf(e, `Section ${i + 1}`)).slice(0, 12),
-      activeIndex: activeIdx,
+      kind: 'stepper',
+      labels: [(container.getAttribute('aria-label') || labelOf(container, 'Stepper')).slice(0, 60)],
+      activeIndex: 0,
+      value: value !== null ? value : null,
+      min: parseOptNum(minAttr),
+      max: parseOptNum(maxAttr),
+      step,
+      unit,
+      decrementLabel: decInfo.aria || decText || 'Decrease',
+      incrementLabel: incInfo.aria || incText || 'Increase',
+      decrementText: decText,
+      incrementText: incText,
+      decrementNodeId: decId,
+      incrementNodeId: incId,
+      outputNodeId: outId,
+      containerNodeId: containerId,
+      containerSelector: selectorOf(container),
+      decrementSelector: selectorOf(dec),
+      incrementSelector: selectorOf(inc),
+      outputSelector: selectorOf(display),
       keyboardPattern: 'space-enter',
     });
   }
 
-  // 5. Segmented / Button groups & standalone buttons
+  // 9. Form containers with fields + submit button (never misclassify submit as tabs!)
+  const formEl =
+    root.tagName.toLowerCase() === 'form'
+      ? root
+      : root.querySelector('form');
+  if (formEl && !claimedControlEls.has(formEl) && isVisible(formEl)) {
+    const fieldEls = [
+      ...formEl.querySelectorAll(
+        'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea',
+      ),
+    ];
+    if (fieldEls.length > 0) {
+      const formNodeId = elToNodeId.get(formEl) || ensureElementRecord(formEl) || null;
+      const fields = fieldEls.slice(0, 16).map((el, i) => {
+        const tag = el.tagName.toLowerCase();
+        const inputType = tag === 'input' ? el.getAttribute('type') || 'text' : tag;
+        const labelEl = getAssociatedLabel(el);
+        const nodeId = elToNodeId.get(el) || ensureElementRecord(el) || null;
+        const labelNodeId = labelEl
+          ? elToNodeId.get(labelEl) || ensureElementRecord(labelEl, { controlledById: nodeId })
+          : null;
+        return {
+          id: nodeId,
+          nodeId,
+          tag,
+          inputType,
+          domId: el.id || null,
+          name: el.getAttribute('name') || null,
+          label: labelEl
+            ? labelTextOf(
+                labelEl,
+                el.getAttribute('aria-label') || el.getAttribute('placeholder') || `Field ${i + 1}`,
+              )
+            : el.getAttribute('aria-label') ||
+              el.getAttribute('placeholder') ||
+              labelOf(el, `Field ${i + 1}`),
+          labelNodeId,
+          placeholder: el.getAttribute('placeholder') || null,
+          value: String(el.value ?? ''),
+          required: Boolean(
+            el.required || el.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
+          ),
+          disabled: isDisabledEl(el),
+          min: el.getAttribute('min') ?? null,
+          max: el.getAttribute('max') ?? null,
+          step: el.getAttribute('step') ?? null,
+          pattern: el.getAttribute('pattern') ?? null,
+          ...(inputType === 'checkbox' || inputType === 'radio'
+            ? { checked: Boolean(el.checked) }
+            : {}),
+        };
+      });
+      const submitEl = formEl.querySelector(
+        'button[type="submit"], input[type="submit"], button:not([type])',
+      );
+      const submitNodeId = submitEl
+        ? elToNodeId.get(submitEl) || ensureElementRecord(submitEl) || null
+        : null;
+      const submitLabel = submitEl ? labelOf(submitEl, 'Submit') : null;
+      fieldEls.forEach((el) => claimedControlEls.add(el));
+      if (submitEl) claimedControlEls.add(submitEl);
+      controls.push({
+        kind: 'form',
+        labels: fields.map((f) => f.label),
+        activeIndex: 0,
+        formId: formEl.id || null,
+        formNodeId,
+        method: (formEl.getAttribute('method') || 'get').toLowerCase(),
+        action: formEl.getAttribute('action') || null,
+        fields,
+        submitLabel,
+        submitNodeId,
+        submitType: submitEl ? submitEl.getAttribute('type') || 'submit' : null,
+        keyboardPattern: 'none',
+      });
+    }
+  }
+
+  // 10. Segmented / button-group / standalone buttons
   const btnEls = [
     ...(root.tagName === 'BUTTON' || root.getAttribute('role') === 'button' ? [root] : []),
     ...root.querySelectorAll('button, [role="button"]'),
   ].filter((e) => !claimedControlEls.has(e) && isVisible(e));
   if (btnEls.length >= 2) {
+    const hasSelection = btnEls.some(hasExplicitSelectionState);
     const activeIdx = btnEls.findIndex(isControlActive);
-    const hasPressedOrGroup =
-      activeIdx >= 0 ||
-      Boolean(root.querySelector('[role="group"], [role="radiogroup"]')) ||
-      root.getAttribute('role') === 'group' ||
-      root.getAttribute('role') === 'radiogroup';
     btnEls.forEach((e) => claimedControlEls.add(e));
     controls.push({
-      kind: hasPressedOrGroup ? 'segmented' : 'button',
+      // Unrelated buttons without explicit selection/toggle state are a button-group, NEVER segmented/tabs!
+      kind: hasSelection ? 'segmented' : 'button-group',
       labels: btnEls.map((e, i) => labelOf(e, `Button ${i + 1}`)).slice(0, 16),
       activeIndex: Math.max(0, activeIdx),
-      keyboardPattern: hasPressedOrGroup ? 'arrow-horizontal' : 'space-enter',
+      keyboardPattern: hasSelection ? 'arrow-horizontal' : 'space-enter',
     });
   } else if (btnEls.length === 1) {
     const b = btnEls[0];
@@ -752,21 +1504,54 @@ export function browserExtractComponentBlueprint({
     });
   }
 
-  // 6. Text/select inputs
-  const inputEls = [...root.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="hidden"]), textarea, select')].filter(
-    (e) => !claimedControlEls.has(e) && isVisible(e),
-  );
+  // 11. Remaining text/select inputs
+  const inputEls = [
+    ...root.querySelectorAll(
+      'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="hidden"]):not([type="submit"]), textarea, select',
+    ),
+  ].filter((e) => !claimedControlEls.has(e) && isVisible(e));
   if (inputEls.length > 0) {
     inputEls.forEach((e) => claimedControlEls.add(e));
+    const items = inputEls.slice(0, 8).map((e, i) => {
+      const tag = e.tagName.toLowerCase();
+      const inputType = tag === 'input' ? e.getAttribute('type') || 'text' : tag;
+      const labelEl = getAssociatedLabel(e);
+      const nodeId = elToNodeId.get(e) || ensureElementRecord(e) || null;
+      const labelNodeId = labelEl
+        ? elToNodeId.get(labelEl) || ensureElementRecord(labelEl, { controlledById: nodeId })
+        : null;
+      return {
+        id: nodeId,
+        nodeId,
+        inputType,
+        label: labelEl
+          ? labelTextOf(labelEl, e.getAttribute('aria-label') || e.getAttribute('placeholder') || `Input ${i + 1}`)
+          : labelOf(e, e.getAttribute('type') || `Input ${i + 1}`),
+        labelNodeId,
+        domId: e.id || null,
+        name: e.getAttribute('name') || null,
+        placeholder: e.getAttribute('placeholder') || null,
+        value: String(e.value ?? ''),
+        required: Boolean(
+          e.required || e.hasAttribute('required') || e.getAttribute('aria-required') === 'true',
+        ),
+        disabled: isDisabledEl(e),
+        min: e.getAttribute('min') ?? null,
+        max: e.getAttribute('max') ?? null,
+        step: e.getAttribute('step') ?? null,
+        pattern: e.getAttribute('pattern') ?? null,
+      };
+    });
     controls.push({
       kind: 'input',
-      labels: inputEls.map((e, i) => labelOf(e, e.getAttribute('type') || `Input ${i + 1}`)).slice(0, 8),
+      labels: items.map((it) => it.label),
       activeIndex: 0,
+      items,
       keyboardPattern: 'none',
     });
   }
 
-  // 7. Links (if present and controls still light)
+  // 12. Links (if present and controls still light)
   const linkEls = [
     ...(root.tagName === 'A' && root.hasAttribute('href') ? [root] : []),
     ...root.querySelectorAll('a[href]'),
@@ -780,7 +1565,7 @@ export function browserExtractComponentBlueprint({
     });
   }
 
-  // 8. Custom interactive element fallback
+  // 13. Custom interactive element fallback
   if (
     controls.length === 0 &&
     (root.hasAttribute('data-interactive') ||
@@ -794,6 +1579,38 @@ export function browserExtractComponentBlueprint({
       activeIndex: 0,
       keyboardPattern: 'none',
     });
+  }
+
+  // Resolve <label for> and wrapping <label> associations across all extracted elements.
+  for (let i = 0; i < elements.length; i += 1) {
+    const rec = elements[i];
+    const el = elementEls[i];
+    if (!el) continue;
+    if (rec.tag === 'label') {
+      const htmlFor = el.getAttribute('for') || el.htmlFor || null;
+      rec.htmlFor = htmlFor || null;
+      let target = null;
+      if (htmlFor) {
+        try {
+          target = document.getElementById(htmlFor);
+        } catch {}
+        if (!target) {
+          try {
+            target = root.querySelector(`#${cssEscape(htmlFor)}`);
+          } catch {}
+        }
+      }
+      if (!target) target = el.querySelector('input:not([type="hidden"]), select, textarea');
+      if (target && !elToNodeId.has(target)) ensureElementRecord(target);
+      rec.forNodeId = target ? elToNodeId.get(target) || target.id || null : null;
+    }
+    if (rec.tag === 'input' || rec.tag === 'select' || rec.tag === 'textarea') {
+      const labelEl = getAssociatedLabel(el);
+      if (labelEl) {
+        rec.labelNodeId = elToNodeId.get(labelEl) || labelEl.id || null;
+        rec.labelText = labelTextOf(labelEl, '');
+      }
+    }
   }
 
   // Recursive CSS rule walk: traverse CSSGroupingRule (@layer, @media, @supports, @container, etc.)

@@ -193,6 +193,244 @@ export function defaultPropsForArchetype(archetype, context = {}) {
           },
         ];
       }
+      if (primaryControl?.kind === 'checkbox-group') {
+        const items = Array.isArray(primaryControl.items) ? primaryControl.items : [];
+        return [
+          {
+            name: 'items',
+            type: 'string[]',
+            defaultValue: items.length ? items.map((it) => it.label) : primaryControl.labels || ['Option 1', 'Option 2'],
+            description: 'Ordered labels for the checkbox group items.',
+          },
+          {
+            name: 'checked',
+            type: 'boolean[]',
+            defaultValue: items.length ? items.map((it) => Boolean(it.checked)) : [false],
+            description: 'Initial checked state per checkbox item.',
+          },
+          {
+            name: 'onChange',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked with the updated checked array when an item is toggled.',
+          },
+          {
+            name: 'disabled',
+            type: 'boolean',
+            defaultValue: false,
+            description: 'Disables all checkbox inputs.',
+          },
+        ];
+      }
+      if (primaryControl?.kind === 'radiogroup') {
+        const items = Array.isArray(primaryControl.items) ? primaryControl.items : [];
+        return [
+          {
+            name: 'items',
+            type: 'string[]',
+            defaultValue: items.length ? items.map((it) => it.label) : primaryControl.labels || ['Option 1', 'Option 2'],
+            description: 'Ordered labels for the radio group options.',
+          },
+          {
+            name: 'value',
+            type: 'number',
+            defaultValue: primaryControl.activeIndex ?? 0,
+            min: 0,
+            max: Math.max(0, Math.max(1, items.length || primaryControl.labels?.length || 2) - 1),
+            step: 1,
+            description: 'Currently selected radio option index.',
+          },
+          {
+            name: 'onChange',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked with the selected radio index.',
+          },
+          {
+            name: 'disabled',
+            type: 'boolean',
+            defaultValue: false,
+            description: 'Disables the radio group.',
+          },
+        ];
+      }
+      if (primaryControl?.kind === 'stepper') {
+        return [
+          {
+            name: 'value',
+            type: 'number',
+            defaultValue: Number.isFinite(Number(primaryControl.value)) ? Number(primaryControl.value) : 0,
+            min: primaryControl.min ?? 0,
+            max: primaryControl.max ?? 100,
+            step: primaryControl.step ?? 1,
+            description: `Current numeric stepper value${primaryControl.unit ? ` (${primaryControl.unit})` : ''}.`,
+          },
+          {
+            name: 'onChange',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked with the updated numeric value.',
+          },
+          {
+            name: 'disabled',
+            type: 'boolean',
+            defaultValue: false,
+            description: 'Disables both increment and decrement buttons.',
+          },
+        ];
+      }
+      if (primaryControl?.kind === 'accordion') {
+        const items = Array.isArray(primaryControl.items) ? primaryControl.items : [];
+        return [
+          {
+            name: 'items',
+            type: '{ title: string; content: string }[]',
+            defaultValue: items.length
+              ? items.map((it) => ({ title: it.title || it.label || '', content: it.content || '' }))
+              : [],
+            description: 'Accordion section titles and answer content.',
+          },
+          {
+            name: 'expanded',
+            type: 'number[]',
+            defaultValue: items.length
+              ? items.map((it, i) => (it.expanded ? i : -1)).filter((i) => i >= 0)
+              : [0],
+            description: 'Initially expanded section indices. Showing hidden answers is essential.',
+          },
+          {
+            name: 'allowMultiple',
+            type: 'boolean',
+            defaultValue: primaryControl.allowMultiple !== false,
+            description: 'Whether multiple sections may stay open at once.',
+          },
+          {
+            name: 'onToggle',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked with the toggled section index.',
+          },
+        ];
+      }
+      if (primaryControl?.kind === 'dropdown') {
+        const items = Array.isArray(primaryControl.items) ? primaryControl.items : [];
+        return [
+          {
+            name: 'items',
+            type: 'string[]',
+            defaultValue: items.length ? items.map((it) => it.label) : [],
+            description: 'Ordered menu item labels.',
+          },
+          {
+            name: 'open',
+            type: 'boolean',
+            defaultValue: Boolean(primaryControl.expanded),
+            description: 'Whether the dropdown menu is initially open.',
+          },
+          {
+            name: 'selectedIndex',
+            type: 'number',
+            defaultValue: -1,
+            min: -1,
+            max: Math.max(0, items.length - 1),
+            step: 1,
+            description: 'Currently selected menu item index (-1 = none).',
+          },
+          {
+            name: 'onSelect',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked with the selected menu item index.',
+          },
+        ];
+      }
+      if (primaryControl?.kind === 'form') {
+        const fields = Array.isArray(primaryControl.fields) ? primaryControl.fields : [];
+        return [
+          {
+            name: 'fields',
+            type: '{ name: string; label: string; type: string; placeholder?: string; required?: boolean }[]',
+            defaultValue: fields.map((f) => ({
+              name: f.name || f.domId || f.label || 'field',
+              label: f.label || '',
+              type: f.inputType || 'text',
+              placeholder: f.placeholder || '',
+              required: Boolean(f.required),
+            })),
+            description: 'Form field definitions extracted from labels and inputs.',
+          },
+          {
+            name: 'submitLabel',
+            type: 'string',
+            defaultValue: primaryControl.submitLabel || 'Submit',
+            description: 'Label of the form submit button.',
+          },
+          {
+            name: 'onSubmit',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked with the form values on submit.',
+          },
+        ];
+      }
+      if (primaryControl?.kind === 'button-group') {
+        return [
+          {
+            name: 'items',
+            type: 'string[]',
+            defaultValue: primaryControl.labels?.length ? primaryControl.labels : [],
+            description: 'Ordered button labels.',
+          },
+          {
+            name: 'onClick',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked with the clicked button index.',
+          },
+          {
+            name: 'disabled',
+            type: 'boolean',
+            defaultValue: false,
+            description: 'Disables all buttons in the group.',
+          },
+        ];
+      }
+      if (primaryControl?.kind === 'input') {
+        const items = Array.isArray(primaryControl.items) ? primaryControl.items : [];
+        const first = items[0] || {};
+        return [
+          {
+            name: 'label',
+            type: 'string',
+            defaultValue: first.label || primaryControl.labels?.[0] || 'Input',
+            description: 'Accessible label for the form field.',
+          },
+          {
+            name: 'type',
+            type: 'string',
+            defaultValue: first.inputType || 'text',
+            description: 'HTML input type (text, search, email, number, etc.).',
+          },
+          {
+            name: 'placeholder',
+            type: 'string',
+            defaultValue: first.placeholder || '',
+            description: 'Placeholder text.',
+          },
+          {
+            name: 'value',
+            type: 'string',
+            defaultValue: first.value || '',
+            description: 'Initial input value.',
+          },
+          {
+            name: 'onChange',
+            type: 'callback',
+            defaultValue: null,
+            description: 'Invoked when the input value changes.',
+          },
+        ];
+      }
       if (primaryControl?.kind === 'toggle') {
         return [
           {
@@ -617,8 +855,19 @@ export function createDefaultIr(partial = {}) {
         partial.kinematics?.pointerReactive !== undefined
           ? Boolean(partial.kinematics.pointerReactive)
           : SHADER_ARCHETYPES.has(archetype),
+      pointerEffect: ['tilt', 'magnetic', 'none'].includes(partial.kinematics?.pointerEffect)
+        ? partial.kinematics.pointerEffect
+        : 'none',
       draggable: Boolean(partial.kinematics?.draggable),
       tiltDegrees: round(clamp(partial.kinematics?.tiltDegrees, 0, 35, archetype === 'holo-card-3d' ? 12 : 6), 1),
+      tiltDirX: round(clamp(partial.kinematics?.tiltDirX, -1, 1, 0), 2),
+      tiltDirY: round(clamp(partial.kinematics?.tiltDirY, -1, 1, 0), 2),
+      magnetRangePx: {
+        x: round(Math.max(0, Number(partial.kinematics?.magnetRangePx?.x) || 0), 2),
+        y: round(Math.max(0, Number(partial.kinematics?.magnetRangePx?.y) || 0), 2),
+      },
+      magnetDirX: round(clamp(partial.kinematics?.magnetDirX, -1, 1, 0), 2),
+      magnetDirY: round(clamp(partial.kinematics?.magnetDirY, -1, 1, 0), 2),
       magnetStrength: round(clamp(partial.kinematics?.magnetStrength, 0, 1, 0.25), 2),
       loop: Boolean(partial.kinematics?.loop),
       phases: Array.isArray(partial.kinematics?.phases) ? partial.kinematics.phases.slice(0, 12) : [],
@@ -1019,7 +1268,26 @@ function getTargetScopedSvgFilters(blueprint, material) {
   return [];
 }
 
-function mapMaterialHintToArchetype(hint, targetShaders = [], material = {}, hasCssMotion = false) {
+const PRIMARY_INTERACTIVE_CONTROL_KINDS = new Set([
+  'tabs',
+  'segmented',
+  'radiogroup',
+  'checkbox-group',
+  'toggle',
+  'slider',
+  'stepper',
+  'accordion',
+  'dropdown',
+  'form',
+]);
+
+function mapMaterialHintToArchetype(
+  hint,
+  targetShaders = [],
+  material = {},
+  hasCssMotion = false,
+  hasInteractiveControls = false,
+) {
   const h = String(hint || '').toLowerCase();
   const hasTargetWebGL = targetShaders.length > 0 || Boolean(material?.hasTargetWebGL);
 
@@ -1043,11 +1311,13 @@ function mapMaterialHintToArchetype(hint, targetShaders = [], material = {}, has
     if (/"hasIridescence":true/.test(allFeatures)) return 'liquid-metal';
     return targetShaders.length > 0 ? 'captured-shader' : 'interactive-dom';
   }
-  if (h === 'kinetic-dom') return 'kinetic-dom';
+  // CSS motion alone must never downgrade an interactive control component to kinetic-dom;
+  // keep interactive semantics (CSS animations still play inside interactive-dom).
+  if (h === 'kinetic-dom') return hasInteractiveControls ? 'interactive-dom' : 'kinetic-dom';
   if (h === 'interactive-dom' || h === 'interactive-ui') {
-    return hasCssMotion ? 'kinetic-dom' : 'interactive-dom';
+    return hasCssMotion && !hasInteractiveControls ? 'kinetic-dom' : 'interactive-dom';
   }
-  return hasCssMotion ? 'kinetic-dom' : 'interactive-dom';
+  return hasCssMotion && !hasInteractiveControls ? 'kinetic-dom' : 'interactive-dom';
 }
 
 export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }) {
@@ -1061,12 +1331,17 @@ export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }
   const { cssAnimations, measuredDurationS, measuredBezier, hasInfiniteLoop } =
     extractCssAnimationsAndTransitions(blueprint, tokens, probe);
   const hasCssMotion = cssAnimations.length > 0;
+  const controls = inferControlsFromBlueprint(blueprint);
+  const hasPrimaryInteractiveControls = controls.some(
+    (ctrl) => ctrl && PRIMARY_INTERACTIVE_CONTROL_KINDS.has(ctrl.kind),
+  );
 
   const archetype = mapMaterialHintToArchetype(
     material?.materialHint,
     targetShaders,
     material,
     hasCssMotion,
+    hasPrimaryInteractiveControls,
   );
 
   const rootRect = blueprint?.root?.rect || { width: 320, height: 200 };
@@ -1178,7 +1453,75 @@ export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }
     }
   }
 
-  const controls = inferControlsFromBlueprint(blueprint);
+  const behavioral =
+    probe?.behavioralEvidence && typeof probe.behavioralEvidence === 'object'
+      ? probe.behavioralEvidence
+      : {};
+  const accordionBehavior = behavioral.accordion || probe?.accordionBehavior || null;
+  for (const ctrl of controls) {
+    if (!ctrl || typeof ctrl !== 'object') continue;
+    if (ctrl.kind === 'accordion') {
+      if (ctrl.allowMultiple === undefined && typeof accordionBehavior?.allowMultiple === 'boolean') {
+        ctrl.allowMultiple = accordionBehavior.allowMultiple;
+      }
+      if (Array.isArray(accordionBehavior?.items) && accordionBehavior.items.length > 0) {
+        const existing = Array.isArray(ctrl.items) ? ctrl.items : [];
+        const merged = existing.map((it, idx) => {
+          const behaviorItem =
+            accordionBehavior.items.find(
+              (b) => (it.id && b.id === it.id) || (it.triggerId && b.triggerId === it.triggerId),
+            ) || accordionBehavior.items[idx];
+          if (!behaviorItem) return it;
+          return {
+            ...it,
+            ...(behaviorItem.content && behaviorItem.content.length > String(it.content || '').length
+              ? { content: behaviorItem.content }
+              : {}),
+          };
+        });
+        ctrl.items = merged.length > 0 ? merged : accordionBehavior.items;
+      }
+    } else if (ctrl.kind === 'stepper' && behavioral.stepper) {
+      const st = behavioral.stepper;
+      if (Number.isFinite(Number(st.step)) && Number(st.step) > 0) ctrl.step = Number(st.step);
+      if (st.initialValue !== null && st.initialValue !== undefined && Number.isFinite(Number(st.initialValue))) {
+        ctrl.value = Number(st.initialValue);
+      }
+      if (st.min !== null && st.min !== undefined && Number.isFinite(Number(st.min))) ctrl.min = Number(st.min);
+      if (st.max !== null && st.max !== undefined && Number.isFinite(Number(st.max))) ctrl.max = Number(st.max);
+      if (st.unit) ctrl.unit = String(st.unit);
+      if (st.changed !== undefined) ctrl.interactive = Boolean(st.changed);
+    } else if (ctrl.kind === 'checkbox-group' && behavioral.checkboxes) {
+      const cb = behavioral.checkboxes;
+      // Keep blueprint's measured initial checked states authoritative; add behavioral facts only.
+      if (typeof cb.labelTogglesInput === 'boolean') ctrl.labelTogglesInput = cb.labelTogglesInput;
+    } else if (ctrl.kind === 'radiogroup' && behavioral.radiogroup) {
+      const rg = behavioral.radiogroup;
+      // Keep blueprint's measured initial activeIndex/checked states authoritative; add behavioral facts.
+      if (typeof rg.selectionExclusive === 'boolean') ctrl.selectionExclusive = rg.selectionExclusive;
+    } else if (ctrl.kind === 'dropdown' && behavioral.dropdown) {
+      const dd = behavioral.dropdown;
+      if (typeof dd.expandedBefore === 'boolean') ctrl.expanded = dd.expandedBefore;
+      if (typeof dd.toggled === 'boolean') ctrl.toggled = dd.toggled;
+      if (Array.isArray(dd.items) && dd.items.length > 0) {
+        const existing = Array.isArray(ctrl.items) ? ctrl.items : [];
+        if (existing.length === 0) {
+          ctrl.items = dd.items.map((it) => ({
+            id: it?.id ?? null,
+            label: String(it?.label || '').trim(),
+            role: it?.role ?? null,
+          }));
+        } else if (dd.items.length > existing.length) {
+          ctrl.items = dd.items.map((it, idx) => ({
+            ...(existing[idx] || {}),
+            id: existing[idx]?.id ?? it?.id ?? null,
+            label: it?.label || existing[idx]?.label || '',
+            role: it?.role || existing[idx]?.role || null,
+          }));
+        }
+      }
+    }
+  }
   const nodes = (blueprint?.elements || []).slice(0, 60).map((e, idx) => ({
     id: String(e.id || `node-${e.index ?? idx}`),
     tag: String(e.tag || 'div'),
@@ -1187,9 +1530,35 @@ export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }
     ariaSelected: e.ariaSelected ?? null,
     ariaPressed: e.ariaPressed ?? null,
     ariaExpanded: e.ariaExpanded ?? null,
+    ariaChecked: e.ariaChecked ?? (e.checked !== undefined ? e.checked : null),
     ariaLabel: e.ariaLabel ?? null,
     href: e.href ?? null,
     inputType: e.inputType ?? null,
+    domId: e.domId ?? null,
+    checked: e.checked !== undefined ? Boolean(e.checked) : (e.ariaChecked ?? null),
+    inputName: e.inputName ?? null,
+    inputValue: e.inputValue ?? null,
+    options: Array.isArray(e.options)
+      ? e.options.slice(0, 100).map((opt) => ({
+          value: String(opt?.value ?? ''),
+          text: String(opt?.text ?? ''),
+          selected: Boolean(opt?.selected),
+          disabled: Boolean(opt?.disabled),
+        }))
+      : (e.options ?? null),
+    radioGroup: e.radioGroup ?? null,
+    placeholder: e.placeholder ?? null,
+    disabled: Boolean(e.disabled),
+    required: Boolean(e.required),
+    min: e.min ?? null,
+    max: e.max ?? null,
+    step: e.step ?? null,
+    pattern: e.pattern ?? null,
+    htmlFor: e.htmlFor ?? null,
+    forNodeId: e.forNodeId ?? null,
+    labelNodeId: e.labelNodeId ?? null,
+    hidden: Boolean(e.hidden),
+    controlledById: e.controlledById ?? null,
     rect: {
       x: round(e.rect?.x ?? 0, 1),
       y: round(e.rect?.y ?? 0, 1),
@@ -1231,6 +1600,30 @@ export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }
   if (passes.length > 1) limitations.push(`Multi-pass WebGL pipeline (${passes.length} passes) may need manual FBO wiring.`);
   if (material?.hasWebGPU) limitations.push('Source uses WebGPU; emitted component targets WebGL2/DOM.');
 
+  const pointerEffectEvidence =
+    behavioral.pointerEffect && typeof behavioral.pointerEffect === 'object'
+      ? behavioral.pointerEffect
+      : probe?.pointerEffect && typeof probe.pointerEffect === 'object'
+        ? probe.pointerEffect
+        : null;
+  const pointerEffectRaw = pointerEffectEvidence?.effect || pointerEffectEvidence?.pointerEffect;
+  const pointerEffect = ['tilt', 'magnetic', 'none'].includes(pointerEffectRaw)
+    ? pointerEffectRaw
+    : 'none';
+  const measuredTiltDegrees =
+    pointerEffect === 'tilt' && Number.isFinite(Number(pointerEffectEvidence?.tiltDegrees))
+      ? Math.max(0, Number(pointerEffectEvidence.tiltDegrees))
+      : null;
+  const magnetRangeRaw = pointerEffectEvidence?.magnetRangePx || {};
+  const magnetRangePx = {
+    x: Math.max(0, Number(magnetRangeRaw.x) || 0),
+    y: Math.max(0, Number(magnetRangeRaw.y) || 0),
+  };
+  const magnetStrength =
+    pointerEffect === 'magnetic'
+      ? Math.max(0.05, Math.min(1, round(Math.max(magnetRangePx.x, magnetRangePx.y) / 16, 2)))
+      : undefined;
+
   const provenance = {
     'geometry.size': rootRect.width && rootRect.height ? 'measured' : 'default',
     'geometry.radius': parsedRadius !== null ? 'measured' : 'default',
@@ -1249,6 +1642,7 @@ export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }
     'kinematics.bezier': measuredBezier !== null ? 'measured' : 'default',
     'kinematics.cssAnimations': cssAnimations.length > 0 ? 'measured' : 'default',
     'kinematics.pointerReactive': probe ? 'measured' : 'default',
+    'kinematics.pointerEffect': pointerEffectEvidence ? 'measured' : 'default',
   };
 
   return createDefaultIr({
@@ -1318,9 +1712,23 @@ export function buildIrFromUrl({ blueprint, tokens, forensics, probe, material }
       motionType: cssAnimations.length > 0 ? 'css-keyframe' : measuredDurationS !== null ? 'css-transition' : 'static',
       bezier: measuredBezier || [0.22, 1.0, 0.36, 1.0],
       durationS: measuredDurationS ?? 0.45,
-      pointerReactive: Boolean(material?.pointerReactive),
+      pointerReactive: Boolean(material?.pointerReactive) || pointerEffect !== 'none',
+      pointerEffect,
       draggable: Boolean(material?.draggable),
-      tiltDegrees: probe?.pointerSweep?.some((p) => p.transformVaries) ? 10 : 6,
+      tiltDegrees:
+        measuredTiltDegrees !== null
+          ? measuredTiltDegrees
+          : pointerEffectEvidence
+            ? 0
+            : probe?.pointerSweep?.some((p) => p.transformVaries)
+              ? 10
+              : 6,
+      tiltDirX: Number(pointerEffectEvidence?.tiltDirX) || 0,
+      tiltDirY: Number(pointerEffectEvidence?.tiltDirY) || 0,
+      magnetRangePx,
+      magnetDirX: Number(pointerEffectEvidence?.magnetDirX) || 0,
+      magnetDirY: Number(pointerEffectEvidence?.magnetDirY) || 0,
+      ...(magnetStrength !== undefined ? { magnetStrength } : {}),
       loop: hasInfiniteLoop,
       cssAnimations,
     },

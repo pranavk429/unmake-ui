@@ -9,7 +9,7 @@
 // Guarantee: Preview === Delivered Code (local esbuild React bundle / direct ESM import, zero CDNs).
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
@@ -320,10 +320,22 @@ const rawFlatStructureNodes = (() => {
 })();
 
 const primaryControl = (structure.controls || [])[0] || null;
+const secondaryControlKinds = (structure.controls || [])
+  .slice(1)
+  .map((c) => (c && typeof c === 'object' ? c.kind : null))
+  .filter((k) => Boolean(k) && k !== 'link' && k !== 'custom');
+const hasMixedControls = secondaryControlKinds.length > 0;
 const domKind = (() => {
   if (strategyPath !== 'interactive-dom') return null;
   const kind = primaryControl?.kind;
-  if (kind === 'tabs' || kind === 'segmented') return 'tabs';
+  if (kind === 'tabs') return 'tabs';
+  if (kind === 'segmented') return hasMixedControls ? 'general' : 'segmented';
+  if (kind === 'radiogroup') return hasMixedControls ? 'general' : 'radiogroup';
+  if (kind === 'checkbox-group') return hasMixedControls ? 'general' : 'checkbox-group';
+  if (kind === 'checkbox') return 'general';
+  if (kind === 'stepper') return hasMixedControls ? 'general' : 'stepper';
+  if (kind === 'dropdown') return hasMixedControls ? 'general' : 'dropdown';
+  if (kind === 'form' || kind === 'button-group' || kind === 'input') return 'general';
   if (kind === 'toggle') {
     const checkboxInputs = rawFlatStructureNodes.filter(
       (n) => String(n.tag || '').toLowerCase() === 'input' && String(n.inputType || '').toLowerCase() === 'checkbox',
@@ -340,10 +352,10 @@ const domKind = (() => {
     }).length;
     // Dropdown menus are modelled as aria-expanded triggers by inferControls,
     // but need the faithful semantic node tree rather than an accordion shell.
-    if (menuNodes > 0) return 'general';
+    if (menuNodes > 0 || hasMixedControls) return 'general';
     return 'accordion';
   }
-  if (kind === 'slider') return 'slider';
+  if (kind === 'slider') return hasMixedControls ? 'general' : 'slider';
   if (kind === 'button') {
     const radioNodes = rawFlatStructureNodes.filter((n) => String(n.role || '').toLowerCase() === 'radio').length;
     if (radioNodes > 0) return 'general';
@@ -421,7 +433,20 @@ const STYLE_ALLOWED = [
   'objectFit',
   'textOverflow',
   'animation',
+  'animationDirection',
+  'animationDelay',
 ];
+
+function allCssUrlsAreInternal(value) {
+  const src = String(value || '');
+  const re = /url\s*\(([^)]*)\)/gi;
+  let m;
+  while ((m = re.exec(src))) {
+    const arg = m[1].trim().replace(/^['"]|['"]$/g, '').trim();
+    if (!/^#[A-Za-z_][\w:.-]*$/.test(arg)) return false;
+  }
+  return true;
+}
 
 function normalizeStyleKey(key) {
   const raw = String(key || '');
@@ -449,7 +474,10 @@ function sanitizeStyleRecord(rec) {
     } else {
       cleaned = sanitizeCssValue(str);
     }
-    if (cleaned) out[prop] = cleaned;
+    if (!cleaned) continue;
+    if (isDangerousCssOrUrl(cleaned)) continue;
+    if (/\burl\s*\(/i.test(cleaned) && !allCssUrlsAreInternal(cleaned)) continue;
+    out[prop] = cleaned;
   }
   return out;
 }
@@ -623,7 +651,7 @@ function parseSvgAttrString(attrStr) {
     if (lower === 'href' || lower === 'xlink:href') {
       if (!/^#[A-Za-z_][\w:.-]*$/.test(value)) continue;
     }
-    if (/\burl\s*\(/i.test(value) && !/url\s*\(\s*['"]?#[A-Za-z_][\w:.-]*['"]?\s*\)/i.test(value)) continue;
+    if (/\burl\s*\(/i.test(value) && !allCssUrlsAreInternal(value)) continue;
     const canon = SVG_ATTR_CANON[lower];
     const isAriaOrData = lower.startsWith('aria-') || lower.startsWith('data-');
     const jsxName = canon
@@ -753,6 +781,7 @@ const MEASURED_TAGS = new Set([
   'div', 'span', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'button', 'a', 'label', 'li', 'ul', 'ol',
   'header', 'footer', 'section', 'article', 'nav', 'main', 'aside', 'input', 'fieldset', 'legend',
   'strong', 'em', 'small', 'code', 'pre', 'form', 'img', 'figure', 'figcaption', 'blockquote', 'dl', 'dt', 'dd',
+  'output', 'textarea', 'select',
 ]);
 
 function buildMeasuredNodeStyle(node, sanitizedStyles, rect, tag) {
@@ -801,7 +830,7 @@ function extractMeasuredNodes() {
   const seen = new Set();
   for (const n of rawFlatStructureNodes) {
     if (!n || typeof n !== 'object') continue;
-    if (out.length >= 48) break;
+    if (out.length >= 64) break;
     const id = String(n.id || `node-${out.length}`);
     if (seen.has(id)) continue;
     const rectRaw = n.rect && typeof n.rect === 'object' ? n.rect : {};
@@ -820,7 +849,8 @@ function extractMeasuredNodes() {
       seen.add(id);
       continue;
     }
-    if (rect.w < 1 || rect.h < 1) continue;
+    const isControlledHidden = Boolean(n.hidden) && Boolean(n.controlledById);
+    if ((rect.w < 1 || rect.h < 1) && !isControlledHidden) continue;
     const rawTag = String(n.tag || 'div').toLowerCase();
     const tag = MEASURED_TAGS.has(rawTag) ? rawTag : 'div';
     const role = n.role ? String(n.role).trim().toLowerCase().slice(0, 40) : null;
@@ -828,19 +858,45 @@ function extractMeasuredNodes() {
     const ariaSelected = normalizeAriaBool(n.ariaSelected);
     const ariaPressed = normalizeAriaBool(n.ariaPressed);
     const ariaExpanded = normalizeAriaBool(n.ariaExpanded);
-    const ariaChecked = normalizeAriaBool(n.ariaChecked);
+    const rawChecked =
+      n.checked !== undefined && n.checked !== null ? n.checked : n.ariaChecked;
+    const ariaChecked = normalizeAriaBool(rawChecked);
+    const checked = ariaChecked === true;
     const ariaLabel = n.ariaLabel ? String(n.ariaLabel).slice(0, 200) : null;
     const href = sanitizeSafeHref(n.href);
     const sanitizedStyles = sanitizeStyleRecord(n.styles || {});
     const style = buildMeasuredNodeStyle({ ...n, role, inputType }, sanitizedStyles, rect, tag);
     if (!style) continue;
-    const svg = tag === 'svg' || n.svgMarkup ? parseSafeSvgMarkup(n.svgMarkup) : null;
-    if (tag === 'svg' && !svg) continue;
-    const text = String(n.text || '').trim().slice(0, 500);
+    if (isControlledHidden && (rect.w < 1 || rect.h < 1)) {
+      // Hidden controlled panels (e.g. collapsed disclosure/accordion content in a mixed
+      // component) have a zero rect while closed; keep them mountable/visible when opened.
+      if (style.display === 'none') delete style.display;
+      delete style.position;
+      delete style.left;
+      delete style.top;
+      delete style.width;
+      delete style.height;
+    }
+    const svg = n.svgMarkup ? parseSafeSvgMarkup(n.svgMarkup) : null;
+    if (rawTag === 'svg' && !svg) continue;
+    const text = String(n.text || n.fullText || '').trim().slice(0, 500);
+    let buttonType = n.buttonType ? String(n.buttonType).toLowerCase() : null;
+    if (!buttonType && rawTag === 'button') {
+      const isFormControl = primaryControl?.kind === 'form';
+      const submitById = isFormControl && primaryControl?.submitNodeId && String(primaryControl.submitNodeId) === id;
+      const submitByLabel =
+        isFormControl &&
+        primaryControl?.submitLabel &&
+        String(n.text || '').trim() === String(primaryControl.submitLabel).trim();
+      if (submitById || submitByLabel) {
+        buttonType = primaryControl?.submitType ? String(primaryControl.submitType).toLowerCase() : 'submit';
+      }
+    }
     seen.add(id);
     out.push({
       id,
       tag,
+      rawTag,
       role,
       text,
       rect,
@@ -851,15 +907,42 @@ function extractMeasuredNodes() {
       ariaPressed,
       ariaExpanded,
       ariaChecked,
+      checked,
       ariaLabel,
       href,
       svg,
+      domId: n.domId ? String(n.domId).slice(0, 120) : null,
+      inputName: n.inputName ? String(n.inputName).slice(0, 120) : null,
+      inputValue: n.inputValue !== undefined && n.inputValue !== null ? String(n.inputValue).slice(0, 400) : null,
+      options: Array.isArray(n.options)
+        ? n.options.slice(0, 100).map((opt) => ({
+            value: String(opt?.value ?? '').slice(0, 400),
+            text: String(opt?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 160),
+            selected: Boolean(opt?.selected),
+            disabled: Boolean(opt?.disabled),
+          }))
+        : [],
+      radioGroup: n.radioGroup ? String(n.radioGroup).slice(0, 120) : null,
+      placeholder: n.placeholder ? String(n.placeholder).slice(0, 200) : null,
+      disabled: Boolean(n.disabled),
+      required: Boolean(n.required),
+      min: n.min !== undefined && n.min !== null ? String(n.min) : null,
+      max: n.max !== undefined && n.max !== null ? String(n.max) : null,
+      step: n.step !== undefined && n.step !== null ? String(n.step) : null,
+      pattern: n.pattern ? String(n.pattern).slice(0, 300) : null,
+      buttonType,
+      htmlFor: n.htmlFor ? String(n.htmlFor).slice(0, 120) : null,
+      forNodeId: n.forNodeId ? String(n.forNodeId).slice(0, 120) : null,
+      labelNodeId: n.labelNodeId ? String(n.labelNodeId).slice(0, 120) : null,
+      hidden: Boolean(n.hidden),
+      controlledById: n.controlledById ? String(n.controlledById).slice(0, 120) : null,
     });
   }
   return out;
 }
 
 const measuredNodes = extractMeasuredNodes();
+const measuredNodeById = new Map(measuredNodes.map((n) => [n.id, n]));
 
 function findMeasuredNodesBy(pred) {
   return measuredNodes.filter(pred);
@@ -874,38 +957,396 @@ function extractDefaultTabItems() {
   return ['Overview', 'Activity', 'Settings'];
 }
 
-function extractDefaultAccordionItems() {
-  const rawLabels =
-    Array.isArray(primaryControl?.labels) && primaryControl.labels.length > 0
-      ? primaryControl.labels.map(String)
-      : ['Overview', 'Specifications', 'Details'];
-  const labels = rawLabels.map((label) => label.replace(/\s*[-+−▾▴]\s*$/, '').trim() || label);
+function stripFlowStyle(styles) {
+  const out = { ...(styles || {}) };
+  for (const k of ['position', 'left', 'top', 'right', 'bottom', 'width', 'height', 'transform', 'transformOrigin', 'zIndex']) {
+    delete out[k];
+  }
+  return out;
+}
+
+const INDICATOR_TITLE_RE = /^(.*?)\s*([-+−–—▾▴▸▼▲])\s*$/;
+
+function extractAccordionData() {
+  const ctrl = primaryControl || {};
+  const ctrlItems = Array.isArray(ctrl.items) ? ctrl.items : [];
   const triggerNodes = measuredNodes
-    .filter((n) => (n.tag === 'button' || n.tag === 'summary') && n.ariaExpanded !== null)
+    .filter((n) => (n.tag === 'button' || n.role === 'button' || n.tag === 'summary') && n.ariaExpanded !== null)
     .slice()
-    .sort((a, b) => a.rect.y - b.rect.y);
-  return labels.map((title, idx) => {
-    const trig = triggerNodes[idx];
-    const labelSet = new Set(labels);
-    const panelCandidates = measuredNodes.filter((n) => {
-      if (!n.text || n.text.length < 2 || labelSet.has(n.text)) return false;
-      if (!trig) return false;
-      return (
-        n.rect.y >= trig.rect.y + trig.rect.h - 2 &&
-        n.rect.x <= trig.rect.x + trig.rect.w &&
-        n.rect.x + n.rect.w >= trig.rect.x
-      );
-    });
-    panelCandidates.sort((a, b) => a.rect.y - b.rect.y);
+    .sort((a, b) => (Math.abs(a.rect.y - b.rect.y) > 4 ? a.rect.y - b.rect.y : a.rect.x - b.rect.x));
+
+  const sourceList = ctrlItems.length > 0
+    ? ctrlItems.map((it, idx) => ({
+        rawTitle: String(it?.title ?? it?.label ?? `Section ${idx + 1}`).trim() || `Section ${idx + 1}`,
+        contentRaw: it?.content !== undefined && it?.content !== null ? String(it.content).trim() : '',
+        expanded: it?.expanded === true,
+        triggerId: it?.triggerId ? String(it.triggerId) : null,
+        panelId: it?.panelId ? String(it.panelId) : null,
+      }))
+    : (Array.isArray(ctrl.labels) && ctrl.labels.length > 0
+        ? ctrl.labels.map((label, idx) => ({
+            rawTitle: String(label || `Section ${idx + 1}`).trim() || `Section ${idx + 1}`,
+            contentRaw: '',
+            expanded: idx === Math.max(0, Math.min((ctrl.labels?.length || 1) - 1, Number(ctrl.activeIndex) || 0)),
+            triggerId: null,
+            panelId: null,
+          }))
+        : ['Overview', 'Specifications', 'Details'].map((label, idx) => ({
+            rawTitle: label,
+            contentRaw: '',
+            expanded: idx === 0,
+            triggerId: null,
+            panelId: null,
+          })));
+
+  const parsed = sourceList.map((it, idx) => {
+    const m = INDICATOR_TITLE_RE.exec(it.rawTitle);
+    const title = (m ? m[1].trim() : it.rawTitle) || `Section ${idx + 1}`;
+    const indicator = m ? m[2] : null;
+    const trig = (it.triggerId && measuredNodeById.get(it.triggerId)) || triggerNodes[idx] || null;
+    const trigChildren = trig
+      ? measuredNodes.filter((child) => {
+          if (child.id === trig.id) return false;
+          return (
+            child.rect.x >= trig.rect.x - 1 &&
+            child.rect.y >= trig.rect.y - 1 &&
+            child.rect.x + child.rect.w <= trig.rect.x + trig.rect.w + 1 &&
+            child.rect.y + child.rect.h <= trig.rect.y + trig.rect.h + 1
+          );
+        })
+      : [];
+    const indicatorNode =
+      trigChildren.find((c) => c.text && /^[-+−–—▾▴▸▼▲]$/.test(c.text.trim())) || null;
+    let panelNode = it.panelId ? measuredNodeById.get(it.panelId) || null : null;
+    if (!panelNode && it.contentRaw) {
+      panelNode =
+        measuredNodes.find((n) => n.text && n.text === it.contentRaw) ||
+        measuredNodes.find((n) => {
+          if (!n.text || n.text.length < 2) return false;
+          if (trig && n.rect.y < trig.rect.y + trig.rect.h - 2) return false;
+          return it.contentRaw.includes(n.text);
+        }) ||
+        null;
+    }
+    const content =
+      it.contentRaw ||
+      (panelNode && panelNode.text ? panelNode.text : '') ||
+      `Content for "${title}" was not visible during capture.`;
     return {
       title,
-      content:
-        panelCandidates[0]?.text ||
-        safeDomNodes[idx * 2 + 1]?.text ||
-        slots.subtitle ||
-        `Details for ${title}.`,
+      content,
+      expanded: Boolean(it.expanded),
+      indicator: indicator || (indicatorNode ? indicatorNode.text.trim() : null),
+      triggerId: trig?.id || null,
+      panelId: panelNode?.id || it.panelId || null,
+      trig,
+      panelNode,
+      indicatorNode,
     };
   });
+
+  const indicatorChars = [...new Set(parsed.map((p) => p.indicator).filter(Boolean))];
+  const hasMinus = indicatorChars.some((c) => c === '−' || c === '-' || c === '–' || c === '—');
+  const hasPlus = indicatorChars.some((c) => c === '+' || c === '＋');
+  const hasChevron = indicatorChars.some((c) => '▾▴▸▼▲'.includes(c));
+  let indicatorOpen = '▾';
+  let indicatorClosed = '▾';
+  if (hasMinus || hasPlus) {
+    indicatorOpen = indicatorChars.find((c) => c === '−' || c === '-' || c === '–' || c === '—') || '−';
+    indicatorClosed = indicatorChars.find((c) => c === '+' || c === '＋') || '+';
+  } else if (hasChevron) {
+    indicatorOpen = indicatorChars.find((c) => '▾▴▸▼▲'.includes(c)) || '▾';
+    indicatorClosed = indicatorOpen;
+  }
+
+  const findAccContainer = (trigger) => {
+    if (!trigger) return null;
+    const candidates = measuredNodes.filter(
+      (n) =>
+        n.id !== trigger.id &&
+        n.rect.w >= trigger.rect.w - 1 &&
+        n.rect.h >= trigger.rect.h - 1 &&
+        n.rect.x <= trigger.rect.x + 1 &&
+        n.rect.y <= trigger.rect.y + 1 &&
+        n.rect.x + n.rect.w >= trigger.rect.x + trigger.rect.w - 1 &&
+        n.rect.y + n.rect.h >= trigger.rect.y + trigger.rect.h - 1,
+    );
+    candidates.sort((a, b) => a.rect.w * a.rect.h - b.rect.w * b.rect.h);
+    return candidates[0] || null;
+  };
+
+  const items = parsed.map((p) => ({ title: p.title, content: p.content }));
+  const expandedIndices = parsed.map((p, idx) => (p.expanded ? idx : -1)).filter((idx) => idx >= 0);
+  const triggerStyles = parsed.map((p) => {
+    if (p.trig) {
+      return {
+        width: '100%',
+        boxSizing: 'border-box',
+        appearance: 'none',
+        margin: 0,
+        cursor: 'pointer',
+        ...stripFlowStyle(p.trig.styles),
+        display: p.trig.styles.display || 'flex',
+        alignItems: p.trig.styles.alignItems || 'center',
+        justifyContent: p.trig.styles.justifyContent || 'space-between',
+      };
+    }
+    return {
+      width: '100%',
+      boxSizing: 'border-box',
+      appearance: 'none',
+      margin: 0,
+      cursor: 'pointer',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+    };
+  });
+  const itemStyles = parsed.map((p) => {
+    const container = findAccContainer(p.trig);
+    if (!container) return null;
+    return {
+      backgroundColor: container.styles.backgroundColor,
+      backgroundImage: container.styles.backgroundImage,
+      border: container.styles.border,
+      borderRadius: container.styles.borderRadius,
+      boxShadow: container.styles.boxShadow,
+      overflow: container.styles.overflow,
+    };
+  });
+  const panelStyles = parsed.map((p) => {
+    const src = p.panelNode ? p.panelNode.styles : null;
+    if (!src) return null;
+    const cleaned = { ...src };
+    if (cleaned.display === 'none') delete cleaned.display;
+    delete cleaned.position;
+    return cleaned;
+  });
+  const indicatorStyles = parsed.map((p) => (p.indicatorNode ? stripFlowStyle(p.indicatorNode.styles) : null));
+  return {
+    items,
+    expandedIndices,
+    allowMultiple: ctrl.allowMultiple === true,
+    configItems: parsed.map((p) => ({
+      title: p.title,
+      content: p.content,
+      indicator: p.indicator || null,
+    })),
+    triggerStyles,
+    itemStyles,
+    panelStyles,
+    indicatorStyles,
+    indicatorOpen,
+    indicatorClosed,
+    hasCapturedIndicator: indicatorChars.length > 0,
+  };
+}
+
+function extractDefaultAccordionItems() {
+  return extractAccordionData().items;
+}
+
+function extractCheckboxGroupData() {
+  const ctrl = primaryControl || {};
+  const ctrlItems = Array.isArray(ctrl.items) ? ctrl.items : [];
+  const measuredInputs = measuredNodes.filter(
+    (n) =>
+      (n.tag === 'input' && n.inputType === 'checkbox') ||
+      n.role === 'checkbox',
+  );
+  const measuredLabels = measuredNodes.filter((n) => n.tag === 'label');
+  const baseCount = Math.max(ctrlItems.length, measuredInputs.length, Array.isArray(ctrl.labels) ? ctrl.labels.length : 0);
+  const items = [];
+  for (let idx = 0; idx < baseCount; idx += 1) {
+    const ci = ctrlItems[idx] || {};
+    const inputNode = (ci.id && measuredNodeById.get(ci.id)) || measuredInputs[idx] || null;
+    const labelNode =
+      (ci.labelNodeId && measuredNodeById.get(ci.labelNodeId)) ||
+      (inputNode?.labelNodeId && measuredNodeById.get(inputNode.labelNodeId)) ||
+      (inputNode?.forNodeId && measuredNodeById.get(inputNode.forNodeId)) ||
+      measuredLabels[idx] ||
+      null;
+    const fallbackLabel =
+      (Array.isArray(ctrl.labels) && ctrl.labels[idx]) ||
+      ci.label ||
+      labelNode?.text ||
+      (inputNode?.ariaLabel || `Option ${idx + 1}`);
+    const checked = typeof ci.checked === 'boolean' ? ci.checked : Boolean(inputNode?.checked || inputNode?.ariaChecked === true);
+    items.push({
+      label: String(fallbackLabel).replace(/\s+/g, ' ').trim() || `Option ${idx + 1}`,
+      checked,
+      disabled: Boolean(ci.disabled || inputNode?.disabled),
+      itemId: String(ci.id || inputNode?.id || `checkbox-${idx}`),
+      labelId: String(ci.labelNodeId || labelNode?.id || `checkbox-label-${idx}`),
+      labelStyle: stripFlowStyle(labelNode?.styles || {}),
+      inputStyle: stripFlowStyle(inputNode?.styles || {}),
+    });
+  }
+  if (items.length === 0) {
+    items.push(
+      { label: 'Option 1', checked: false, disabled: false, itemId: 'checkbox-0', labelId: 'checkbox-label-0', labelStyle: {}, inputStyle: {} },
+      { label: 'Option 2', checked: false, disabled: false, itemId: 'checkbox-1', labelId: 'checkbox-label-1', labelStyle: {}, inputStyle: {} },
+    );
+  }
+  return { items };
+}
+
+function extractRadioGroupData() {
+  const ctrl = primaryControl || {};
+  const ctrlItems = Array.isArray(ctrl.items) ? ctrl.items : [];
+  const measuredRadios = measuredNodes.filter(
+    (n) => n.role === 'radio' || (n.tag === 'input' && n.inputType === 'radio'),
+  );
+  const baseCount = Math.max(ctrlItems.length, measuredRadios.length, Array.isArray(ctrl.labels) ? ctrl.labels.length : 0);
+  const items = [];
+  for (let idx = 0; idx < baseCount; idx += 1) {
+    const ci = ctrlItems[idx] || {};
+    const node = (ci.id && measuredNodeById.get(ci.id)) || measuredRadios[idx] || null;
+    const labelNode = ci.labelNodeId ? measuredNodeById.get(ci.labelNodeId) : null;
+    const label =
+      (Array.isArray(ctrl.labels) && ctrl.labels[idx]) ||
+      ci.label ||
+      labelNode?.text ||
+      node?.text ||
+      `Option ${idx + 1}`;
+    const checked =
+      typeof ci.checked === 'boolean'
+        ? ci.checked
+        : Boolean(node && (node.checked || node.ariaChecked === true));
+    items.push({
+      label: String(label).replace(/\s+/g, ' ').trim() || `Option ${idx + 1}`,
+      checked,
+      disabled: Boolean(ci.disabled || node?.disabled),
+      itemId: String(ci.id || node?.id || `radio-${idx}`),
+      style: stripFlowStyle(node?.styles || {}),
+      width: node?.rect?.w || null,
+      height: node?.rect?.h || null,
+    });
+  }
+  if (items.length === 0) {
+    items.push(
+      { label: 'Option 1', checked: true, disabled: false, itemId: 'radio-0', style: {}, width: null, height: null },
+      { label: 'Option 2', checked: false, disabled: false, itemId: 'radio-1', style: {}, width: null, height: null },
+    );
+  }
+  let initial = items.findIndex((it) => it.checked);
+  if (initial < 0) {
+    initial = Number.isInteger(ctrl.activeIndex) && ctrl.activeIndex >= 0
+      ? Math.min(items.length - 1, ctrl.activeIndex)
+      : 0;
+  }
+  return { items, initial };
+}
+
+function extractStepperData() {
+  const ctrl = primaryControl || {};
+  const decId = ctrl.decrementNodeId ? String(ctrl.decrementNodeId) : null;
+  const incId = ctrl.incrementNodeId ? String(ctrl.incrementNodeId) : null;
+  const outId = ctrl.outputNodeId ? String(ctrl.outputNodeId) : null;
+  const isButtonNode = (n) =>
+    n.kind === 'button' ||
+    n.tag === 'button' ||
+    String(n.role || '').toLowerCase() === 'button';
+  const decNode =
+    (decId && measuredNodeById.get(decId)) ||
+    measuredNodes.find((n) => isButtonNode(n) && /^(?:[-−–—]|decrease|decrement|minus)/i.test(n.ariaLabel || n.text || '')) ||
+    null;
+  const incNode =
+    (incId && measuredNodeById.get(incId)) ||
+    measuredNodes.find((n) => isButtonNode(n) && /^(?:\+|increase|increment|plus)/i.test(n.ariaLabel || n.text || '')) ||
+    null;
+  const outputNode =
+    (outId && measuredNodeById.get(outId)) ||
+    measuredNodes.find((n) => n.tag === 'output') ||
+    measuredNodes.find((n) => /^-?\d+(?:\.\d+)?\s*(?:%|[a-zA-Z]{1,4})?$/.test(n.text || '')) ||
+    null;
+  const rawDecLabel = String(ctrl.decrementLabel || '').trim();
+  const rawIncLabel = String(ctrl.incrementLabel || '').trim();
+  const isSymbolOnly = (s) => !s || /^[-−–—+＋]?\s*\d*\s*%?$/.test(s) || /^[-−–—+＋]$/.test(s);
+  const decrementAria = rawDecLabel && !isSymbolOnly(rawDecLabel) ? rawDecLabel : 'Decrease';
+  const incrementAria = rawIncLabel && !isSymbolOnly(rawIncLabel) ? rawIncLabel : 'Increase';
+  const parsed = /(-?\d+(?:\.\d+)?)/.exec(String(ctrl.value ?? outputNode?.text ?? '0'));
+  const defaultValue = Number.isFinite(Number(ctrl.value))
+    ? Number(ctrl.value)
+    : parsed
+      ? Number(parsed[1])
+      : 0;
+  return {
+    defaultValue,
+    min: ctrl.min !== null && ctrl.min !== undefined && Number.isFinite(Number(ctrl.min)) ? Number(ctrl.min) : 0,
+    max: ctrl.max !== null && ctrl.max !== undefined && Number.isFinite(Number(ctrl.max)) ? Number(ctrl.max) : 100,
+    step: Number(ctrl.step) > 0 ? Number(ctrl.step) : 1,
+    unit: ctrl.unit ? String(ctrl.unit) : '',
+    decrementNode: decNode,
+    incrementNode: incNode,
+    outputNode,
+    decrementAria,
+    incrementAria,
+  };
+}
+
+function extractDropdownData() {
+  const ctrl = primaryControl || {};
+  let ctrlItems = Array.isArray(ctrl.items) ? ctrl.items : [];
+  if (ctrlItems.length === 0) {
+    const measuredItems = measuredNodes
+      .filter((n) => n.role === 'menuitem' || n.role === 'option' || n.role === 'menuitemradio' || n.role === 'menuitemcheckbox')
+      .slice()
+      .sort((a, b) => (Math.abs(a.rect.y - b.rect.y) > 4 ? a.rect.y - b.rect.y : a.rect.x - b.rect.x));
+    ctrlItems = measuredItems.map((n) => ({ id: n.id, label: n.text || n.ariaLabel || '' }));
+  }
+  const triggerNode =
+    (ctrl.triggerId && measuredNodeById.get(ctrl.triggerId)) ||
+    measuredNodes.find((n) => n.ariaExpanded !== null && (n.tag === 'button' || n.role === 'button')) ||
+    null;
+  const menuNode =
+    (ctrl.menuId && measuredNodeById.get(ctrl.menuId)) ||
+    measuredNodes.find((n) => n.role === 'menu' || n.role === 'listbox') ||
+    null;
+  const rawTriggerLabel = String(
+    ctrl.triggerLabel ||
+      (Array.isArray(ctrl.labels) && ctrl.labels[0]) ||
+      triggerNode?.text ||
+      slots.title ||
+      'Menu',
+  ).trim();
+  const trigMatch = INDICATOR_TITLE_RE.exec(rawTriggerLabel);
+  const triggerLabel = (trigMatch ? trigMatch[1].trim() : rawTriggerLabel) || 'Menu';
+  const triggerIndicator = trigMatch ? trigMatch[2] : null;
+  const items = ctrlItems.map((it) => ({
+    label: String(typeof it === 'string' ? it : it?.label ?? '').trim(),
+    disabled: Boolean(it && typeof it === 'object' && it.disabled),
+    selected: Boolean(it && typeof it === 'object' && it.selected),
+    style: null,
+  }));
+  const itemNodes = items.map((it, idx) => {
+    const ci = ctrlItems[idx];
+    const id = ci && typeof ci === 'object' ? ci.id : null;
+    return (
+      (id && measuredNodeById.get(String(id))) ||
+      measuredNodes.find((n) => n.role === 'menuitem' && n.text === it.label) ||
+      measuredNodes.find((n) => (n.role === 'menuitem' || n.role === 'option' || n.tag === 'button') && n.text === it.label) ||
+      null
+    );
+  });
+  const firstItemStyle = itemNodes.find((n) => n)?.styles || null;
+  const menuRole = menuNode?.role === 'listbox' ? 'listbox' : 'menu';
+  const itemRole = menuRole === 'listbox' ? 'option' : 'menuitem';
+  const defaultSelected = items.findIndex((it) => it.selected);
+  return {
+    items: items.length > 0 ? items : [{ label: 'Option 1', disabled: false, selected: false }, { label: 'Option 2', disabled: false, selected: false }],
+    triggerLabel,
+    triggerIndicator,
+    triggerStyle: stripFlowStyle(triggerNode?.styles || {}),
+    menuStyle: stripFlowStyle(menuNode?.styles || {}),
+    itemStyle: stripFlowStyle(firstItemStyle || {}),
+    menuRole,
+    itemRole,
+    defaultOpen: Boolean(ctrl.expanded),
+    defaultSelected,
+    triggerNode,
+    menuNode,
+  };
 }
 
 function extractTrajectories() {
@@ -921,25 +1362,59 @@ function extractTrajectories() {
         Number(tr.borderRadius ?? (tr.shape === 'circle' ? 999 : tr.shape === 'pill' ? 999 : 12)),
       );
       const keyframes = (Array.isArray(tr.keyframes) ? tr.keyframes : [])
-        .map((kf) => ({
-          t: Number(kf.t) || 0,
-          x: Number(kf.x) || 0,
-          y: Number(kf.y) || 0,
-          w: Number(kf.w) || width,
-          h: Number(kf.h) || height,
-          opacity: kf.opacity !== undefined ? Number(kf.opacity) : 1,
-          scale: kf.scale !== undefined ? Number(kf.scale) : 1,
-        }))
+        .map((kf) => {
+          const hasRotation =
+            kf.rotationDeg !== undefined &&
+            kf.rotationDeg !== null &&
+            Number.isFinite(Number(kf.rotationDeg));
+          return {
+            t: Number(kf.t) || 0,
+            x: Number(kf.x) || 0,
+            y: Number(kf.y) || 0,
+            w: Number(kf.w) || width,
+            h: Number(kf.h) || height,
+            opacity: kf.opacity !== undefined ? Number(kf.opacity) : 1,
+            scale: kf.scale !== undefined ? Number(kf.scale) : 1,
+            ...(hasRotation ? { rotationDeg: Number(kf.rotationDeg) } : {}),
+          };
+        })
         .sort((a, b) => a.t - b.t);
       const startX = tr.startX !== undefined ? Number(tr.startX) || 0 : (keyframes[0]?.x ?? 0);
       const startY = tr.startY !== undefined ? Number(tr.startY) || 0 : (keyframes[0]?.y ?? 0);
       const endX = tr.endX !== undefined ? Number(tr.endX) || 0 : (keyframes[keyframes.length - 1]?.x ?? startX);
       const endY = tr.endY !== undefined ? Number(tr.endY) || 0 : (keyframes[keyframes.length - 1]?.y ?? startY);
+      const rmRaw = tr.rotationalMotion && typeof tr.rotationalMotion === 'object' ? tr.rotationalMotion : null;
+      const rotationalMotion = rmRaw && (rmRaw.is_rotational === true || tr.shape === 'spinner-arc')
+        ? {
+            is_rotational: true,
+            shape: 'spinner-arc',
+            angular_vel_deg_s: Number(rmRaw.angular_vel_deg_s) || 0,
+            direction: Number(rmRaw.direction) >= 0 ? 1 : -1,
+            start_angle_deg: Number(rmRaw.start_angle_deg) || 0,
+            arc_sweep_deg: Math.max(2, Math.min(360, Number(rmRaw.arc_sweep_deg) || 30)),
+            outer_radius: Math.max(4, Number(rmRaw.outer_radius) || width / 2),
+            inner_radius: Math.max(0, Number(rmRaw.inner_radius) || 0),
+            stroke_width: Math.max(1, Number(rmRaw.stroke_width) || Math.max(4, width / 4)),
+            ring_color: sanitizeCssValue(rmRaw.ring_color, tr.color || safeAccentColor) || safeAccentColor,
+            track_color: rmRaw.track_color ? sanitizeCssValue(rmRaw.track_color, '') || null : null,
+            center_x: Number(rmRaw.center_x) || startX + width / 2,
+            center_y: Number(rmRaw.center_y) || startY + height / 2,
+            cycle_duration_s: Number(rmRaw.cycle_duration_s) || 0,
+            loop: Boolean(rmRaw.loop),
+            total_rotation_deg: Number(rmRaw.total_rotation_deg) || 0,
+          }
+        : null;
+      const shape =
+        tr.shape === 'spinner-arc' || rotationalMotion
+          ? 'spinner-arc'
+          : ['pill', 'rect', 'circle'].includes(tr.shape)
+            ? tr.shape
+            : 'rect';
       return {
         id: String(tr.id || `obj-${idx}`),
         label: String(tr.label || `Element ${idx + 1}`),
         color: sanitizeCssValue(tr.color, idx === 0 ? safeAccentColor : '#e2e8f0'),
-        shape: ['pill', 'rect', 'circle'].includes(tr.shape) ? tr.shape : 'rect',
+        shape,
         width,
         height,
         borderRadius,
@@ -948,6 +1423,7 @@ function extractTrajectories() {
         endX,
         endY,
         keyframes,
+        ...(rotationalMotion ? { rotationalMotion } : {}),
       };
     });
   }
@@ -987,6 +1463,27 @@ const defaultDurationMs = Math.max(80, Math.round((ir.source?.kind === 'video' ?
 const isVideoMotionStage = ir.source?.kind === 'video' && strategyPath === 'kinetic-dom';
 const bezierCss = `cubic-bezier(${(k.bezier || [0.22, 1, 0.36, 1]).join(', ')})`;
 
+const pointerEffectKind = (() => {
+  if (strategyPath !== 'interactive-dom') return 'none';
+  const raw = String(k.pointerEffect || 'none').toLowerCase();
+  if (raw === 'tilt' || raw === 'magnetic') return raw;
+  const renderMode = ir.strategy?.renderMode || o.renderMode || '';
+  if (ir.archetype === 'holo-card-3d' && renderMode === 'dom') return 'tilt';
+  return 'none';
+})();
+const measuredTiltDegrees = Number(k.tiltDegrees) || 0;
+const defaultTiltDegrees = measuredTiltDegrees >= 5 ? measuredTiltDegrees : 12;
+const tiltDirXDefault = Number.isFinite(Number(k.tiltDirX)) && Number(k.tiltDirX) !== 0 ? Math.sign(Number(k.tiltDirX)) : 1;
+const tiltDirYDefault = Number.isFinite(Number(k.tiltDirY)) && Number(k.tiltDirY) !== 0 ? Math.sign(Number(k.tiltDirY)) : -1;
+const magnetRangeXDefault = Math.max(0, Number(k.magnetRangePx?.x) || 0);
+const magnetRangeYDefault = Math.max(0, Number(k.magnetRangePx?.y) || 0);
+const magnetDirXDefault = Number.isFinite(Number(k.magnetDirX)) && Number(k.magnetDirX) !== 0 ? Math.sign(Number(k.magnetDirX)) : 1;
+const magnetDirYDefault = Number.isFinite(Number(k.magnetDirY)) && Number(k.magnetDirY) !== 0 ? Math.sign(Number(k.magnetDirY)) : 1;
+const DEFAULT_ACCENT_COLOR = safeAccentColor;
+const DEFAULT_SURFACE_COLOR = safeSurfaceBg;
+const DEFAULT_TEXT_COLOR = safeTextColor;
+const DEFAULT_SURFACE_IMAGE = safeSurfaceBackgroundImage || '';
+
 // ---------------------------------------------------------------------------
 // CSS @keyframes reconstruction & root pseudo-element helpers
 // ---------------------------------------------------------------------------
@@ -1014,6 +1511,7 @@ function sanitizeKeyframeCssValue(prop, rawValue) {
   const cleaned = sanitizeCssValue(str, '');
   if (!cleaned) return '';
   if (isDangerousCssOrUrl(cleaned)) return '';
+  if (/\burl\s*\(/i.test(cleaned) && !allCssUrlsAreInternal(cleaned)) return '';
   return cleaned;
 }
 
@@ -1106,6 +1604,12 @@ function normalizeCssAnimations() {
           : 1;
     const easingRaw = String(anim.easing || 'ease').trim();
     const easing = sanitizeCssValue(easingRaw, 'ease') || 'ease';
+    const directionRaw = String(anim.animationDirection || anim.direction || '').trim();
+    const animationDirection = /^(?:normal|reverse|alternate|alternate-reverse|inherit|initial|unset)$/i.test(directionRaw)
+      ? directionRaw
+      : '';
+    const delayRaw = String(anim.animationDelay || anim.delay || '').trim();
+    const animationDelay = /^-?\d*\.?\d+(?:m?s)$/i.test(delayRaw) ? delayRaw : '';
     out.push({
       name,
       sourceName: String(anim.name || ''),
@@ -1113,6 +1617,8 @@ function normalizeCssAnimations() {
       easing,
       iterations,
       pseudoElement: anim.pseudoElement || null,
+      ...(animationDirection ? { animationDirection } : {}),
+      ...(animationDelay ? { animationDelay } : {}),
       stops,
     });
   }
@@ -1124,7 +1630,14 @@ const measuredCssKeyframes = measuredCssAnimations.filter((a) => a.stops.length 
 
 function buildCssKeyframesCss() {
   if (measuredCssKeyframes.length === 0) return '';
-  return measuredCssKeyframes
+  const seenNames = new Set();
+  const uniqueKeyframes = [];
+  for (const anim of measuredCssKeyframes) {
+    if (!anim.name || seenNames.has(anim.name)) continue;
+    seenNames.add(anim.name);
+    uniqueKeyframes.push(anim);
+  }
+  return uniqueKeyframes
     .map((anim) => {
       const stopsCss = anim.stops
         .map((stop) => `  ${stop.selector} {\n${stop.decls.map(([p, v]) => `    ${p}: ${v};`).join('\n')}\n  }`)
@@ -1149,6 +1662,8 @@ function resolveNodeAnimation(node) {
       durationMs: match.durationMs,
       easing: match.easing,
       iterations: match.iterations,
+      ...(match.animationDirection ? { animationDirection: match.animationDirection } : {}),
+      ...(match.animationDelay ? { animationDelay: match.animationDelay } : {}),
     };
   }
   const tokens = animRaw.split(/\s+/).slice(1);
@@ -1205,6 +1720,7 @@ function buildPseudoElementCss(pseudo, raw) {
     else if (key === 'backgroundColor' && /gradient\s*\(/i.test(str)) val = sanitizeCssBackgroundImage(str);
     else val = sanitizeCssValue(str, '');
     if (!val || isDangerousCssOrUrl(val)) continue;
+    if (/\burl\s*\(/i.test(val) && !allCssUrlsAreInternal(val)) continue;
     decls.push(`  ${cssProp}: ${val};`);
     if (key === 'backdropFilter') decls.push(`  -webkit-backdrop-filter: ${val};`);
   }
@@ -1273,15 +1789,18 @@ function buildMeasuredTabStyles(tabNodes) {
   }));
 }
 
+const sortByPosition = (arr) =>
+  arr.slice().sort((a, b) => (Math.abs(a.rect.y - b.rect.y) > 4 ? a.rect.y - b.rect.y : a.rect.x - b.rect.x));
+const measuredRoleTabNodes = measuredNodes.filter((n) => n.role === 'tab');
+const measuredPressedNodes = measuredNodes.filter((n) => n.ariaPressed !== null && (n.tag === 'button' || n.role === 'button'));
 const measuredTabNodes = (() => {
-  const roleTabs = measuredNodes.filter((n) => n.role === 'tab');
-  if (roleTabs.length >= 2) {
-    return roleTabs.slice().sort((a, b) => (Math.abs(a.rect.y - b.rect.y) > 4 ? a.rect.y - b.rect.y : a.rect.x - b.rect.x));
-  }
-  const pressed = measuredNodes.filter((n) => n.ariaPressed !== null && n.tag === 'button');
-  if (pressed.length >= 2) {
-    return pressed.slice().sort((a, b) => (Math.abs(a.rect.y - b.rect.y) > 4 ? a.rect.y - b.rect.y : a.rect.x - b.rect.x));
-  }
+  if (measuredRoleTabNodes.length >= 2) return sortByPosition(measuredRoleTabNodes);
+  if (measuredPressedNodes.length >= 2) return sortByPosition(measuredPressedNodes);
+  return [];
+})();
+const measuredSegmentedNodes = (() => {
+  if (measuredPressedNodes.length >= 2) return sortByPosition(measuredPressedNodes);
+  if (measuredRoleTabNodes.length >= 2) return sortByPosition(measuredRoleTabNodes);
   return [];
 })();
 
@@ -1289,9 +1808,9 @@ const measuredTabStyles = buildMeasuredTabStyles(measuredTabNodes);
 const hasMeasuredTabs = measuredTabStyles.length >= 2;
 
 const measuredAccordionTriggers = measuredNodes
-  .filter((n) => (n.tag === 'button' || n.tag === 'summary') && n.ariaExpanded !== null)
+  .filter((n) => (n.tag === 'button' || n.role === 'button' || n.tag === 'summary') && n.ariaExpanded !== null)
   .slice()
-  .sort((a, b) => a.rect.y - b.rect.y);
+  .sort((a, b) => (Math.abs(a.rect.y - b.rect.y) > 4 ? a.rect.y - b.rect.y : a.rect.x - b.rect.x));
 const measuredSwitchNodes = measuredNodes.filter((n) => n.role === 'switch');
 const measuredSliderNodes = measuredNodes.filter(
   (n) => n.role === 'slider' || (n.tag === 'input' && n.inputType === 'range'),
@@ -1320,7 +1839,7 @@ function buildComponentCss() {
     const selDecl = styleRecordToCssDecls(selectedCtrlStyles);
     const unselDecl = styleRecordToCssDecls(unselectedCtrlStyles);
 
-    if (domKind === 'tabs') {
+    if (domKind === 'tabs' || domKind === 'segmented') {
       return `/* Scoped styles for ${componentName} (generated by unmake-ui v3.0) */
 .${cssPrefix} {
 ${rootBoxSurfaceDecls}  user-select: none;
@@ -1363,7 +1882,8 @@ ${hoverDecl ? hoverDecl + '\n' : ''}}
   outline: 2px solid var(--${cssPrefix}-accent, ${safeAccentColor});
   outline-offset: 2px;
 ${focusDecl ? focusDecl + '\n' : ''}}
-.${cssPrefix}__tab[aria-selected="true"] {
+.${cssPrefix}__tab[aria-selected="true"],
+.${cssPrefix}__tab[aria-pressed="true"] {
   color: ${selectedCtrlStyles.color || '#ffffff'};
 ${selDecl ? selDecl + '\n' : ''}}
 .${cssPrefix}__tab:disabled {
@@ -1459,17 +1979,173 @@ ${rootBoxSurfaceDecls}  user-select: none;
   outline-offset: -2px;
 }
 .${cssPrefix}__chevron {
-  transition: transform 200ms ${bezierCss};
   color: var(--${cssPrefix}-accent, ${safeAccentColor});
-}
-.${cssPrefix}__trigger[aria-expanded="true"] .${cssPrefix}__chevron {
-  transform: rotate(180deg);
+  flex: 0 0 auto;
 }
 .${cssPrefix}__panel {
   padding: 0 16px 14px;
   font-size: 13px;
   line-height: 1.5;
   color: ${safeMutedTextColor};
+}
+${pseudoCssBlock}${reducedMotionBlock}
+`;
+    }
+
+    if (domKind === 'checkbox-group') {
+      return `/* Scoped styles for ${componentName} (generated by unmake-ui v3.0) */
+.${cssPrefix} {
+${rootBoxSurfaceDecls}  user-select: none;
+  min-width: 0;
+}
+.${cssPrefix}__check-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.${cssPrefix}__checkbox {
+  accent-color: var(--${cssPrefix}-accent, ${safeAccentColor});
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.${cssPrefix}__checkbox:focus-visible {
+  outline: 2px solid var(--${cssPrefix}-accent, ${safeAccentColor});
+  outline-offset: 2px;
+}
+.${cssPrefix}__checkbox:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+${pseudoCssBlock}${reducedMotionBlock}
+`;
+    }
+
+    if (domKind === 'radiogroup') {
+      return `/* Scoped styles for ${componentName} (generated by unmake-ui v3.0) */
+.${cssPrefix} {
+${rootBoxSurfaceDecls}  user-select: none;
+}
+.${cssPrefix}__radio {
+  box-sizing: border-box;
+  width: 100%;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+.${cssPrefix}__radio:focus-visible {
+  outline: 2px solid var(--${cssPrefix}-accent, ${safeAccentColor});
+  outline-offset: 2px;
+}
+.${cssPrefix}__radio:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+${pseudoCssBlock}${reducedMotionBlock}
+`;
+    }
+
+    if (domKind === 'stepper') {
+      return `/* Scoped styles for ${componentName} (generated by unmake-ui v3.0) */
+.${cssPrefix} {
+${rootBoxSurfaceDecls}  user-select: none;
+}
+.${cssPrefix}__step-btn {
+  appearance: none;
+  font-family: inherit;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.${cssPrefix}__step-btn:focus-visible {
+  outline: 2px solid var(--${cssPrefix}-accent, ${safeAccentColor});
+  outline-offset: 2px;
+}
+.${cssPrefix}__step-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.${cssPrefix}__output {
+  font-variant-numeric: tabular-nums;
+  display: inline-block;
+}
+${pseudoCssBlock}${reducedMotionBlock}
+`;
+    }
+
+    if (domKind === 'dropdown') {
+      const dropdownRootAlign = safeAlign === 'flow-start' || safeAlign === 'normal' ? 'flex-start' : safeAlign;
+      return `/* Scoped styles for ${componentName} (generated by unmake-ui v3.0) */
+.${cssPrefix} {
+  box-sizing: border-box;
+  position: relative;
+  width: ${g.width}px;
+  max-width: 100%;
+  margin: 0;
+  display: ${safeDisplay};
+  flex-direction: ${safeFlexDir};
+  align-items: ${dropdownRootAlign};
+  justify-content: ${safeJustify};
+  gap: ${safeGap};
+  padding: ${safePadding};
+  font-family: ${safeFontFamily};
+  font-size: ${safeFontSize};
+  font-weight: ${safeFontWeight};
+  color: var(--${cssPrefix}-text, ${safeTextColor});
+  user-select: none;
+}
+.${cssPrefix}__dropdown-trigger {
+  box-sizing: border-box;
+  width: 100%;
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-family: inherit;
+  color: inherit;
+  text-align: left;
+}
+.${cssPrefix}__dropdown-trigger:focus-visible {
+  outline: 2px solid var(--${cssPrefix}-accent, ${safeAccentColor});
+  outline-offset: 2px;
+}
+.${cssPrefix}__dropdown-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.${cssPrefix}__dropdown-menu {
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  font-family: inherit;
+  z-index: 5;
+}
+.${cssPrefix}__dropdown-item {
+  box-sizing: border-box;
+  width: 100%;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  color: inherit;
+}
+.${cssPrefix}__dropdown-item:focus-visible {
+  outline: 2px solid var(--${cssPrefix}-accent, ${safeAccentColor});
+  outline-offset: -2px;
+}
+.${cssPrefix}__dropdown-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 ${pseudoCssBlock}${reducedMotionBlock}
 `;
@@ -1711,14 +2387,65 @@ ${pseudoCssBlock}${reducedMotionBlock}
 
 function getWorkbenchPropsForPath() {
   if (strategyPath === 'interactive-dom') {
-    if (domKind === 'tabs') {
+    const colorProps = [
+      { name: 'accentColor', type: 'color', defaultValue: safeAccentColor, description: 'Accent color' },
+      { name: 'surfaceColor', type: 'color', defaultValue: safeSurfaceBg, description: 'Container surface color' },
+      { name: 'textColor', type: 'color', defaultValue: safeTextColor, description: 'Text color' },
+    ];
+    if (domKind === 'tabs' || domKind === 'segmented') {
       const items = extractDefaultTabItems();
+      const initialActive = Math.max(0, Math.min(items.length - 1, Number(primaryControl?.activeIndex) || 0));
       return [
-        { name: 'items', type: 'string[]', defaultValue: items, description: 'Tab labels' },
-        { name: 'accentColor', type: 'color', defaultValue: safeAccentColor, description: 'Active indicator accent color' },
-        { name: 'surfaceColor', type: 'color', defaultValue: safeSurfaceBg, description: 'Container surface color' },
-        { name: 'textColor', type: 'color', defaultValue: safeTextColor, description: 'Text color' },
+        { name: 'items', type: 'string[]', defaultValue: items, description: domKind === 'segmented' ? 'Segment labels' : 'Tab labels' },
+        { name: 'activeIndex', type: 'number', defaultValue: initialActive, min: 0, max: Math.max(0, items.length - 1), step: 1, description: 'Active index' },
+        ...colorProps,
         { name: 'disabled', type: 'boolean', defaultValue: false, description: 'Disable interaction' },
+      ];
+    }
+    if (domKind === 'checkbox-group') {
+      const cg = extractCheckboxGroupData();
+      return [
+        { name: 'items', type: 'string[]', defaultValue: cg.items.map((it) => it.label), description: 'Checkbox labels' },
+        ...colorProps,
+        { name: 'disabled', type: 'boolean', defaultValue: false, description: 'Disable all checkboxes' },
+      ];
+    }
+    if (domKind === 'radiogroup') {
+      const rg = extractRadioGroupData();
+      return [
+        { name: 'items', type: 'string[]', defaultValue: rg.items.map((it) => it.label), description: 'Radio option labels' },
+        { name: 'value', type: 'number', defaultValue: rg.initial, min: 0, max: Math.max(0, rg.items.length - 1), step: 1, description: 'Selected radio index' },
+        ...colorProps,
+        { name: 'disabled', type: 'boolean', defaultValue: false, description: 'Disable radio group' },
+      ];
+    }
+    if (domKind === 'stepper') {
+      const st = extractStepperData();
+      return [
+        { name: 'value', type: 'number', defaultValue: st.defaultValue, min: st.min, max: st.max, step: st.step, description: `Current numeric stepper value${st.unit ? ` (${st.unit})` : ''}` },
+        { name: 'min', type: 'number', defaultValue: st.min, min: -1000, max: 1000, step: 1, description: 'Minimum value' },
+        { name: 'max', type: 'number', defaultValue: st.max, min: -1000, max: 1000, step: 1, description: 'Maximum value' },
+        { name: 'step', type: 'number', defaultValue: st.step, min: 0.01, max: 100, step: 1, description: 'Step size' },
+        ...colorProps,
+        { name: 'disabled', type: 'boolean', defaultValue: false, description: 'Disable stepper buttons' },
+      ];
+    }
+    if (domKind === 'accordion') {
+      const acc = extractAccordionData();
+      return [
+        { name: 'allowMultiple', type: 'boolean', defaultValue: Boolean(primaryControl?.allowMultiple), description: 'Allow multiple panels open at once' },
+        ...colorProps,
+        { name: 'disabled', type: 'boolean', defaultValue: false, description: 'Disable accordion' },
+      ];
+    }
+    if (domKind === 'dropdown') {
+      const dd = extractDropdownData();
+      return [
+        { name: 'items', type: 'string[]', defaultValue: dd.items.map((it) => it.label), description: 'Dropdown menu item labels' },
+        { name: 'open', type: 'boolean', defaultValue: dd.defaultOpen, description: 'Whether the dropdown menu is open' },
+        { name: 'selectedIndex', type: 'number', defaultValue: dd.defaultSelected, min: -1, max: Math.max(0, dd.items.length - 1), step: 1, description: 'Selected item index' },
+        ...colorProps,
+        { name: 'disabled', type: 'boolean', defaultValue: false, description: 'Disable dropdown trigger' },
       ];
     }
     if (domKind === 'toggle') {
@@ -1730,22 +2457,21 @@ function getWorkbenchPropsForPath() {
         { name: 'disabled', type: 'boolean', defaultValue: false, description: 'Disable toggle' },
       ];
     }
-    if (domKind === 'accordion') {
-      return [
-        { name: 'accentColor', type: 'color', defaultValue: safeAccentColor, description: 'Accent color' },
-        { name: 'surfaceColor', type: 'color', defaultValue: safeSurfaceBg, description: 'Item surface background' },
-        { name: 'textColor', type: 'color', defaultValue: safeTextColor, description: 'Text color' },
-        { name: 'disabled', type: 'boolean', defaultValue: false, description: 'Disable accordion' },
-      ];
-    }
     if (domKind === 'slider') {
+      const measuredPercent = measuredNodes.find((n) => /^\d+(?:\.\d+)?%$/.test(n.text))?.text || '';
+      const sliderVal = primaryControl?.value !== undefined && Number.isFinite(Number(primaryControl.value))
+        ? Number(primaryControl.value)
+        : measuredPercent
+          ? Number.parseFloat(measuredPercent)
+          : 50;
       return [
         { name: 'label', type: 'string', defaultValue: primaryControl?.labels?.[0] || slots.title || 'Value', description: 'Slider label' },
+        { name: 'value', type: 'number', defaultValue: sliderVal, min: Number(primaryControl?.min) || 0, max: Number(primaryControl?.max) || 100, step: Number(primaryControl?.step) || 1, description: 'Slider value' },
         { name: 'accentColor', type: 'color', defaultValue: safeAccentColor, description: 'Fill accent color' },
         { name: 'disabled', type: 'boolean', defaultValue: false, description: 'Disable slider' },
       ];
     }
-    return [
+    const generalProps = [
       { name: 'title', type: 'string', defaultValue: slots.title || componentName, description: 'Primary heading text' },
       { name: 'subtitle', type: 'string', defaultValue: slots.subtitle || '', description: 'Secondary copy' },
       { name: 'accentColor', type: 'color', defaultValue: safeAccentColor, description: 'Accent color' },
@@ -1753,6 +2479,23 @@ function getWorkbenchPropsForPath() {
       { name: 'textColor', type: 'color', defaultValue: safeTextColor, description: 'Text color' },
       { name: 'interactive', type: 'boolean', defaultValue: true, description: 'Enable interactive hover/active states' },
     ];
+    if (domKind !== 'toggle' && (strategyPath === 'interactive-dom')) {
+      const pe = (() => {
+        const raw = String(k.pointerEffect || 'none').toLowerCase();
+        if (raw === 'tilt' || raw === 'magnetic') return raw;
+        const renderMode = ir.strategy?.renderMode || o.renderMode || '';
+        if (ir.archetype === 'holo-card-3d' && renderMode === 'dom') return 'tilt';
+        return 'none';
+      })();
+      if (pe === 'tilt') {
+        const measuredTilt = Number(k.tiltDegrees) || 0;
+        const defaultTilt = measuredTilt >= 5 ? measuredTilt : 12;
+        generalProps.push({ name: 'tiltDegrees', type: 'number', defaultValue: defaultTilt, min: 0, max: 35, step: 1, description: 'Maximum 3D hover tilt degrees' });
+      } else if (pe === 'magnetic') {
+        generalProps.push({ name: 'magnetStrength', type: 'number', defaultValue: 1, min: 0, max: 3, step: 0.05, description: 'Magnetic translation strength multiplier' });
+      }
+    }
+    return generalProps;
   }
 
   if (strategyPath === 'kinetic-dom') {
@@ -1849,6 +2592,25 @@ function prepareMeasuredNodePlan(sourceNodes) {
     animation: null,
   }));
   const byId = new Map(nodes.map((n) => [n.id, n]));
+  const controlRadioGroups = new Map();
+  let controlRadioGroupSeq = 0;
+  for (const ctrl of Array.isArray(structure.controls) ? structure.controls : []) {
+    if (!ctrl || ctrl.kind !== 'radiogroup') continue;
+    const groupKey = ctrl.radioGroup
+      ? String(ctrl.radioGroup)
+      : `radio-group-${controlRadioGroupSeq}`;
+    controlRadioGroupSeq += 1;
+    for (const item of Array.isArray(ctrl.items) ? ctrl.items : []) {
+      if (item?.id) controlRadioGroups.set(String(item.id), groupKey);
+    }
+  }
+
+  // Honour explicitly captured aria-controls relationships (e.g. disclosure panels/accordions).
+  for (const node of nodes) {
+    if (node.controlledById && !node.controlledBy) {
+      node.controlledBy = node.controlledById;
+    }
+  }
 
   // Associate visual thumb elements with their role="switch" control.
   for (const sw of nodes) {
@@ -1911,6 +2673,10 @@ function prepareMeasuredNodePlan(sourceNodes) {
     else if (node.ariaExpanded !== null && (node.tag === 'button' || role === 'button')) node.kind = 'expanded';
     else if (node.tag === 'button' || role === 'button') node.kind = 'button';
     else if (node.tag === 'a' && node.href) node.kind = 'link';
+    if ((node.kind === 'radio' || node.kind === 'radio-input') && !node.radioGroup) {
+      const assignedGroup = controlRadioGroups.get(node.id);
+      if (assignedGroup) node.radioGroup = assignedGroup;
+    }
     const anim = resolveNodeAnimation(node);
     if (anim) {
       node.animation = anim;
@@ -1921,6 +2687,24 @@ function prepareMeasuredNodePlan(sourceNodes) {
       node.style.animationIterationCount =
         anim.iterations === 'infinite' ? 'infinite' : String(anim.iterations);
       node.style.animationFillMode = 'both';
+      if (anim.animationDirection) node.style.animationDirection = anim.animationDirection;
+      if (anim.animationDelay) node.style.animationDelay = anim.animationDelay;
+    }
+  }
+
+  // Decorative child nodes inside an interactive measured control must not intercept its clicks.
+  for (const parent of nodes) {
+    if (!['checkbox', 'radio', 'switch', 'expanded', 'button'].includes(parent.kind)) continue;
+    for (const child of nodes) {
+      if (child.id === parent.id) continue;
+      if (child.kind || child.role) continue;
+      if (!child.svg && !['span', 'div', 'p', 'strong', 'em', 'small', 'code', 'label'].includes(child.tag)) continue;
+      const inside =
+        child.rect.x >= parent.rect.x - 1 &&
+        child.rect.y >= parent.rect.y - 1 &&
+        child.rect.x + child.rect.w <= parent.rect.x + parent.rect.w + 1 &&
+        child.rect.y + child.rect.h <= parent.rect.y + parent.rect.h + 1;
+      if (inside) child.style.pointerEvents = 'none';
     }
   }
   return { nodes, byId };
@@ -1928,27 +2712,95 @@ function prepareMeasuredNodePlan(sourceNodes) {
 
 const measuredNodePlan = prepareMeasuredNodePlan(measuredNodes);
 
+function stripSvgTextMatching(desc, matchText) {
+  if (!desc) return desc;
+  if (desc.type === 'element' && desc.tag === 'text') {
+    const txt = (desc.children || [])
+      .map((c) => (c.type === 'text' ? c.value : ''))
+      .join('')
+      .trim();
+    if (!matchText || txt === matchText) return null;
+  }
+  if (desc.type !== 'element') return desc;
+  return {
+    ...desc,
+    children: (desc.children || [])
+      .map((c) => stripSvgTextMatching(c, matchText))
+      .filter(Boolean),
+  };
+}
+
+function createStepperPlan() {
+  const st = extractStepperData();
+  const outNode = st.outputNode;
+  if (!outNode || !['text', 'tspan'].includes(String(outNode.rawTag || ''))) {
+    return measuredNodePlan;
+  }
+  const nodes = measuredNodePlan.nodes.map((n) => {
+    if (!n.svg) return n;
+    const stripped = stripSvgTextMatching(n.svg, outNode.text || '');
+    return stripped ? { ...n, svg: stripped } : n;
+  });
+  return { ...measuredNodePlan, nodes, byId: new Map(nodes.map((n) => [n.id, n])) };
+}
+
 function buildReactMeasuredContent(plan, opts = {}) {
   const nodes = plan.nodes;
   const timeAware = Boolean(opts.timeAware);
-  const checkedNodes = nodes.filter((n) =>
-    ['checkbox-input', 'checkbox', 'switch'].includes(n.kind),
-  );
+  const checkedNodes = nodes.filter((n) => ['checkbox-input', 'checkbox', 'switch'].includes(n.kind));
   const radioNodes = nodes.filter((n) => ['radio-input', 'radio'].includes(n.kind));
   const expandedNodes = nodes.filter((n) => n.kind === 'expanded');
+  const textInputNodes = nodes.filter(
+    (n) =>
+      (n.tag === 'input' && !['checkbox', 'radio', 'range', 'submit', 'button', 'reset'].includes(n.inputType || 'text')) ||
+      n.tag === 'textarea' ||
+      n.tag === 'select',
+  );
+  const rangeInputNodes = nodes.filter((n) => n.tag === 'input' && n.inputType === 'range');
   const needsChecked = checkedNodes.length > 0;
   const needsRadio = radioNodes.length > 0;
   const needsExpanded = expandedNodes.length > 0;
+  const needsInputs = textInputNodes.length > 0 || rangeInputNodes.length > 0;
+  const nodeNeedsId = (node) =>
+    node.tag === 'input' ||
+    node.tag === 'textarea' ||
+    node.tag === 'select' ||
+    node.tag === 'output' ||
+    node.tag === 'label' ||
+    node.tag === 'button' ||
+    Boolean(node.labelNodeId) ||
+    Boolean(node.forNodeId) ||
+    node.kind === 'radio' ||
+    node.kind === 'checkbox' ||
+    node.kind === 'switch' ||
+    node.kind === 'expanded' ||
+    node.kind === 'checkbox-input' ||
+    node.kind === 'radio-input' ||
+    node.role === 'radio' ||
+    Boolean(node.controlledBy) ||
+    Boolean(node.controlledById);
+  const needsScopedIds =
+    Boolean(opts.scopeIds) ||
+    needsRadio ||
+    nodes.some(
+      (n) =>
+        n.labelNodeId ||
+        n.forNodeId ||
+        n.controlledBy ||
+        n.controlledById ||
+        (n.tag === 'label' && n.forNodeId),
+    );
+  const needsUid = needsScopedIds && (needsRadio || nodes.some(nodeNeedsId));
 
   const checkedExpr = (node) => {
     if (opts.checkedExpr) return opts.checkedExpr(node);
-    const init = node.ariaChecked === true;
+    const init = node.checked === true || node.ariaChecked === true;
     return `(checkedMap[${JSON.stringify(node.id)}] ?? ${init})`;
   };
   const toggleCheckedCode = (node) => {
     if (opts.toggleCheckedCode) return opts.toggleCheckedCode(node, checkedExpr(node));
     const idJson = JSON.stringify(node.id);
-    const init = node.ariaChecked === true;
+    const init = node.checked === true || node.ariaChecked === true;
     return `setCheckedMap((prev) => ({ ...prev, ${idJson}: !(prev[${idJson}] ?? ${init}) }))`;
   };
   const expandedExpr = (node) => `(expandedMap[${JSON.stringify(node.id)}] ?? ${node.ariaExpanded === true})`;
@@ -1957,35 +2809,162 @@ function buildReactMeasuredContent(plan, opts = {}) {
     return `setExpandedMap((prev) => ({ ...prev, ${idJson}: !(prev[${idJson}] ?? ${node.ariaExpanded === true}) }))`;
   };
 
-  const defaultRadioNode = radioNodes.find((n) => n.ariaChecked === true) || radioNodes[0] || null;
-  const hooks = [];
+  const radioGroupKeyOf = (node) => String(node.radioGroup || node.inputName || 'default');
+  const radioGroupOrder = {};
+  const radioGroupOfNode = {};
+  const radioInitialValues = {};
+  for (const node of radioNodes) {
+    const groupKey = radioGroupKeyOf(node);
+    if (!radioGroupOrder[groupKey]) radioGroupOrder[groupKey] = [];
+    radioGroupOrder[groupKey].push(node.id);
+    radioGroupOfNode[node.id] = groupKey;
+    if (
+      !radioInitialValues[groupKey] ||
+      node.checked === true ||
+      node.ariaChecked === true
+    ) {
+      if (
+        !(radioInitialValues[groupKey] && radioNodes.find((n) => n.id === radioInitialValues[groupKey] && (n.checked === true || n.ariaChecked === true)))
+      ) {
+        radioInitialValues[groupKey] = node.id;
+      }
+    }
+  }
+  const hookBlocks = [];
+  if (needsUid) {
+    hookBlocks.push(
+      `const rawUid = useId();\nconst uid = 'uui-' + String(rawUid).replace(/[^a-zA-Z0-9_-]/g, '');`,
+    );
+  }
+  if (opts.extraHooks) hookBlocks.push(String(opts.extraHooks).trim());
   if (needsChecked) {
     let initMap = `{ ${checkedNodes
-      .map((n) => `${JSON.stringify(n.id)}: ${n.ariaChecked === true}`)
+      .map((n) => `${JSON.stringify(n.id)}: ${n.checked === true || n.ariaChecked === true}`)
       .join(', ')} }`;
     if (opts.checkedMapInitExpr) initMap = opts.checkedMapInitExpr;
-    hooks.push(`  const [checkedMap, setCheckedMap] = useState<Record<string, boolean>>(${initMap});`);
+    hookBlocks.push(`const [checkedMap, setCheckedMap] = useState<Record<string, boolean>>(${initMap});`);
   }
   if (needsRadio) {
-    hooks.push(
-      `  const [radioValue, setRadioValue] = useState<string>(${JSON.stringify(defaultRadioNode?.id || '')});`,
+    hookBlocks.push(
+      `const [radioMap, setRadioMap] = useState<Record<string, string>>(${JSON.stringify(radioInitialValues)});`,
+      `const RADIO_GROUP_OF: Record<string, string> = ${JSON.stringify(radioGroupOfNode)};`,
+      `const RADIO_GROUP_ORDER: Record<string, string[]> = ${JSON.stringify(radioGroupOrder)};`,
+      `const isRadioChecked = (id: string) => (radioMap[RADIO_GROUP_OF[id] ?? 'default'] ?? '') === id;`,
+      `const selectRadio = (nextId: string, moveFocus = false) => {\n  const groupKey = RADIO_GROUP_OF[nextId] ?? 'default';\n  setRadioMap((prev) => ({ ...prev, [groupKey]: nextId }));\n  if (moveFocus && typeof document !== 'undefined') {\n    document.getElementById(uid + '-' + nextId)?.focus();\n  }\n};`,
+      `const moveRadio = (currentId: string, delta: number | 'first' | 'last', moveFocus = true) => {\n  const groupKey = RADIO_GROUP_OF[currentId] ?? 'default';\n  const order = RADIO_GROUP_ORDER[groupKey] ?? [];\n  if (order.length === 0) return;\n  let idx = order.indexOf(currentId);\n  if (idx < 0) idx = 0;\n  let nextIdx = idx;\n  if (delta === 'first') nextIdx = 0;\n  else if (delta === 'last') nextIdx = order.length - 1;\n  else nextIdx = (idx + delta + order.length) % order.length;\n  selectRadio(order[nextIdx], moveFocus);\n};`,
     );
   }
   if (needsExpanded) {
     const initMap = `{ ${expandedNodes
       .map((n) => `${JSON.stringify(n.id)}: ${n.ariaExpanded === true}`)
       .join(', ')} }`;
-    hooks.push(`  const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>(${initMap});`);
+    hookBlocks.push(`const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>(${initMap});`);
   }
+  if (needsInputs) {
+    const initEntries = [...textInputNodes, ...rangeInputNodes].map(
+      (n) => `${JSON.stringify(n.id)}: ${JSON.stringify(n.inputValue ?? (n.inputType === 'range' ? '50' : ''))}`,
+    );
+    hookBlocks.push(`const [inputMap, setInputMap] = useState<Record<string, string>>({ ${initEntries.join(', ')} });`);
+  }
+
+  const normalizeColor = (raw) => {
+    const s = String(raw || '').trim().toLowerCase().replace(/\s+/g, '');
+    if (!s) return '';
+    let m = /^#([0-9a-f]{3})$/.exec(s);
+    if (m) {
+      const [r, g, b] = m[1].split('').map((c) => parseInt(c + c, 16));
+      return `rgb(${r},${g},${b})`;
+    }
+    m = /^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/.exec(s);
+    if (m) {
+      const n = parseInt(m[1], 16);
+      return `rgb(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255})`;
+    }
+    m = /^rgba?\(([^)]+)\)$/.exec(s);
+    if (m) {
+      const parts = m[1].split(',').slice(0, 3);
+      if (parts.length === 3) return `rgb(${parts.join(',')})`;
+    }
+    return s;
+  };
+  const TRANSPARENT_RE = /^(?:transparent|none|rgba\(0,0,0,0\)|rgba\(255,255,255,0\))$/;
+  const defaultAccentNorm = normalizeColor(DEFAULT_ACCENT_COLOR);
+  const defaultTextNorm = normalizeColor(DEFAULT_TEXT_COLOR);
+  const defaultMutedNorm = normalizeColor(safeMutedTextColor);
+  const hasVisibleBg = (node) => {
+    const bg = node.styles.backgroundColor;
+    const hasBg = Boolean(bg && !TRANSPARENT_RE.test(normalizeColor(bg).replace(/\s+/g, '')));
+    const hasImg = Boolean(node.styles.backgroundImage && node.styles.backgroundImage !== 'none');
+    return hasBg || hasImg;
+  };
+  const isInteractiveEl = (node) =>
+    node.tag === 'button' ||
+    node.tag === 'a' ||
+    ['button', 'tab', 'radio', 'switch', 'checkbox'].includes(String(node.role || '').toLowerCase());
+  const nodeAccentResponds = (node) => {
+    if (Array.isArray(opts.accentNodeIds)) return opts.accentNodeIds.includes(node.id);
+    if (node.kind === 'checkbox-input' || (node.tag === 'input' && node.inputType === 'checkbox')) return true;
+    if (node.styles.accentColor) return true;
+    if (node.styles.backgroundColor && normalizeColor(node.styles.backgroundColor) === defaultAccentNorm) return true;
+    if (isInteractiveEl(node) && hasVisibleBg(node)) return true;
+    return false;
+  };
+  const nodeTextResponds = (node) => {
+    const c = node.styles.color;
+    if (!c) return false;
+    const n = normalizeColor(c);
+    return n === defaultTextNorm || n === defaultMutedNorm;
+  };
+  const isSwitchLike = (node) =>
+    node.kind === 'switch' || String(node.role || '').toLowerCase() === 'switch';
+  const pickSwitchStateStyle = (raw) => {
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    for (const key of ['backgroundColor', 'backgroundImage', 'borderColor', 'border']) {
+      if (typeof raw[key] === 'string' && raw[key]) out[key] = raw[key];
+    }
+    return out;
+  };
+  const switchOnStyle = pickSwitchStateStyle(
+    opts.switchOnStyle !== undefined ? opts.switchOnStyle : selectedCtrlStyles,
+  );
+  const switchOffStyle = pickSwitchStateStyle(
+    opts.switchOffStyle !== undefined ? opts.switchOffStyle : unselectedCtrlStyles,
+  );
 
   const styleExprForNode = (node) => {
     const idJson = JSON.stringify(node.id);
     const parts = [`...NODE_STYLES[${idJson}]`];
+    if (opts.theme) {
+      if (isSwitchLike(node) && opts.switchStateStyles) {
+        const checked = needsChecked ? checkedExpr(node) : String(node.checked === true || node.ariaChecked === true);
+        parts.push(
+          `...(${checked} ? (accentColor !== DEFAULT_ACCENT_COLOR ? { backgroundColor: accentColor, backgroundImage: 'none', borderColor: accentColor } : ${JSON.stringify(switchOnStyle)}) : ${JSON.stringify(switchOffStyle)})`,
+        );
+      } else if (nodeAccentResponds(node)) {
+        const accentExpr = 'accentColor !== DEFAULT_ACCENT_COLOR';
+        if (isSwitchLike(node)) {
+          const checked = needsChecked ? checkedExpr(node) : String(node.checked === true || node.ariaChecked === true);
+          parts.push(
+            `...(${accentExpr} && (${checked}) ? { backgroundColor: accentColor, backgroundImage: 'none', borderColor: accentColor } : {})`,
+          );
+        } else if (node.kind === 'checkbox-input' || (node.tag === 'input' && node.inputType === 'checkbox')) {
+          parts.push(`...(${accentExpr} ? { accentColor } : {})`);
+        } else {
+          parts.push(
+            `...(${accentExpr} ? { backgroundColor: accentColor, backgroundImage: 'none', borderColor: accentColor } : {})`,
+          );
+        }
+      }
+      if (nodeTextResponds(node)) {
+        parts.push(`...((textColor || '') !== DEFAULT_TEXT_COLOR ? { color: textColor } : {})`);
+      }
+    }
     if (node.thumbFor) {
       const sw = plan.byId.get(node.thumbFor);
       if (sw) {
         const swChecked = checkedExpr(sw);
-        const initBool = sw.ariaChecked === true;
+        const initBool = sw.checked === true || sw.ariaChecked === true;
         const travel = node.thumbTravel || 1;
         const delta = initBool ? `translateX(-${travel}px)` : `translateX(${travel}px)`;
         parts.push(
@@ -1995,10 +2974,8 @@ function buildReactMeasuredContent(plan, opts = {}) {
     }
     if (node.controlledBy) {
       const trig = plan.byId.get(node.controlledBy);
-      if (trig) {
-        parts.push(
-          `...(${expandedExpr(trig)} === false ? { display: 'none' } : {})`,
-        );
+      if (trig && trig.kind === 'expanded') {
+        parts.push(`...(${expandedExpr(trig)} === false ? { display: 'none' } : {})`);
       }
     }
     if (timeAware && node.animation) {
@@ -2012,136 +2989,386 @@ function buildReactMeasuredContent(plan, opts = {}) {
     return `{ ${parts.join(', ')} }`;
   };
 
-  const commonAttrs = (node, optsAttrs = {}) => {
-    const attrs = [];
-    if (node.role) attrs.push(`role=${JSON.stringify(node.role)}`);
-    if (node.ariaLabel) attrs.push(`aria-label={${JSON.stringify(node.ariaLabel)}}`);
-    if (node.ariaSelected !== null && !optsAttrs.skipAriaSelected) {
-      attrs.push(`aria-selected={${node.ariaSelected}}`);
-    }
-    if (node.ariaPressed !== null && !optsAttrs.skipAriaPressed) {
-      attrs.push(`aria-pressed={${node.ariaPressed}}`);
-    }
-    return attrs.length ? ` ${attrs.join(' ')}` : '';
+  const strExpr = (value) => `{${JSON.stringify(value)}}`;
+  const boolExpr = (value) => `{${Boolean(value)}}`;
+  const condDisabledExpr = (node) => {
+    const parts = [];
+    if (opts.disabledExpr) parts.push(`(${opts.disabledExpr})`);
+    if (node.disabled) parts.push('true');
+    return parts.length > 0 ? `{${parts.join(' || ')}}` : '';
   };
-
-  const disabledAttr = opts.disabledExpr ? ` disabled={${opts.disabledExpr}}` : '';
+  const uidIdCode = (id) => `uid + ${JSON.stringify('-' + id)}`;
 
   const elements = [];
-  for (const node of nodes) {
+  const pushElement = (jsx) => elements.push(`      ${jsx}`);
+
+  nodes.forEach((node, nodeIndex) => {
     const idJson = JSON.stringify(node.id);
     const styleExpr = styleExprForNode(node);
     const text = node.text;
-    if (node.svg) {
-      const aria = node.ariaLabel ? ` aria-label={${JSON.stringify(node.ariaLabel)}}` : '';
-      elements.push(
-        `      <div key={${idJson}} style={${styleExpr}}${aria}${node.role ? ` role=${JSON.stringify(node.role)}` : ''}>${svgDescriptorToJsx(node.svg)}</div>`,
-      );
-      continue;
+    const attrs = [];
+    const addAttr = (name, code) => {
+      const idx = attrs.findIndex((a) => a.name === name);
+      if (idx >= 0) attrs[idx] = { name, code };
+      else attrs.push({ name, code });
+    };
+    const attrsJsx = () =>
+      attrs
+        .map((a) => (a.code === '' ? ` ${a.name}` : ` ${a.name}=${a.code}`))
+        .join('');
+    const ariaLabelOverride = opts.ariaLabelById && opts.ariaLabelById[node.id];
+    const resolvedAriaLabel = ariaLabelOverride !== undefined ? ariaLabelOverride : node.ariaLabel;
+    if (node.role) addAttr('role', `{${JSON.stringify(node.role)}}`);
+    if (resolvedAriaLabel) addAttr('aria-label', strExpr(resolvedAriaLabel));
+    if (needsScopedIds && nodeNeedsId(node)) {
+      addAttr('id', `{${uidIdCode(node.id)}}`);
     }
-    if (node.kind === 'checkbox-input' || node.kind === 'radio-input') {
-      const inputType = node.kind === 'checkbox-input' ? 'checkbox' : 'radio';
-      const aria = node.ariaLabel ? ` aria-label={${JSON.stringify(node.ariaLabel)}}` : '';
-      if (inputType === 'checkbox') {
-        const checked = checkedExpr(node);
-        elements.push(
-          `      <input key={${idJson}} type="checkbox" checked={${checked}} onChange={() => { ${toggleCheckedCode(node)}; }} style={${styleExpr}}${aria}${disabledAttr} />`,
-        );
-      } else {
-        const radioChecked = `(radioValue === ${idJson})`;
-        elements.push(
-          `      <input key={${idJson}} type="radio" name={${JSON.stringify(`${cssPrefix}-radio-group`)}} checked={${radioChecked}} onChange={() => setRadioValue(${idJson})} style={${styleExpr}}${aria}${disabledAttr} />`,
-        );
+    if (node.tag === 'label' && node.forNodeId && needsScopedIds) {
+      addAttr('htmlFor', `{${uidIdCode(node.forNodeId)}}`);
+    }
+    const extraAttrCode = opts.extraAttrsById && opts.extraAttrsById[node.id];
+    if (extraAttrCode) {
+      for (const entry of Array.isArray(extraAttrCode) ? extraAttrCode : [extraAttrCode]) {
+        if (typeof entry === 'string') {
+          const eq = entry.indexOf('=');
+          if (eq > 0) addAttr(entry.slice(0, eq), entry.slice(eq + 1));
+        }
       }
-      continue;
+    }
+    const contentOverride = opts.contentById && opts.contentById[node.id];
+    const nodeContent = contentOverride !== undefined
+      ? `{${contentOverride}}`
+      : text
+        ? `{${JSON.stringify(text)}}`
+        : '';
+    const disabledAttr = condDisabledExpr(node);
+    const clickById = opts.clickById && opts.clickById[node.id];
+    const rawButtonCode =
+      typeof opts.buttonClickCode === 'function'
+        ? opts.buttonClickCode(node, nodeIndex)
+        : typeof opts.buttonClickCode === 'string'
+          ? opts.buttonClickCode
+          : '';
+    const buttonCode = clickById !== undefined ? clickById : rawButtonCode;
+
+    if (node.svg) {
+      const tagName = 'div';
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<${tagName} key={${idJson}}${attrsJsx()}>${svgDescriptorToJsx(node.svg)}</${tagName}>`);
+      return;
+    }
+    if (node.kind === 'checkbox-input') {
+      const checked = checkedExpr(node);
+      addAttr('type', strExpr('checkbox'));
+      addAttr('checked', `{${checked}}`);
+      if (disabledAttr) addAttr('disabled', disabledAttr);
+      if (needsChecked) {
+        addAttr(
+          'onChange',
+          `{() => { ${toggleCheckedCode(node)}; }}`,
+        );
+      } else if (buttonCode) {
+        addAttr('onChange', `{() => { ${buttonCode}; }}`);
+      }
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<input key={${idJson}}${attrsJsx()} />`);
+      return;
+    }
+    if (node.kind === 'radio-input') {
+      const radioChecked = `isRadioChecked(${idJson})`;
+      addAttr('type', strExpr('radio'));
+      addAttr('name', `{uid + ${JSON.stringify('-' + radioGroupKeyOf(node))}}`);
+      addAttr('checked', `{${radioChecked}}`);
+      addAttr('tabIndex', `{${radioChecked} ? 0 : -1}`);
+      addAttr(
+        'onChange',
+        `{() => { selectRadio(${idJson}); }}`,
+      );
+      addAttr(
+        'onKeyDown',
+        `{(e) => { if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); moveRadio(${idJson}, 1); } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); moveRadio(${idJson}, -1); } else if (e.key === 'Home') { e.preventDefault(); moveRadio(${idJson}, 'first'); } else if (e.key === 'End') { e.preventDefault(); moveRadio(${idJson}, 'last'); } else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); selectRadio(${idJson}); } }}`,
+      );
+      if (disabledAttr) addAttr('disabled', disabledAttr);
+      if (node.required) addAttr('required', boolExpr(true));
+      if (node.inputValue) addAttr('value', strExpr(node.inputValue));
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<input key={${idJson}}${attrsJsx()} />`);
+      return;
     }
     if (node.kind === 'switch' || node.kind === 'checkbox') {
       const checked = checkedExpr(node);
       const role = node.role || 'checkbox';
-      const content = text ? `{${JSON.stringify(text)}}` : '';
-      elements.push(
-        `      <button key={${idJson}} type="button" role=${JSON.stringify(role)} aria-checked={${checked}} onClick={() => { ${toggleCheckedCode(node)}; }} style={${styleExpr}}${disabledAttr}${node.ariaLabel ? ` aria-label={${JSON.stringify(node.ariaLabel)}}` : ''}>${content}</button>`,
+      addAttr('type', strExpr('button'));
+      addAttr('role', strExpr(role));
+      addAttr('aria-checked', `{${checked}}`);
+      if (disabledAttr) addAttr('disabled', disabledAttr);
+      addAttr(
+        'onClick',
+        `{() => { if (!(${opts.disabledExpr || 'false'})) { ${toggleCheckedCode(node)}; } }}`,
       );
-      continue;
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<button key={${idJson}}${attrsJsx()}>${nodeContent}</button>`);
+      return;
     }
     if (node.kind === 'radio') {
-      const radioChecked = `(radioValue === ${idJson})`;
-      const content = text ? `{${JSON.stringify(text)}}` : '';
-      elements.push(
-        `      <button key={${idJson}} type="button" role="radio" aria-checked={${radioChecked}} onClick={() => setRadioValue(${idJson})} style={${styleExpr}}${disabledAttr}${node.ariaLabel ? ` aria-label={${JSON.stringify(node.ariaLabel)}}` : ''}>${content}</button>`,
+      const radioChecked = `isRadioChecked(${idJson})`;
+      addAttr('type', strExpr('button'));
+      addAttr('role', strExpr('radio'));
+      addAttr('aria-checked', `{${radioChecked}}`);
+      addAttr('tabIndex', `{${radioChecked} ? 0 : -1}`);
+      if (disabledAttr) addAttr('disabled', disabledAttr);
+      addAttr('onClick', `{() => selectRadio(${idJson})}`);
+      addAttr(
+        'onKeyDown',
+        `{(e) => { if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); moveRadio(${idJson}, 1); } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); moveRadio(${idJson}, -1); } else if (e.key === 'Home') { e.preventDefault(); moveRadio(${idJson}, 'first'); } else if (e.key === 'End') { e.preventDefault(); moveRadio(${idJson}, 'last'); } else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); selectRadio(${idJson}); } }}`,
       );
-      continue;
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<button key={${idJson}}${attrsJsx()}>${nodeContent}</button>`);
+      return;
     }
     if (node.kind === 'expanded') {
       const exp = expandedExpr(node);
-      const content = text ? `{${JSON.stringify(text)}}` : '';
-      elements.push(
-        `      <button key={${idJson}} type="button"${commonAttrs(node, { skipAriaSelected: true })} aria-expanded={${exp}} onClick={() => { ${toggleExpandedCode(node)}; }} style={${styleExpr}}${disabledAttr}>${content}</button>`,
+      const controlledTarget = nodes.find((n) => n.controlledBy === node.id);
+      const roleOfTarget = String(controlledTarget?.role || '').toLowerCase();
+      const isMenuTrigger = roleOfTarget === 'menu' || roleOfTarget === 'listbox';
+      if (isMenuTrigger) {
+        addAttr('aria-haspopup', strExpr(roleOfTarget));
+      }
+      if (controlledTarget && needsScopedIds) {
+        addAttr('aria-controls', `{${uidIdCode(controlledTarget.id)}}`);
+      }
+      addAttr('type', strExpr('button'));
+      addAttr('aria-expanded', `{${exp}}`);
+      if (disabledAttr) addAttr('disabled', disabledAttr);
+      addAttr(
+        'onClick',
+        `{() => { if (!(${opts.disabledExpr || 'false'})) { ${toggleExpandedCode(node)}; } }}`,
       );
-      continue;
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<button key={${idJson}}${attrsJsx()}>${nodeContent}</button>`);
+      return;
     }
     if (node.tag === 'button' || node.kind === 'button') {
-      const content = text ? `{${JSON.stringify(text)}}` : '';
-      elements.push(
-        `      <button key={${idJson}} type="button"${commonAttrs(node)} onClick={() => { ${opts.buttonClickCode || ''} }} style={${styleExpr}}${disabledAttr}>${content}</button>`,
+      addAttr('type', strExpr(node.buttonType || 'button'));
+      if (disabledAttr) addAttr('disabled', disabledAttr);
+      if (node.required) addAttr('required', boolExpr(true));
+      if (buttonCode) {
+        addAttr('onClick', `{(e) => { e.stopPropagation(); ${buttonCode}; }}`);
+      }
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<button key={${idJson}}${attrsJsx()}>${nodeContent}</button>`);
+      return;
+    }
+    if (node.tag === 'textarea') {
+      addAttr('value', `{inputMap[${idJson}] ?? ${JSON.stringify(node.inputValue ?? '')}}`);
+      addAttr(
+        'onChange',
+        `{(e) => { const v = e.target.value; setInputMap((prev) => ({ ...prev, ${idJson}: v })); }}`,
       );
-      continue;
+      if (node.placeholder) addAttr('placeholder', strExpr(node.placeholder));
+      if (node.inputName) addAttr('name', strExpr(node.inputName));
+      if (node.required) addAttr('required', boolExpr(true));
+      if (node.disabled) addAttr('disabled', boolExpr(true));
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<textarea key={${idJson}}${attrsJsx()} />`);
+      return;
     }
     if (node.tag === 'input') {
       const type = node.inputType || 'text';
-      elements.push(
-        `      <input key={${idJson}} type={${JSON.stringify(type)}}${commonAttrs(node)} style={${styleExpr}}${disabledAttr}${node.ariaLabel ? ` aria-label={${JSON.stringify(node.ariaLabel)}}` : ''} />`,
+      addAttr('type', strExpr(type));
+      if (node.placeholder !== null && node.placeholder !== undefined && node.placeholder !== '') {
+        addAttr('placeholder', strExpr(node.placeholder));
+      }
+      if (node.inputName) addAttr('name', strExpr(node.inputName));
+      if (node.required) addAttr('required', boolExpr(true));
+      if (node.disabled) addAttr('disabled', boolExpr(true));
+      if (node.min !== null && node.min !== undefined && node.min !== '') addAttr('min', strExpr(node.min));
+      if (node.max !== null && node.max !== undefined && node.max !== '') addAttr('max', strExpr(node.max));
+      if (node.step !== null && node.step !== undefined && node.step !== '') addAttr('step', strExpr(node.step));
+      if (node.pattern) addAttr('pattern', strExpr(node.pattern));
+      if (type === 'range') {
+        const fallbackVal = node.inputValue ?? '50';
+        addAttr('value', `{inputMap[${idJson}] ?? ${JSON.stringify(fallbackVal)}}`);
+        addAttr(
+          'onChange',
+          `{(e) => { const v = e.target.value; setInputMap((prev) => ({ ...prev, ${idJson}: v })); }}`,
+        );
+        addAttr(
+          'onInput',
+          `{(e) => { const v = e.currentTarget.value; setInputMap((prev) => ({ ...prev, ${idJson}: v })); }}`,
+        );
+      } else if (['submit', 'button', 'reset'].includes(type)) {
+        if (node.inputValue) addAttr('value', strExpr(node.inputValue));
+      } else {
+        addAttr('value', `{inputMap[${idJson}] ?? ${JSON.stringify(node.inputValue ?? '')}}`);
+        addAttr(
+          'onChange',
+          `{(e) => { const v = e.target.value; setInputMap((prev) => ({ ...prev, ${idJson}: v })); }}`,
+        );
+      }
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<input key={${idJson}}${attrsJsx()} />`);
+      return;
+    }
+    if (node.tag === 'select') {
+      addAttr('value', `{inputMap[${idJson}] ?? ${JSON.stringify(node.inputValue ?? '')}}`);
+      addAttr(
+        'onChange',
+        `{(e) => { const v = e.target.value; setInputMap((prev) => ({ ...prev, ${idJson}: v })); }}`,
       );
-      continue;
+      if (node.inputName) addAttr('name', strExpr(node.inputName));
+      if (node.required) addAttr('required', boolExpr(true));
+      if (node.disabled) addAttr('disabled', boolExpr(true));
+      addAttr('style', `{${styleExpr}}`);
+      const options = Array.isArray(node.options) ? node.options : [];
+      const optionsJsx = options
+        .map(
+          (opt, idx) =>
+            `<option key={${JSON.stringify(`${node.id}-option-${idx}`)}} value={${JSON.stringify(String(opt.value ?? ''))}}${opt.disabled ? ' disabled' : ''}>{${JSON.stringify(String(opt.text ?? ''))}}</option>`,
+        )
+        .join('');
+      pushElement(`<select key={${idJson}}${attrsJsx()}>${optionsJsx}</select>`);
+      return;
     }
     if (node.tag === 'img') {
-      elements.push(
-        `      <img key={${idJson}} alt={${JSON.stringify(node.ariaLabel || '')}}${commonAttrs(node)} style={${styleExpr}} />`,
-      );
-      continue;
+      addAttr('alt', strExpr(resolvedAriaLabel || ''));
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<img key={${idJson}}${attrsJsx()} />`);
+      return;
     }
-    const tag = node.tag === 'a' && !node.href ? 'span' : node.tag;
-    const hrefAttr = node.tag === 'a' && node.href ? ` href={${JSON.stringify(node.href)}}` : '';
-    const content = text ? `{${JSON.stringify(text)}}` : '';
-    elements.push(
-      `      <${tag} key={${idJson}}${hrefAttr}${commonAttrs(node)} style={${styleExpr}}>${content}</${tag}>`,
-    );
-  }
+    if (node.tag === 'a') {
+      if (node.href) {
+        addAttr('href', strExpr(node.href));
+        addAttr('target', strExpr('_self'));
+        addAttr('rel', strExpr('noreferrer'));
+      }
+      addAttr('style', `{${styleExpr}}`);
+      const tagName = node.href ? 'a' : 'span';
+      pushElement(`<${tagName} key={${idJson}}${attrsJsx()}>${nodeContent}</${tagName}>`);
+      return;
+    }
+    if (node.tag === 'form') {
+      const onSubmitCode = opts.hasOnSubmit
+        ? `{(e) => { e.preventDefault(); const fd = new FormData(e.currentTarget); const vals: Record<string, string> = {}; fd.forEach((v, k) => { vals[k] = String(v); }); onSubmit?.(vals); }}`
+        : `{(e) => { e.preventDefault(); }}`;
+      addAttr('onSubmit', onSubmitCode);
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<form key={${idJson}}${attrsJsx()}>${nodeContent}</form>`);
+      return;
+    }
+    if (node.tag === 'output') {
+      addAttr('style', `{${styleExpr}}`);
+      pushElement(`<output key={${idJson}}${attrsJsx()}>${nodeContent}</output>`);
+      return;
+    }
+    const tagName = node.tag === 'label' ? 'label' : node.tag;
+    addAttr('style', `{${styleExpr}}`);
+    pushElement(`<${tagName} key={${idJson}}${attrsJsx()}>${nodeContent}</${tagName}>`);
+  });
 
   const jsx = `(\n    <>\n${elements.join('\n')}\n    </>\n  )`;
   const stylesJson = JSON.stringify(
     Object.fromEntries(nodes.map((n) => [n.id, n.style])),
   );
+  const hooksCode = hookBlocks
+    .map((block) => String(block).split('\n').map((line) => `  ${line}`).join('\n'))
+    .join('\n');
   return {
-    hooksCode: hooks.join('\n'),
+    hooksCode,
     jsx,
-    needsUseState: hooks.length > 0,
+    needsUseState: needsChecked || needsRadio || needsExpanded || needsInputs || Boolean(opts.extraHooks),
+    needsUseId: needsUid,
     styleMapCode: `const NODE_STYLES: Record<string, CSSProperties> = ${stylesJson} as unknown as Record<string, CSSProperties>;`,
     hasAnimated: nodes.some((n) => n.animation),
   };
 }
 
 function buildHtmlMeasuredNodesScript(nodes) {
-  const serializable = nodes.map((n) => ({
-    id: n.id,
-    tag: n.tag,
-    role: n.role,
-    text: n.text,
-    inputType: n.inputType,
-    ariaLabel: n.ariaLabel,
-    href: n.href,
-    ariaSelected: n.ariaSelected,
-    ariaPressed: n.ariaPressed,
-    ariaExpanded: n.ariaExpanded,
-    ariaChecked: n.ariaChecked,
-    kind: n.kind,
-    style: n.style,
-    svg: n.svg,
-    thumbFor: n.thumbFor,
-    thumbTravel: n.thumbTravel,
-    controlledBy: n.controlledBy,
-    hasAnimation: Boolean(n.animation),
-  }));
+  const normalizeColorForFlag = (raw) => {
+    const s = String(raw || '').trim().toLowerCase().replace(/\s+/g, '');
+    if (!s) return '';
+    let m = /^#([0-9a-f]{3})$/.exec(s);
+    if (m) {
+      const [r, g, b] = m[1].split('').map((c) => parseInt(c + c, 16));
+      return `rgb(${r},${g},${b})`;
+    }
+    m = /^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/.exec(s);
+    if (m) {
+      const n = parseInt(m[1], 16);
+      return `rgb(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255})`;
+    }
+    m = /^rgba?\(([^)]+)\)$/.exec(s);
+    if (m) {
+      const parts = m[1].split(',').slice(0, 3);
+      if (parts.length === 3) return `rgb(${parts.join(',')})`;
+    }
+    return s;
+  };
+  const transparentRe = /^(?:transparent|none|rgba\(0,0,0,0\)|rgba\(255,255,255,0\))$/;
+  const defaultAccentNorm = normalizeColorForFlag(DEFAULT_ACCENT_COLOR);
+  const defaultTextNorm = normalizeColorForFlag(DEFAULT_TEXT_COLOR);
+  const defaultMutedNorm = normalizeColorForFlag(safeMutedTextColor);
+  const serializable = nodes.map((n) => {
+    const bg = n.styles?.backgroundColor;
+    const hasVisibleBg =
+      Boolean(bg && !transparentRe.test(normalizeColorForFlag(bg).replace(/\s+/g, ''))) ||
+      Boolean(n.styles?.backgroundImage && n.styles.backgroundImage !== 'none');
+    const isInteractiveEl =
+      n.tag === 'button' ||
+      n.tag === 'a' ||
+      ['button', 'tab', 'radio', 'switch', 'checkbox'].includes(String(n.role || '').toLowerCase());
+    const isCheckboxLike = n.kind === 'checkbox-input' || (n.tag === 'input' && n.inputType === 'checkbox');
+    const accentBg =
+      isCheckboxLike ||
+      Boolean(n.styles?.accentColor) ||
+      (n.styles?.backgroundColor && normalizeColorForFlag(n.styles.backgroundColor) === defaultAccentNorm) ||
+      (isInteractiveEl && hasVisibleBg);
+    const switchLike = n.kind === 'switch' || String(n.role || '').toLowerCase() === 'switch';
+    const colorNorm = normalizeColorForFlag(n.styles?.color);
+    const textResponds =
+      Boolean(n.styles?.color) && (colorNorm === defaultTextNorm || colorNorm === defaultMutedNorm);
+    return {
+      id: n.id,
+      tag: n.tag,
+      role: n.role,
+      text: n.text,
+      inputType: n.inputType,
+      ariaLabel: n.ariaLabel,
+      href: n.href,
+      ariaSelected: n.ariaSelected,
+      ariaPressed: n.ariaPressed,
+      ariaExpanded: n.ariaExpanded,
+      ariaChecked: n.ariaChecked,
+      checked: n.checked,
+      disabled: n.disabled,
+      required: n.required,
+      min: n.min,
+      max: n.max,
+      step: n.step,
+      pattern: n.pattern,
+      inputName: n.inputName,
+      inputValue: n.inputValue,
+      options: Array.isArray(n.options) ? n.options : [],
+      radioGroup: n.radioGroup || null,
+      placeholder: n.placeholder,
+      buttonType: n.buttonType,
+      htmlFor: n.htmlFor,
+      forNodeId: n.forNodeId,
+      labelNodeId: n.labelNodeId,
+      controlledById: n.controlledById,
+      kind: n.kind,
+      style: n.style,
+      svg: n.svg,
+      thumbFor: n.thumbFor,
+      thumbTravel: n.thumbTravel,
+      controlledBy: n.controlledBy,
+      hasAnimation: Boolean(n.animation),
+      accentBg: Boolean(accentBg),
+      checkboxLike: Boolean(isCheckboxLike),
+      switchLike: Boolean(switchLike),
+      textResponds: Boolean(textResponds),
+    };
+  });
   const hasSvg = nodes.some((n) => n.svg);
   const svgHelper = hasSvg
     ? `function buildSafeSvgNode(desc) {
@@ -2157,17 +3384,85 @@ function buildHtmlMeasuredNodesScript(nodes) {
   return el;
 }`
     : '';
-  return `${svgHelper}
+  return `let __uuiInstSeq = 0;
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
+${svgHelper}
 const MEASURED_NODES = ${JSON.stringify(serializable)};
+const SWITCH_ON_STYLE = ${JSON.stringify(
+    (() => {
+      const out = {};
+      for (const key of ['backgroundColor', 'backgroundImage', 'borderColor', 'border']) {
+        if (typeof selectedCtrlStyles[key] === 'string' && selectedCtrlStyles[key]) out[key] = selectedCtrlStyles[key];
+      }
+      return out;
+    })(),
+  )};
+const SWITCH_OFF_STYLE = ${JSON.stringify(
+    (() => {
+      const out = {};
+      for (const key of ['backgroundColor', 'backgroundImage', 'borderColor', 'border']) {
+        if (typeof unselectedCtrlStyles[key] === 'string' && unselectedCtrlStyles[key]) out[key] = unselectedCtrlStyles[key];
+      }
+      return out;
+    })(),
+  )};
 function mountMeasuredNodes(root, opts = {}, extraHooks = {}) {
+  const uid = opts.uid || ('uui-${cssPrefix}-' + (++__uuiInstSeq));
   const created = new Map();
+  const createdList = [];
   const thumbs = [];
   const controlled = [];
   const radios = [];
   const checkboxes = [];
   const switches = [];
-  const expanded = [];
+  const expandedEls = [];
   const animatedEls = [];
+  const animatedDelayMap = new Map();
+  const origStyles = new WeakMap();
+  const accentAllowed = Array.isArray(extraHooks.accentNodeIds) ? new Set(extraHooks.accentNodeIds) : null;
+  const applyStyleTo = (el, styleObj) => {
+    for (const k of Object.keys(styleObj || {})) {
+      const v = styleObj[k];
+      if (v === undefined || v === null) continue;
+      if (typeof v === 'number') el.style[k] = v + 'px';
+      else el.style[k] = String(v);
+    }
+  };
+  const radioGroupOf = (node) => String(node.radioGroup || node.inputName || 'default');
+  const radioOrderFor = (node) => {
+    const groupKey = radioGroupOf(node);
+    return MEASURED_NODES.filter(
+      (n) => (n.kind === 'radio' || n.kind === 'radio-input') && radioGroupOf(n) === groupKey,
+    ).map((n) => n.id);
+  };
+  const radioOrder = MEASURED_NODES.filter((n) => n.kind === 'radio' || n.kind === 'radio-input').map((n) => n.id);
+  const selectRadioEl = (el, node, moveFocus) => {
+    const groupKey = radioGroupOf(node);
+    for (const r of radios) {
+      if (radioGroupOf(r.node) !== groupKey) continue;
+      const isSel = r.el === el;
+      r.el.setAttribute('aria-checked', String(isSel));
+      r.el.tabIndex = isSel ? 0 : -1;
+      if (r.el.tagName && r.el.tagName.toLowerCase() === 'input') r.el.checked = isSel;
+    }
+    if (moveFocus && el && typeof el.focus === 'function') el.focus();
+    if (typeof extraHooks.onRadioChange === 'function') extraHooks.onRadioChange(node.id, node.text || '');
+  };
+  const moveRadio = (el, node, delta) => {
+    const radioOrder = radioOrderFor(node);
+    if (radioOrder.length === 0) return;
+    let idx = radioOrder.indexOf(node.id);
+    if (idx < 0) idx = 0;
+    let nextIdx = idx;
+    if (delta === 'first') nextIdx = 0;
+    else if (delta === 'last') nextIdx = radioOrder.length - 1;
+    else nextIdx = (idx + delta + radioOrder.length) % radioOrder.length;
+    const nextId = radioOrder[nextIdx];
+    const nextEntry = radios.find((r) => r.node.id === nextId);
+    if (nextEntry) selectRadioEl(nextEntry.el, nextEntry.node, true);
+  };
   for (const node of MEASURED_NODES) {
     const style = { ...node.style };
     let el;
@@ -2179,98 +3474,217 @@ function mountMeasuredNodes(root, opts = {}, extraHooks = {}) {
     } else if (node.tag === 'img') {
       el = document.createElement('img');
       el.alt = node.ariaLabel || '';
-    } else if (node.tag === 'a' && node.href) {
-      el = document.createElement('a');
-      el.setAttribute('href', node.href);
+    } else if (node.tag === 'a') {
+      if (node.href) el = document.createElement('a'); else el = document.createElement('span');
+      if (node.href) el.setAttribute('href', node.href);
+    } else if (node.tag === 'textarea') {
+      el = document.createElement('textarea');
+    } else if (node.tag === 'select') {
+      el = document.createElement('select');
+    } else if (node.tag === 'output') {
+      el = document.createElement('output');
     } else if (node.tag && node.tag !== 'html' && node.tag !== 'body') {
       try { el = document.createElement(node.tag); } catch { el = document.createElement('div'); }
     } else {
       el = document.createElement('div');
     }
-    Object.assign(el.style, style);
+    applyStyleTo(el, style);
     if (node.kind === 'checkbox' || node.kind === 'radio' || node.kind === 'switch' || node.kind === 'expanded' || node.kind === 'button') {
       if (el.tagName.toLowerCase() !== 'button') {
-        try { el = document.createElement('button'); el.type = 'button'; Object.assign(el.style, style); } catch {}
+        const replacement = document.createElement('button');
+        replacement.type = 'button';
+        if (el.id) replacement.id = el.id;
+        applyStyleTo(replacement, style);
+        el = replacement;
       } else {
         el.type = 'button';
       }
     }
+    if (node.id && (node.tag === 'label' || node.tag === 'input' || node.tag === 'textarea' || node.tag === 'select' || node.tag === 'output' || node.tag === 'button' || node.tag === 'form' || node.kind === 'expanded' || node.kind === 'radio' || node.kind === 'checkbox' || node.kind === 'switch' || node.kind === 'checkbox-input' || node.kind === 'radio-input' || node.controlledBy || node.controlledById)) {
+      el.id = uid + '-' + node.id;
+    }
+    if (node.tag === 'label' && node.forNodeId) el.htmlFor = uid + '-' + node.forNodeId;
     if (node.role) el.setAttribute('role', node.role);
     if (node.ariaLabel) el.setAttribute('aria-label', node.ariaLabel);
     if (node.ariaSelected !== null && node.ariaSelected !== undefined) el.setAttribute('aria-selected', String(node.ariaSelected));
     if (node.ariaPressed !== null && node.ariaPressed !== undefined) el.setAttribute('aria-pressed', String(node.ariaPressed));
     if (node.ariaExpanded !== null && node.ariaExpanded !== undefined) el.setAttribute('aria-expanded', String(node.ariaExpanded));
     if (node.ariaChecked !== null && node.ariaChecked !== undefined) el.setAttribute('aria-checked', String(node.ariaChecked));
+    if (node.tag === 'input' || node.tag === 'textarea') {
+      if (node.placeholder) el.setAttribute('placeholder', node.placeholder);
+      if (node.inputName) el.setAttribute('name', node.inputName);
+      if (node.required) el.required = true;
+      if (node.disabled) el.disabled = true;
+      if (node.min !== null && node.min !== undefined && node.min !== '') el.setAttribute('min', node.min);
+      if (node.max !== null && node.max !== undefined && node.max !== '') el.setAttribute('max', node.max);
+      if (node.step !== null && node.step !== undefined && node.step !== '') el.setAttribute('step', node.step);
+      if (node.pattern) el.setAttribute('pattern', node.pattern);
+      if (node.tag === 'textarea') {
+        el.value = node.inputValue !== null && node.inputValue !== undefined ? String(node.inputValue) : '';
+      } else if (node.inputType === 'checkbox' || node.inputType === 'radio') {
+        el.checked = node.checked === true || node.ariaChecked === true;
+      } else if (!['submit', 'button', 'reset'].includes(node.inputType || '')) {
+        el.value = node.inputValue !== null && node.inputValue !== undefined ? String(node.inputValue) : (node.inputType === 'range' ? '50' : '');
+      }
+    }
+    if (node.tag === 'button') {
+      el.type = node.buttonType || 'button';
+      if (node.disabled) el.disabled = true;
+    }
+    if (node.tag === 'select') {
+      for (const opt of Array.isArray(node.options) ? node.options : []) {
+        const optionEl = document.createElement('option');
+        optionEl.value = String(opt.value ?? '');
+        optionEl.textContent = String(opt.text ?? '');
+        if (opt.disabled) optionEl.disabled = true;
+        if (opt.selected) optionEl.selected = true;
+        el.appendChild(optionEl);
+      }
+      if (node.inputName) el.setAttribute('name', node.inputName);
+      if (node.disabled) el.disabled = true;
+      if (node.required) el.required = true;
+      if (node.inputValue !== null && node.inputValue !== undefined) el.value = String(node.inputValue);
+    }
     if (
-      (node.kind === 'switch' || node.kind === 'checkbox') &&
+      (node.kind === 'switch' || node.kind === 'checkbox' || node.kind === 'checkbox-input') &&
       extraHooks.initialChecked &&
       extraHooks.initialChecked[node.id] !== undefined
     ) {
       el.setAttribute('aria-checked', String(Boolean(extraHooks.initialChecked[node.id])));
+      if (el.tagName.toLowerCase() === 'input') el.checked = Boolean(extraHooks.initialChecked[node.id]);
     }
     if (node.svg) {
       const svgEl = buildSafeSvgNode(node.svg);
       if (svgEl) el.appendChild(svgEl);
-    } else if (node.tag === 'input' && (node.kind === 'checkbox-input' || node.kind === 'radio-input')) {
-      if (node.kind === 'checkbox-input') {
-        el.checked = node.ariaChecked === true;
-        el.addEventListener('change', () => {});
-        checkboxes.push({ el, node });
-      } else {
-        el.name = '${cssPrefix}-radio-group';
-        el.checked = node.ariaChecked === true;
-        radios.push({ el, node });
-        el.addEventListener('change', () => {
-          for (const r of radios) r.el.checked = r.el === el;
-        });
-      }
-    } else if (node.text) {
-      el.textContent = node.text;
-    }
-    if (node.kind === 'switch' || node.kind === 'checkbox') {
+    } else if (node.kind === 'checkbox-input') {
+      checkboxes.push({ el, node });
+      el.checked = extraHooks.initialChecked && extraHooks.initialChecked[node.id] !== undefined
+        ? Boolean(extraHooks.initialChecked[node.id])
+        : (node.checked === true || node.ariaChecked === true);
+      const onChange = () => {
+        el.setAttribute('aria-checked', String(Boolean(el.checked)));
+        applyTheme();
+        if (typeof extraHooks.onCheckedChange === 'function') extraHooks.onCheckedChange(node.id, Boolean(el.checked));
+      };
+      el.addEventListener('change', onChange);
+      el.addEventListener('click', (e) => e.stopPropagation());
+    } else if (node.kind === 'radio-input') {
+      el.name = uid + '-radio-' + radioGroupOf(node).replace(/[^a-zA-Z0-9_-]/g, '-');
+      radios.push({ el, node });
+      if (node.disabled) el.disabled = true;
+      el.checked = node.checked === true || node.ariaChecked === true;
+      el.tabIndex = el.checked ? 0 : -1;
+      el.addEventListener('change', () => selectRadioEl(el, node, false));
+      el.addEventListener('click', (e) => e.stopPropagation());
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); moveRadio(el, node, 1); }
+        else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); moveRadio(el, node, -1); }
+        else if (e.key === 'Home') { e.preventDefault(); moveRadio(el, node, 'first'); }
+        else if (e.key === 'End') { e.preventDefault(); moveRadio(el, node, 'last'); }
+        else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); selectRadioEl(el, node, false); }
+      });
+    } else if (node.kind === 'radio') {
+      radios.push({ el, node });
+      el.setAttribute('aria-checked', String(node.checked === true || node.ariaChecked === true));
+      el.tabIndex = node.checked === true || node.ariaChecked === true ? 0 : -1;
+      el.addEventListener('click', () => selectRadioEl(el, node, false));
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); moveRadio(el, node, 1); }
+        else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); moveRadio(el, node, -1); }
+        else if (e.key === 'Home') { e.preventDefault(); moveRadio(el, node, 'first'); }
+        else if (e.key === 'End') { e.preventDefault(); moveRadio(el, node, 'last'); }
+        else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); selectRadioEl(el, node, false); }
+      });
+    } else if (node.kind === 'switch' || node.kind === 'checkbox') {
       switches.push({ el, node });
       el.addEventListener('click', () => {
+        if (el.disabled) return;
         const next = el.getAttribute('aria-checked') !== 'true';
         el.setAttribute('aria-checked', String(next));
         for (const t of thumbs) {
           if (t.node.thumbFor === node.id) {
-            const sw = created.get(node.id);
-            const initChecked = node.ariaChecked === true;
+            const initChecked = node.checked === true || node.ariaChecked === true;
             t.el.style.transform =
               next === initChecked ? '' : 'translateX(' + (initChecked ? -t.node.thumbTravel : t.node.thumbTravel) + 'px)';
           }
         }
+        applyTheme();
         if (typeof extraHooks.onCheckedChange === 'function') extraHooks.onCheckedChange(node.id, next);
       });
-    } else if (node.kind === 'radio') {
-      radios.push({ el, node });
-      el.addEventListener('click', () => {
-        for (const r of radios) {
-          r.el.setAttribute('aria-checked', String(r.el === el));
-          if (r.el.tagName.toLowerCase() === 'input') r.el.checked = r.el === el;
-        }
-      });
     } else if (node.kind === 'expanded') {
-      expanded.push({ el, node });
+      expandedEls.push({ el, node });
+      const target = MEASURED_NODES.find((n) => n.controlledBy === node.id);
+      if (target) {
+        el.setAttribute('aria-controls', uid + '-' + target.id);
+        if (target.role === 'menu' || target.role === 'listbox') el.setAttribute('aria-haspopup', target.role);
+      }
       el.addEventListener('click', () => {
+        if (el.disabled) return;
         const next = el.getAttribute('aria-expanded') !== 'true';
         el.setAttribute('aria-expanded', String(next));
         for (const c of controlled) {
           if (c.node.controlledBy === node.id) {
-            c.el.style.display = next ? (c.node.style.display || '') : 'none';
+            c.el.style.display = next ? (c.node.style.display && c.node.style.display !== 'none' ? c.node.style.display : '') : 'none';
           }
         }
       });
-    } else if (node.kind === 'button' || node.tag === 'button') {
-      el.addEventListener('click', () => {
-        if (typeof opts.onClick === 'function') opts.onClick();
-      });
+    } else {
+      if (node.tag === 'form') {
+        el.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const vals = {};
+          try {
+            new FormData(el).forEach((v, k) => { vals[k] = String(v); });
+          } catch {}
+          if (typeof opts.onSubmit === 'function') opts.onSubmit(vals);
+          if (typeof extraHooks.onSubmit === 'function') extraHooks.onSubmit(vals);
+        });
+      } else if (node.tag === 'button') {
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (el.disabled || opts.disabled) return;
+          if (typeof opts.onClick === 'function') opts.onClick(node.id, node.text || '');
+        });
+      } else if (node.tag === 'input' || node.tag === 'textarea' || node.tag === 'select') {
+        const onVal = () => {
+          if (typeof extraHooks.onInput === 'function') extraHooks.onInput(node.id, el.value);
+        };
+        el.addEventListener('input', onVal);
+        el.addEventListener('change', onVal);
+        el.addEventListener('click', (e) => e.stopPropagation());
+      }
     }
+    if (node.text && !node.svg && node.tag !== 'select' && node.kind !== 'checkbox-input' && node.kind !== 'radio-input') {
+      el.textContent = node.text;
+    }
+    if (node.kind === 'checkbox-input' || node.kind === 'radio-input' || node.kind === 'switch' || node.kind === 'checkbox' || node.kind === 'radio') {
+      el.addEventListener('click', (e) => e.stopPropagation());
+    }
+    if (node.tag === 'input' || node.tag === 'textarea' || node.tag === 'select') {
+      el.addEventListener('click', (e) => e.stopPropagation());
+    }
+    if (node.tag === 'a' && node.href) {
+      el.addEventListener('click', (e) => e.stopPropagation());
+    }
+    origStyles.set(el, {
+      backgroundColor: el.style.backgroundColor,
+      backgroundImage: el.style.backgroundImage,
+      border: el.style.border,
+      borderColor: el.style.borderColor,
+      color: el.style.color,
+      accentColor: el.style.accentColor,
+      display: el.style.display,
+    });
     if (node.thumbFor) thumbs.push({ el, node });
     if (node.controlledBy) controlled.push({ el, node });
-    if (node.hasAnimation) animatedEls.push(el);
+    if (node.hasAnimation) {
+      animatedEls.push(el);
+      animatedDelayMap.set(el, node.style.animationDelay || '');
+    }
+    if (typeof extraHooks.onElement === 'function') extraHooks.onElement(node, el, created);
     root.appendChild(el);
     created.set(node.id, el);
+    createdList.push({ el, node });
   }
   for (const t of thumbs) {
     const sw = MEASURED_NODES.find((n) => n.id === t.node.thumbFor);
@@ -2279,12 +3693,75 @@ function mountMeasuredNodes(root, opts = {}, extraHooks = {}) {
       if (swEl) swEl.setAttribute('aria-checked', String(swEl.getAttribute('aria-checked') ?? sw.ariaChecked));
     }
   }
+  function applyTheme() {
+    for (const { el, node } of createdList) {
+      const orig = origStyles.get(el);
+      if (!orig) continue;
+      if (node.switchLike) {
+        const isChecked = el.getAttribute('aria-checked') === 'true';
+        const custom = Boolean(opts.accentColor) && opts.accentColor !== DEFAULT_ACCENT_COLOR;
+        if (custom && isChecked) {
+          el.style.backgroundColor = opts.accentColor;
+          el.style.backgroundImage = 'none';
+          el.style.borderColor = opts.accentColor;
+        } else {
+          const stateStyle = isChecked ? SWITCH_ON_STYLE : SWITCH_OFF_STYLE;
+          el.style.backgroundColor = stateStyle.backgroundColor || orig.backgroundColor;
+          el.style.backgroundImage = stateStyle.backgroundImage || orig.backgroundImage;
+          el.style.border = stateStyle.border || orig.border;
+          el.style.borderColor = stateStyle.borderColor || orig.borderColor;
+        }
+      } else if (node.accentBg && (!accentAllowed || accentAllowed.has(node.id))) {
+        const custom = Boolean(opts.accentColor) && opts.accentColor !== DEFAULT_ACCENT_COLOR;
+        if (custom) {
+          if (node.checkboxLike) {
+            el.style.accentColor = opts.accentColor;
+          } else {
+            el.style.backgroundColor = opts.accentColor;
+            el.style.backgroundImage = 'none';
+            el.style.borderColor = opts.accentColor;
+          }
+        } else {
+          if (node.checkboxLike) el.style.accentColor = orig.accentColor;
+          else {
+            el.style.backgroundColor = orig.backgroundColor;
+            el.style.backgroundImage = orig.backgroundImage;
+            el.style.borderColor = orig.borderColor;
+          }
+        }
+      }
+      if (node.textResponds) {
+        const customText = Boolean(opts.textColor) && opts.textColor !== DEFAULT_TEXT_COLOR;
+        el.style.color = customText ? opts.textColor : orig.color;
+      }
+    }
+    for (const t of thumbs) {
+      const sw = MEASURED_NODES.find((n) => n.id === t.node.thumbFor);
+      if (!sw) continue;
+      const swEl = created.get(sw.id);
+      if (!swEl) continue;
+      const next = swEl.getAttribute('aria-checked') === 'true';
+      const initChecked = sw.checked === true || sw.ariaChecked === true;
+      t.el.style.transform =
+        next === initChecked ? '' : 'translateX(' + (initChecked ? -t.node.thumbTravel : t.node.thumbTravel) + 'px)';
+    }
+    for (const c of controlled) {
+      const trigNode = MEASURED_NODES.find((n) => n.id === c.node.controlledBy);
+      const trigEl = trigNode ? created.get(trigNode.id) : null;
+      if (!trigEl) continue;
+      const expanded = trigEl.getAttribute('aria-expanded') === 'true';
+      c.el.style.display = expanded ? (c.node.style.display && c.node.style.display !== 'none' ? c.node.style.display : '') : 'none';
+    }
+  }
+  applyTheme();
   return {
     animatedEls,
+    elements: created,
+    applyTheme,
     applyTime(t) {
       const hasT = t !== undefined && t !== null && Number.isFinite(Number(t));
       for (const el of animatedEls) {
-        el.style.animationDelay = hasT ? '-' + Number(t) + 's' : '';
+        el.style.animationDelay = hasT ? '-' + Number(t) + 's' : (animatedDelayMap.get(el) || '');
         el.style.animationPlayState = hasT ? 'paused' : '';
       }
     },
@@ -2297,21 +3774,33 @@ function mountMeasuredNodes(root, opts = {}, extraHooks = {}) {
 }`;
 }
 
+
 function buildReactInteractiveDom(withFramer) {
   const cssImport = withFramer ? '' : `import './${componentName}.css';\n`;
   const framerImport = withFramer ? `import { addPropertyControls, ControlType } from 'framer';\n` : '';
   const framerFooter = withFramer ? buildFramerControlsBlock() : '';
 
-  if (domKind === 'tabs') {
-    const defaultItems = extractDefaultTabItems();
-    const defaultIdx = Math.max(0, Math.min(defaultItems.length - 1, Number(primaryControl?.activeIndex) || 0));
-    const selectedTabNode =
-      measuredTabNodes.find((n) => n.ariaSelected === true || n.ariaPressed === true) ||
-      measuredTabNodes[defaultIdx] ||
-      measuredTabNodes[0] ||
-      null;
-    const unselectedTabNode = measuredTabNodes.find((n) => n !== selectedTabNode) || selectedTabNode;
-    const tabGeometry = measuredTabNodes.map((n) => ({
+  if (domKind === 'tabs' || domKind === 'segmented') {
+    const isSegmented = domKind === 'segmented';
+    const segmentedNodeTexts = measuredSegmentedNodes.map((n) => n.text).filter(Boolean);
+    const defaultItems =
+      isSegmented && segmentedNodeTexts.length >= 2 ? segmentedNodeTexts : extractDefaultTabItems();
+    const tabNodeSource = isSegmented ? measuredSegmentedNodes : measuredTabNodes;
+    const selectedNodeIdx = tabNodeSource.findIndex((n) => n.ariaSelected === true || n.ariaPressed === true);
+    const defaultIdx = Math.max(
+      0,
+      Math.min(
+        defaultItems.length - 1,
+        Number.isInteger(primaryControl?.activeIndex) && Number(primaryControl.activeIndex) >= 0
+          ? Number(primaryControl.activeIndex)
+          : selectedNodeIdx >= 0
+            ? selectedNodeIdx
+            : 0,
+      ),
+    );
+    const selectedTabNode = tabNodeSource[selectedNodeIdx >= 0 ? selectedNodeIdx : defaultIdx] || tabNodeSource[0] || null;
+    const unselectedTabNode = tabNodeSource.find((n) => n !== selectedTabNode) || selectedTabNode;
+    const tabGeometry = tabNodeSource.map((n) => ({
       width: n.rect.w,
       height: n.rect.h,
       flex: '0 0 auto',
@@ -2344,21 +3833,34 @@ function buildReactInteractiveDom(withFramer) {
             color: node.styles.color || undefined,
           }
         : {};
-    const measuredTabCss = hasMeasuredTabs
+    const hasMeasured = tabNodeSource.length >= 2;
+    const measuredTabCss = hasMeasured
       ? `const TAB_GEOMETRY: CSSProperties[] = ${JSON.stringify(tabGeometry)} as unknown as CSSProperties[];
 const TAB_SELECTED_STYLE: CSSProperties = ${JSON.stringify(tabVisual(selectedTabNode))} as unknown as CSSProperties;
 const TAB_UNSELECTED_STYLE: CSSProperties = ${JSON.stringify(tabVisual(unselectedTabNode))} as unknown as CSSProperties;
 `
       : '';
-    const tabStyleDecl = hasMeasuredTabs
+    const tabStyleDecl = hasMeasured
       ? `        const isSelected = idx === currentIndex;
         const tabStyle: CSSProperties = {
           ...(TAB_GEOMETRY[Math.min(idx, TAB_GEOMETRY.length - 1)] || {}),
           ...(isSelected ? TAB_SELECTED_STYLE : TAB_UNSELECTED_STYLE),
+          ...(accentColor !== DEFAULT_ACCENT_COLOR && isSelected
+            ? { backgroundColor: accentColor, backgroundImage: 'none', borderColor: accentColor, borderBottomColor: accentColor }
+            : {}),
+          ...(textColor !== DEFAULT_TEXT_COLOR ? { color: textColor } : {}),
         };`
-      : `        const isSelected = idx === currentIndex;`;
-    const tabStyleAttr = hasMeasuredTabs ? '            style={tabStyle}\n' : '';
-    return `import { type CSSProperties, type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
+      : `        const isSelected = idx === currentIndex;
+        const tabStyle: CSSProperties = {
+          ...(accentColor !== DEFAULT_ACCENT_COLOR && isSelected
+            ? { backgroundColor: accentColor, borderColor: accentColor }
+            : {}),
+          ...(textColor !== DEFAULT_TEXT_COLOR ? { color: textColor } : {}),
+        };`;
+    const tabStyleAttr = '            style={tabStyle}\n';
+    const rootRole = isSegmented ? 'group' : 'tablist';
+    const rootAriaLabel = structure.ariaLabel || componentName;
+    return `${hasMeasured ? '' : ''}import { type CSSProperties, type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 ${framerImport}${cssImport}
 export interface ${componentName}Props {
   items?: string[];
@@ -2376,27 +3878,32 @@ export interface ${componentName}Props {
 }
 
 const DEFAULT_ITEMS: string[] = ${JSON.stringify(defaultItems)};
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
 ${measuredTabCss}
 export function ${componentName}({
   items = DEFAULT_ITEMS,
   activeIndex,
   defaultActiveIndex = ${defaultIdx},
   onChange,
-  accentColor = ${JSON.stringify(safeAccentColor)},
-  surfaceColor = ${JSON.stringify(safeSurfaceBg)},
-  textColor = ${JSON.stringify(safeTextColor)},
+  accentColor = DEFAULT_ACCENT_COLOR,
+  surfaceColor = DEFAULT_SURFACE_COLOR,
+  textColor = DEFAULT_TEXT_COLOR,
   disabled = false,
   className = '',
   style,
 }: ${componentName}Props) {
   const safeItems = items.length > 0 ? items : DEFAULT_ITEMS;
   const [internalIndex, setInternalIndex] = useState<number>(
-    Math.max(0, Math.min(safeItems.length - 1, defaultActiveIndex)),
+    Math.max(0, Math.min(safeItems.length - 1, activeIndex !== undefined ? activeIndex : defaultActiveIndex)),
   );
-  const currentIndex =
-    activeIndex !== undefined
-      ? Math.max(0, Math.min(safeItems.length - 1, activeIndex))
-      : Math.max(0, Math.min(safeItems.length - 1, internalIndex));
+  useEffect(() => {
+    if (activeIndex !== undefined) {
+      setInternalIndex(Math.max(0, Math.min(safeItems.length - 1, activeIndex)));
+    }
+  }, [activeIndex, safeItems.length]);
+  const currentIndex = Math.max(0, Math.min(safeItems.length - 1, internalIndex));
 
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [indicator, setIndicator] = useState<{ left: number; width: number }>({ left: 4, width: 0 });
@@ -2420,17 +3927,17 @@ export function ${componentName}({
   const selectIndex = (nextIdx: number, moveFocus = false) => {
     if (disabled || safeItems.length === 0) return;
     const clamped = ((nextIdx % safeItems.length) + safeItems.length) % safeItems.length;
-    if (activeIndex === undefined) setInternalIndex(clamped);
+    setInternalIndex(clamped);
     onChange?.(clamped, safeItems[clamped]);
     if (moveFocus) tabRefs.current[clamped]?.focus();
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (disabled) return;
-    if (e.key === 'ArrowRight') {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
       e.preventDefault();
       selectIndex(idx + 1, true);
-    } else if (e.key === 'ArrowLeft') {
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
       e.preventDefault();
       selectIndex(idx - 1, true);
     } else if (e.key === 'Home') {
@@ -2439,6 +3946,9 @@ export function ${componentName}({
     } else if (e.key === 'End') {
       e.preventDefault();
       selectIndex(safeItems.length - 1, true);
+    } else if (${isSegmented ? 'true' : 'false'} && (e.key === ' ' || e.key === 'Enter')) {
+      e.preventDefault();
+      selectIndex(idx, false);
     }
   };
 
@@ -2447,14 +3957,18 @@ export function ${componentName}({
     '--${cssPrefix}-surface': surfaceColor,
     '--${cssPrefix}-text': textColor,
   } as CSSProperties;
+  const themeStyle: CSSProperties = {
+    ...(surfaceColor !== DEFAULT_SURFACE_COLOR ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}),
+    ...(textColor !== DEFAULT_TEXT_COLOR ? { color: textColor } : {}),
+  };
 
   return (
     <div
       data-uui-target=""
-      role="tablist"
-      aria-label={${JSON.stringify(structure.ariaLabel || componentName)}}
+      role="${rootRole}"
+      aria-label={${JSON.stringify(rootAriaLabel)}}
       className={\`${cssPrefix} \${className}\`.trim()}
-      style={{ ...cssVars, ...style }}
+      style={{ ...cssVars, ...themeStyle, ...style }}
     >
       {indicator.width > 0 && (
         <span
@@ -2463,6 +3977,7 @@ export function ${componentName}({
           style={{
             width: indicator.width,
             transform: \`translateX(\${indicator.left}px)\`,
+            ...(accentColor !== DEFAULT_ACCENT_COLOR ? { background: accentColor } : {}),
           }}
         />
       )}
@@ -2475,9 +3990,7 @@ ${tabStyleDecl}
               tabRefs.current[idx] = el;
             }}
             type="button"
-            role="tab"
-            aria-selected={isSelected}
-            tabIndex={isSelected ? 0 : -1}
+            ${isSegmented ? 'aria-pressed={isSelected}\n            ' : 'role="tab"\n            aria-selected={isSelected}\n            '}tabIndex={isSelected ? 0 : -1}
             disabled={disabled}
             className="${cssPrefix}__tab"
 ${tabStyleAttr}            onClick={() => selectIndex(idx, false)}
@@ -2495,12 +4008,692 @@ export default ${componentName};
 ${framerFooter}`;
   }
 
+  if (domKind === 'checkbox-group') {
+    const cg = extractCheckboxGroupData();
+    const rootTag = String(structure.rootTag || 'div').toLowerCase() === 'fieldset' ? 'fieldset' : 'div';
+    const labelStyles = cg.items.map((it) => it.labelStyle || {});
+    const inputStyles = cg.items.map((it) => it.inputStyle || {});
+    const itemIds = cg.items.map((it) => it.itemId);
+    const labelIds = cg.items.map((it) => it.labelId);
+    const disabledItems = cg.items.map((it) => it.disabled);
+    return `import { type CSSProperties, useEffect, useId, useState } from 'react';
+${framerImport}${cssImport}
+export interface ${componentName}Props {
+  items?: string[];
+  checked?: boolean[];
+  defaultChecked?: boolean[];
+  onChange?: (checked: boolean[]) => void;
+  accentColor?: string;
+  surfaceColor?: string;
+  textColor?: string;
+  disabled?: boolean;
+  className?: string;
+  style?: CSSProperties;
+  time?: number;
+  paused?: boolean;
+}
+
+const DEFAULT_ITEMS: string[] = ${JSON.stringify(cg.items.map((it) => it.label))};
+const DEFAULT_CHECKED: boolean[] = ${JSON.stringify(cg.items.map((it) => it.checked))};
+const ITEM_DISABLED: boolean[] = ${JSON.stringify(disabledItems)};
+const ITEM_IDS: string[] = ${JSON.stringify(itemIds)};
+const LABEL_IDS: string[] = ${JSON.stringify(labelIds)};
+const LABEL_STYLES: CSSProperties[] = ${JSON.stringify(labelStyles)} as unknown as CSSProperties[];
+const INPUT_STYLES: CSSProperties[] = ${JSON.stringify(inputStyles)} as unknown as CSSProperties[];
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
+
+export function ${componentName}({
+  items = DEFAULT_ITEMS,
+  checked,
+  defaultChecked,
+  onChange,
+  accentColor = DEFAULT_ACCENT_COLOR,
+  surfaceColor = DEFAULT_SURFACE_COLOR,
+  textColor = DEFAULT_TEXT_COLOR,
+  disabled = false,
+  className = '',
+  style,
+}: ${componentName}Props) {
+  const rawUid = useId();
+  const uid = 'uui-' + String(rawUid).replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeItems = items.length > 0 ? items : DEFAULT_ITEMS;
+  const initialChecked = (): boolean[] => {
+    if (Array.isArray(defaultChecked) && defaultChecked.length > 0) return defaultChecked.slice();
+    if (Array.isArray(checked) && checked.length > 0) return checked.slice();
+    return DEFAULT_CHECKED.slice();
+  };
+  const [internalChecked, setInternalChecked] = useState<boolean[]>(initialChecked);
+  useEffect(() => {
+    if (Array.isArray(checked)) setInternalChecked(checked.slice());
+  }, [checked]);
+
+  const toggle = (idx: number) => {
+    if (disabled || ITEM_DISABLED[idx]) return;
+    const next = safeItems.map((_, i) => Boolean(internalChecked[i]));
+    next[idx] = !next[idx];
+    setInternalChecked(next);
+    onChange?.(next);
+  };
+
+  const accentCustom = accentColor !== DEFAULT_ACCENT_COLOR;
+  const cssVars = {
+    '--${cssPrefix}-accent': accentColor,
+    '--${cssPrefix}-surface': surfaceColor,
+    '--${cssPrefix}-text': textColor,
+  } as CSSProperties;
+  const themeStyle: CSSProperties = {
+    ...(surfaceColor !== DEFAULT_SURFACE_COLOR ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}),
+    ...(textColor !== DEFAULT_TEXT_COLOR ? { color: textColor } : {}),
+  };
+
+  return (
+    <${rootTag}
+      data-uui-target=""
+      className={\`${cssPrefix} \${className}\`.trim()}
+      style={{ ...cssVars, ...themeStyle, ...style }}
+    >
+      {safeItems.map((label, idx) => {
+        const inputId = \`\${uid}-\${ITEM_IDS[idx] || 'checkbox-' + idx}\`;
+        const labelId = \`\${uid}-\${LABEL_IDS[idx] || 'checkbox-label-' + idx}\`;
+        const isChecked = Boolean(internalChecked[idx]);
+        const isDisabled = disabled || Boolean(ITEM_DISABLED[idx]);
+        return (
+          <label
+            key={idx}
+            id={labelId}
+            htmlFor={inputId}
+            className="${cssPrefix}__check-label"
+            style={{
+              ...(LABEL_STYLES[Math.min(idx, LABEL_STYLES.length - 1)] || {}),
+              ...(textColor !== DEFAULT_TEXT_COLOR ? { color: textColor } : {}),
+            }}
+          >
+            <input
+              id={inputId}
+              type="checkbox"
+              className="${cssPrefix}__checkbox"
+              checked={isChecked}
+              disabled={isDisabled}
+              onChange={() => toggle(idx)}
+              style={{
+                ...(INPUT_STYLES[Math.min(idx, INPUT_STYLES.length - 1)] || {}),
+                ...(accentCustom ? { accentColor } : {}),
+              }}
+            />
+            <span>{label}</span>
+          </label>
+        );
+      })}
+    </${rootTag}>
+  );
+}
+
+export default ${componentName};
+${framerFooter}`;
+  }
+
+  if (domKind === 'radiogroup') {
+    const rg = extractRadioGroupData();
+    const optionStyles = rg.items.map((it) => it.style || {});
+    const optionWidths = rg.items.map((it) => it.width);
+    const optionHeights = rg.items.map((it) => it.height);
+    const disabledItems = rg.items.map((it) => it.disabled);
+    const selectedIdx = rg.initial;
+    const selectedSource = optionStyles[selectedIdx] || optionStyles[0] || {};
+    const unselectedSource = optionStyles.find((_, idx) => idx !== selectedIdx) || selectedSource;
+    return `import { type CSSProperties, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
+${framerImport}${cssImport}
+export interface ${componentName}Props {
+  items?: string[];
+  value?: number;
+  defaultValue?: number;
+  onChange?: (value: number, label: string) => void;
+  accentColor?: string;
+  surfaceColor?: string;
+  textColor?: string;
+  disabled?: boolean;
+  className?: string;
+  style?: CSSProperties;
+  time?: number;
+  paused?: boolean;
+}
+
+const DEFAULT_ITEMS: string[] = ${JSON.stringify(rg.items.map((it) => it.label))};
+const ITEM_DISABLED: boolean[] = ${JSON.stringify(disabledItems)};
+const OPTION_STYLES: CSSProperties[] = ${JSON.stringify(optionStyles)} as unknown as CSSProperties[];
+const OPTION_WIDTHS: Array<number | null> = ${JSON.stringify(optionWidths)};
+const OPTION_HEIGHTS: Array<number | null> = ${JSON.stringify(optionHeights)};
+const SELECTED_STYLE: CSSProperties = ${JSON.stringify(selectedSource)} as unknown as CSSProperties;
+const UNSELECTED_STYLE: CSSProperties = ${JSON.stringify(unselectedSource)} as unknown as CSSProperties;
+const DEFAULT_VALUE = ${selectedIdx};
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
+
+export function ${componentName}({
+  items = DEFAULT_ITEMS,
+  value,
+  defaultValue = DEFAULT_VALUE,
+  onChange,
+  accentColor = DEFAULT_ACCENT_COLOR,
+  surfaceColor = DEFAULT_SURFACE_COLOR,
+  textColor = DEFAULT_TEXT_COLOR,
+  disabled = false,
+  className = '',
+  style,
+}: ${componentName}Props) {
+  const rawUid = useId();
+  const uid = 'uui-' + String(rawUid).replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeItems = items.length > 0 ? items : DEFAULT_ITEMS;
+  const [internalValue, setInternalValue] = useState<number>(
+    Number.isFinite(Number(value !== undefined ? value : defaultValue)) ? Number(value !== undefined ? value : defaultValue) : 0,
+  );
+  useEffect(() => {
+    if (value !== undefined && Number.isFinite(Number(value))) setInternalValue(Number(value));
+  }, [value]);
+  const current = Math.max(0, Math.min(safeItems.length - 1, internalValue));
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const select = (idx: number, moveFocus = false) => {
+    if (disabled || ITEM_DISABLED[idx]) return;
+    const clamped = ((idx % safeItems.length) + safeItems.length) % safeItems.length;
+    setInternalValue(clamped);
+    onChange?.(clamped, safeItems[clamped]);
+    if (moveFocus) optionRefs.current[clamped]?.focus();
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (disabled) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      select(idx + 1, true);
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      select(idx - 1, true);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      select(0, true);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      select(safeItems.length - 1, true);
+    } else if (e.key === ' ' || e.key === 'Enter') {
+      e.preventDefault();
+      select(idx, false);
+    }
+  };
+
+  const accentCustom = accentColor !== DEFAULT_ACCENT_COLOR;
+  const cssVars = {
+    '--${cssPrefix}-accent': accentColor,
+    '--${cssPrefix}-surface': surfaceColor,
+    '--${cssPrefix}-text': textColor,
+  } as CSSProperties;
+  const themeStyle: CSSProperties = {
+    ...(surfaceColor !== DEFAULT_SURFACE_COLOR ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}),
+    ...(textColor !== DEFAULT_TEXT_COLOR ? { color: textColor } : {}),
+  };
+  const selectedAccentStyle: CSSProperties = accentCustom
+    ? { backgroundColor: accentColor, backgroundImage: 'none', borderColor: accentColor, color: '#ffffff' }
+    : {};
+
+  return (
+    <div
+      data-uui-target=""
+      role="radiogroup"
+      aria-label={${JSON.stringify(structure.ariaLabel || componentName)}}
+      className={\`${cssPrefix} \${className}\`.trim()}
+      style={{ ...cssVars, ...themeStyle, ...style }}
+    >
+      {safeItems.map((label, idx) => {
+        const isSelected = idx === current;
+        const isDisabled = disabled || Boolean(ITEM_DISABLED[idx]);
+        const width = OPTION_WIDTHS[Math.min(idx, OPTION_WIDTHS.length - 1)];
+        const height = OPTION_HEIGHTS[Math.min(idx, OPTION_HEIGHTS.length - 1)];
+        const optionStyle: CSSProperties = {
+          ...(OPTION_STYLES[Math.min(idx, OPTION_STYLES.length - 1)] || {}),
+          ...(isSelected ? SELECTED_STYLE : UNSELECTED_STYLE),
+          ...(width ? { width: '100%', maxWidth: width } : {}),
+          ...(height ? { minHeight: height } : {}),
+          ...(isSelected && accentCustom ? selectedAccentStyle : {}),
+          ...(textColor !== DEFAULT_TEXT_COLOR ? { color: isSelected && accentCustom ? '#ffffff' : textColor } : {}),
+        };
+        return (
+          <button
+            key={idx}
+            id={\`\${uid}-option-\${idx}\`}
+            ref={(el) => {
+              optionRefs.current[idx] = el;
+            }}
+            type="button"
+            role="radio"
+            aria-checked={isSelected}
+            tabIndex={isSelected ? 0 : -1}
+            disabled={isDisabled}
+            className="${cssPrefix}__radio"
+            style={optionStyle}
+            onClick={() => select(idx, false)}
+            onKeyDown={(e) => onKeyDown(e, idx)}
+          >
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export default ${componentName};
+${framerFooter}`;
+  }
+
+  if (domKind === 'stepper') {
+    const st = extractStepperData();
+    const outputId = st.outputNode?.id || null;
+    const decId = st.decrementNode?.id || null;
+    const incId = st.incrementNode?.id || null;
+    const extraHooks = `const [current, setCurrent] = useState<number>(value !== undefined ? Number(value) : Number(defaultValue));
+  useEffect(() => {
+    if (value !== undefined && Number.isFinite(Number(value))) setCurrent(Number(value));
+  }, [value]);
+  const clampValue = (raw: number) => Math.max(Number(min), Math.min(Number(max), Number(raw.toFixed(6))));
+  const stepBy = (delta: number) => {
+    if (disabled) return;
+    const next = clampValue(current + delta * Number(step));
+    setCurrent(next);
+    onChange?.(next);
+  };
+  const valueLabel = \`\${current}\${unit}\`;`;
+    const contentById = {};
+    if (outputId) contentById[outputId] = 'valueLabel';
+    const clickById = {};
+    if (decId) clickById[decId] = 'stepBy(-1)';
+    if (incId) clickById[incId] = 'stepBy(1)';
+    const ariaLabelById = {};
+    if (decId) ariaLabelById[decId] = st.decrementAria;
+    if (incId) ariaLabelById[incId] = st.incrementAria;
+    const stepperPlan = createStepperPlan();
+    const measuredContent =
+      stepperPlan.nodes.length > 0
+        ? buildReactMeasuredContent(stepperPlan, {
+            disabledExpr: 'disabled',
+            extraHooks,
+            contentById,
+            clickById,
+            ariaLabelById,
+            theme: true,
+            accentNodeIds: [decId, incId].filter(Boolean),
+            scopeIds: true,
+          })
+        : null;
+    const reactImport = measuredContent
+      ? `import { ${measuredContent.needsUseState ? 'useState, ' : ''}${measuredContent.needsUseId ? 'useId, ' : ''}type CSSProperties, useEffect } from 'react';`
+      : `import { type CSSProperties, useEffect, useState } from 'react';`;
+    const inner = measuredContent
+      ? `${measuredContent.hooksCode}
+  const measuredInner = ${measuredContent.jsx};`
+      : `${extraHooks}
+  const measuredInner = (
+    <div className="${cssPrefix}__fallback" style={{ display: 'inline-flex', alignItems: 'center', gap: 12 }}>
+      <button type="button" className="${cssPrefix}__step-btn" aria-label={${JSON.stringify(st.decrementAria)}} disabled={disabled} onClick={() => stepBy(-1)}>−</button>
+      <output className="${cssPrefix}__output">{valueLabel}</output>
+      <button type="button" className="${cssPrefix}__step-btn" aria-label={${JSON.stringify(st.incrementAria)}} disabled={disabled} onClick={() => stepBy(1)}>+</button>
+    </div>
+  );`;
+    return `${reactImport}
+${framerImport}${cssImport}
+export interface ${componentName}Props {
+  value?: number;
+  defaultValue?: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  unit?: string;
+  onChange?: (value: number) => void;
+  accentColor?: string;
+  surfaceColor?: string;
+  textColor?: string;
+  disabled?: boolean;
+  className?: string;
+  style?: CSSProperties;
+  time?: number;
+  paused?: boolean;
+}
+
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
+${measuredContent ? measuredContent.styleMapCode : ''}
+
+export function ${componentName}({
+  value,
+  defaultValue = ${st.defaultValue},
+  min = ${st.min},
+  max = ${st.max},
+  step = ${st.step},
+  unit = ${JSON.stringify(st.unit)},
+  onChange,
+  accentColor = DEFAULT_ACCENT_COLOR,
+  surfaceColor = DEFAULT_SURFACE_COLOR,
+  textColor = DEFAULT_TEXT_COLOR,
+  disabled = false,
+  className = '',
+  style,
+}: ${componentName}Props) {
+${inner}
+  const cssVars = {
+    '--${cssPrefix}-accent': accentColor,
+    '--${cssPrefix}-surface': surfaceColor,
+    '--${cssPrefix}-text': textColor,
+  } as CSSProperties;
+  const themeStyle: CSSProperties = {
+    ...(surfaceColor !== DEFAULT_SURFACE_COLOR ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}),
+    ...(textColor !== DEFAULT_TEXT_COLOR ? { color: textColor } : {}),
+  };
+
+  return (
+    <div
+      data-uui-target=""
+      className={\`${cssPrefix} \${className}\`.trim()}
+      style={{ ...cssVars, ...themeStyle, ...style }}
+    >
+      {measuredInner}
+    </div>
+  );
+}
+
+export default ${componentName};
+${framerFooter}`;
+  }
+
+  if (domKind === 'dropdown') {
+    const dd = extractDropdownData();
+    const itemLabels = dd.items.map((it) => it.label);
+    const itemDisabled = dd.items.map((it) => it.disabled);
+    const triggerIndicator = dd.triggerIndicator || null;
+    const menuRole = dd.menuRole;
+    const itemRole = dd.itemRole;
+    const defaultOpen = dd.defaultOpen;
+    const defaultSelected = dd.defaultSelected;
+    return `import { type CSSProperties, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
+${framerImport}${cssImport}
+export interface ${componentName}Props {
+  items?: string[];
+  open?: boolean;
+  defaultOpen?: boolean;
+  selectedIndex?: number;
+  onSelect?: (index: number, label: string) => void;
+  onOpenChange?: (open: boolean) => void;
+  accentColor?: string;
+  surfaceColor?: string;
+  textColor?: string;
+  disabled?: boolean;
+  className?: string;
+  style?: CSSProperties;
+  time?: number;
+  paused?: boolean;
+}
+
+const DEFAULT_ITEMS: string[] = ${JSON.stringify(itemLabels)};
+const ITEM_DISABLED: boolean[] = ${JSON.stringify(itemDisabled)};
+const DEFAULT_OPEN = ${JSON.stringify(defaultOpen)};
+const DEFAULT_SELECTED = ${defaultSelected};
+const DEFAULT_TRIGGER_LABEL = ${JSON.stringify(dd.triggerLabel)};
+const DEFAULT_INDICATOR = ${JSON.stringify(triggerIndicator)};
+const TRIGGER_STYLE: CSSProperties = ${JSON.stringify({ ...dd.triggerStyle, boxSizing: 'border-box' })} as unknown as CSSProperties;
+const MENU_STYLE: CSSProperties = ${JSON.stringify({ ...dd.menuStyle })} as unknown as CSSProperties;
+const ITEM_STYLE: CSSProperties = ${JSON.stringify({ ...dd.itemStyle })} as unknown as CSSProperties;
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
+
+export function ${componentName}({
+  items = DEFAULT_ITEMS,
+  open,
+  defaultOpen = DEFAULT_OPEN,
+  selectedIndex,
+  onSelect,
+  onOpenChange,
+  accentColor = DEFAULT_ACCENT_COLOR,
+  surfaceColor = DEFAULT_SURFACE_COLOR,
+  textColor = DEFAULT_TEXT_COLOR,
+  disabled = false,
+  className = '',
+  style,
+}: ${componentName}Props) {
+  const rawUid = useId();
+  const uid = 'uui-' + String(rawUid).replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeItems = items.length > 0 ? items : DEFAULT_ITEMS;
+  const [internalOpen, setInternalOpen] = useState<boolean>(
+    typeof open === 'boolean' ? open : Boolean(defaultOpen),
+  );
+  const [internalSelected, setInternalSelected] = useState<number>(
+    Number.isFinite(Number(selectedIndex)) ? Number(selectedIndex) : DEFAULT_SELECTED,
+  );
+  useEffect(() => {
+    if (typeof open === 'boolean') setInternalOpen(open);
+  }, [open]);
+  useEffect(() => {
+    if (selectedIndex !== undefined && Number.isFinite(Number(selectedIndex))) {
+      setInternalSelected(Number(selectedIndex));
+    }
+  }, [selectedIndex]);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const setOpenState = (next: boolean) => {
+    setInternalOpen(next);
+    onOpenChange?.(next);
+  };
+
+  useEffect(() => {
+    if (!internalOpen) return;
+    const onDocPointerDown = (e: Event) => {
+      const root = rootRef.current;
+      const target = e.target;
+      if (root && target instanceof Node && !root.contains(target)) {
+        setInternalOpen(false);
+        onOpenChange?.(false);
+      }
+    };
+    const onDocKeyDown = (e: Event) => {
+      const key = (e as globalThis.KeyboardEvent).key;
+      if (key === 'Escape') {
+        setInternalOpen(false);
+        onOpenChange?.(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onDocPointerDown, true);
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+  }, [internalOpen]);
+
+  const focusItem = (index: number) => {
+    if (safeItems.length === 0) return;
+    const idx = ((index % safeItems.length) + safeItems.length) % safeItems.length;
+    const el = itemRefs.current[idx];
+    if (el) el.focus();
+  };
+
+  const selectItem = (idx: number) => {
+    if (disabled || ITEM_DISABLED[idx]) return;
+    setInternalSelected(idx);
+    onSelect?.(idx, safeItems[idx]);
+    setInternalOpen(false);
+    onOpenChange?.(false);
+    triggerRef.current?.focus();
+  };
+
+  const onTriggerKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!internalOpen) setOpenState(true);
+      requestAnimationFrame(() => focusItem(0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!internalOpen) setOpenState(true);
+      requestAnimationFrame(() => focusItem(safeItems.length - 1));
+    } else if (e.key === 'Escape' && internalOpen) {
+      e.preventDefault();
+      setOpenState(false);
+    }
+  };
+
+  const onMenuKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const active = document.activeElement;
+    const currentIdx = itemRefs.current.findIndex((el) => el === active);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      focusItem(currentIdx < 0 ? 0 : currentIdx + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      focusItem(currentIdx < 0 ? safeItems.length - 1 : currentIdx - 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      focusItem(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      focusItem(safeItems.length - 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setOpenState(false);
+      triggerRef.current?.focus();
+    }
+  };
+
+  const accentCustom = accentColor !== DEFAULT_ACCENT_COLOR;
+  const surfaceCustom = surfaceColor !== DEFAULT_SURFACE_COLOR;
+  const textCustom = textColor !== DEFAULT_TEXT_COLOR;
+  const cssVars = {
+    '--${cssPrefix}-accent': accentColor,
+    '--${cssPrefix}-surface': surfaceColor,
+    '--${cssPrefix}-text': textColor,
+  } as CSSProperties;
+  const themeStyle: CSSProperties = {
+    ...(textCustom ? { color: textColor } : {}),
+  };
+  const triggerStyle: CSSProperties = {
+    ...TRIGGER_STYLE,
+    ...(accentCustom ? { borderColor: accentColor } : {}),
+    ...(textCustom ? { color: textColor } : {}),
+  };
+  const menuStyle: CSSProperties = {
+    ...MENU_STYLE,
+    ...(surfaceCustom ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}),
+    ...(textCustom ? { color: textColor } : {}),
+  };
+
+  return (
+    <div
+      ref={rootRef}
+      data-uui-target=""
+      className={\`${cssPrefix} \${className}\`.trim()}
+      style={{ ...cssVars, ...themeStyle, ...style }}
+    >
+      <button
+        ref={triggerRef}
+        id={uid + '-trigger'}
+        type="button"
+        className="${cssPrefix}__dropdown-trigger"
+        style={triggerStyle}
+        disabled={disabled}
+        aria-haspopup="${menuRole}"
+        aria-expanded={internalOpen}
+        aria-controls={uid + '-menu'}
+        onClick={() => {
+          if (disabled) return;
+          setOpenState(!internalOpen);
+        }}
+        onKeyDown={onTriggerKeyDown}
+      >
+        <span>{DEFAULT_TRIGGER_LABEL}</span>
+        {DEFAULT_INDICATOR ? <span aria-hidden="true">{DEFAULT_INDICATOR}</span> : null}
+      </button>
+      {internalOpen && (
+        <div
+          id={uid + '-menu'}
+          role="${menuRole}"
+          aria-labelledby={uid + '-trigger'}
+          className="${cssPrefix}__dropdown-menu"
+          style={menuStyle}
+          onKeyDown={onMenuKeyDown}
+        >
+          {safeItems.map((label, idx) => {
+            const isSelected = idx === internalSelected;
+            const isDisabled = disabled || Boolean(ITEM_DISABLED[idx]);
+            return (
+              <button
+                key={idx}
+                id={uid + '-item-' + idx}
+                ref={(el) => {
+                  itemRefs.current[idx] = el;
+                }}
+                type="button"
+                role="${itemRole}"
+                aria-selected={isSelected}
+                disabled={isDisabled}
+                className="${cssPrefix}__dropdown-item"
+                style={{
+                  ...ITEM_STYLE,
+                  ...(isSelected
+                    ? accentCustom
+                      ? { backgroundColor: accentColor, backgroundImage: 'none', color: '#ffffff' }
+                      : { outline: \`2px solid \${accentColor}\`, outlineOffset: '-2px' }
+                    : {}),
+                  ...(textCustom && !(isSelected && accentCustom) ? { color: textColor } : {}),
+                }}
+                onClick={() => selectItem(idx)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    selectItem(idx);
+                  }
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default ${componentName};
+${framerFooter}`;
+  }
+
   if (domKind === 'toggle') {
     const defaultLabel = primaryControl?.labels?.[0] || slots.title || componentName;
     const togglePlan = measuredNodePlan;
     const toggleSwitchNodes = togglePlan.nodes.filter((n) => n.kind === 'switch');
     const primarySwitch = toggleSwitchNodes[0] || null;
     if (primarySwitch) {
+      const toggleLabelNode =
+        (primarySwitch.labelNodeId && togglePlan.byId.get(primarySwitch.labelNodeId)) ||
+        togglePlan.nodes.find(
+          (n) =>
+            n.id !== primarySwitch.id &&
+            n.text &&
+            n.text.trim() === String(defaultLabel).trim() &&
+            n.tag !== 'input' &&
+            n.tag !== 'button',
+        ) ||
+        togglePlan.nodes.find(
+          (n) =>
+            n.id !== primarySwitch.id &&
+            n.text &&
+            n.text.trim() === String(defaultLabel).trim(),
+        ) ||
+        null;
       const checkedInitEntries = togglePlan.nodes
         .filter((n) => ['checkbox-input', 'checkbox', 'switch'].includes(n.kind))
         .map((n) =>
@@ -2511,8 +4704,12 @@ ${framerFooter}`;
       const content = buildReactMeasuredContent(togglePlan, {
         disabledExpr: 'disabled',
         checkedMapInitExpr: `{ ${checkedInitEntries.join(', ')} }`,
+        scopeIds: true,
+        theme: true,
+        switchStateStyles: true,
+        ...(toggleLabelNode ? { contentById: { [toggleLabelNode.id]: 'label' } } : {}),
         checkedExpr: (node) => {
-          const init = node.ariaChecked === true;
+          const init = node.checked === true || node.ariaChecked === true;
           if (node.id === primarySwitch.id) {
             return `(checked !== undefined ? checked : (checkedMap[${JSON.stringify(node.id)}] ?? ${init}))`;
           }
@@ -2520,14 +4717,19 @@ ${framerFooter}`;
         },
         toggleCheckedCode: (node) => {
           if (node.id === primarySwitch.id) {
-            return `toggleSwitch(${JSON.stringify(node.id)}, ${node.ariaChecked === true})`;
+            return `toggleSwitch(${JSON.stringify(node.id)}, ${node.checked === true || node.ariaChecked === true})`;
           }
           const idJson = JSON.stringify(node.id);
-          const init = node.ariaChecked === true;
+          const init = node.checked === true || node.ariaChecked === true;
           return `setCheckedMap((prev) => ({ ...prev, ${idJson}: !(prev[${idJson}] ?? ${init}) }))`;
         },
       });
-      return `import { type CSSProperties, useState } from 'react';
+      const toggleImports = [
+        'type CSSProperties',
+        content.needsUseId ? 'useId' : '',
+        content.needsUseState ? 'useState' : '',
+      ].filter(Boolean).join(', ');
+      return `import { ${toggleImports} } from 'react';
 ${framerImport}${cssImport}
 export interface ${componentName}Props {
   checked?: boolean;
@@ -2544,20 +4746,25 @@ export interface ${componentName}Props {
   paused?: boolean;
 }
 
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
 ${content.styleMapCode}
 
 export function ${componentName}({
   checked,
   defaultChecked = ${Boolean(primaryControl?.checked)},
   onChange,
-  accentColor = ${JSON.stringify(safeAccentColor)},
-  surfaceColor = ${JSON.stringify(safeSurfaceBg)},
-  textColor = ${JSON.stringify(safeTextColor)},
+  label = ${JSON.stringify(defaultLabel)},
+  accentColor = DEFAULT_ACCENT_COLOR,
+  surfaceColor = DEFAULT_SURFACE_COLOR,
+  textColor = DEFAULT_TEXT_COLOR,
   disabled = false,
   className = '',
   style,
 }: ${componentName}Props) {
 ${content.hooksCode}
+  const measuredInner = ${content.jsx};
 
   const toggleSwitch = (id: string, fallback: boolean) => {
     if (disabled) return;
@@ -2572,14 +4779,19 @@ ${content.hooksCode}
     '--${cssPrefix}-surface': surfaceColor,
     '--${cssPrefix}-text': textColor,
   } as CSSProperties;
+  const themeStyle: CSSProperties = {
+    ...(surfaceColor !== DEFAULT_SURFACE_COLOR ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}),
+    ...(textColor !== DEFAULT_TEXT_COLOR ? { color: textColor } : {}),
+  };
 
   return (
     <div
       data-uui-target=""
+      ${toggleLabelNode ? '' : 'aria-label={label}'}
       className={\`${cssPrefix} \${className}\`.trim()}
-      style={{ ...cssVars, ...style }}
+      style={{ ...cssVars, ...themeStyle, ...style }}
     >
-${content.jsx}
+      {measuredInner}
     </div>
   );
 }
@@ -2670,81 +4882,24 @@ ${framerFooter}`;
   }
 
   if (domKind === 'accordion') {
-    const defaultItems = extractDefaultAccordionItems();
-    const findAccContainer = (trigger) => {
-      const candidates = measuredNodes.filter(
-        (n) =>
-          n.id !== trigger.id &&
-          n.rect.w >= trigger.rect.w - 1 &&
-          n.rect.h >= trigger.rect.h - 1 &&
-          n.rect.x <= trigger.rect.x + 1 &&
-          n.rect.y <= trigger.rect.y + 1 &&
-          n.rect.x + n.rect.w >= trigger.rect.x + trigger.rect.w - 1 &&
-          n.rect.y + n.rect.h >= trigger.rect.y + trigger.rect.h - 1,
-      );
-      candidates.sort((a, b) => a.rect.w * a.rect.h - b.rect.w * b.rect.h);
-      return candidates[0] || null;
-    };
-    const accTriggerStyles = measuredAccordionTriggers.map((n) => ({
-      width: '100%',
-      boxSizing: 'border-box',
-      appearance: 'none',
-      margin: 0,
-      cursor: 'pointer',
-      ...n.styles,
-      display: n.styles.display || 'flex',
-      alignItems: n.styles.alignItems || 'center',
-      justifyContent: n.styles.justifyContent || 'space-between',
-    }));
-    const accItemStyles = measuredAccordionTriggers.map((n) => {
-      const container = findAccContainer(n);
-      if (!container) return null;
-      return {
-        backgroundColor: container.styles.backgroundColor,
-        backgroundImage: container.styles.backgroundImage,
-        border: container.styles.border,
-        borderRadius: container.styles.borderRadius,
-        boxShadow: container.styles.boxShadow,
-        overflow: container.styles.overflow,
-      };
-    });
-    const accPanelStyles = defaultItems.map((item, idx) => {
-      const trig = measuredAccordionTriggers[idx];
-      const match = measuredNodes.find(
-        (n) =>
-          n.text &&
-          n.text.length > 2 &&
-          n.text !== item.title &&
-          (n.text === item.content || (n.rect.y >= (trig?.rect.y ?? 0) && item.content && item.content.includes(n.text))),
-      );
-      return match ? match.styles : null;
-    });
-    const accOpenIdx = (() => {
-      if (typeof primaryControl?.activeIndex === 'number' && primaryControl.activeIndex >= 0) {
-        return Math.min(defaultItems.length - 1, primaryControl.activeIndex);
-      }
-      const activeTriggerIdx = measuredAccordionTriggers.findIndex((n) => n.ariaExpanded === true);
-      return activeTriggerIdx >= 0 ? activeTriggerIdx : 0;
-    })();
-    const accConstCode =
-      measuredAccordionTriggers.length > 0
-        ? `const ACC_TRIGGER_STYLES: CSSProperties[] = ${JSON.stringify(accTriggerStyles)} as unknown as CSSProperties[];
-const ACC_ITEM_STYLES: Array<CSSProperties | null> = ${JSON.stringify(accItemStyles)} as unknown as Array<CSSProperties | null>;
-const ACC_PANEL_STYLES: Array<CSSProperties | null> = ${JSON.stringify(accPanelStyles)} as unknown as Array<CSSProperties | null>;
-`
-        : '';
-    return `import { type CSSProperties, useId, useState } from 'react';
+    const acc = extractAccordionData();
+    const defaultExpanded = acc.expandedIndices;
+    const allowMultipleDefault = acc.allowMultiple;
+    return `import { type CSSProperties, type KeyboardEvent, useEffect, useId, useState } from 'react';
 ${framerImport}${cssImport}
 export interface ${componentName}Item {
   title: string;
   content: string;
+  indicator?: string;
 }
 
 export interface ${componentName}Props {
   items?: Array<${componentName}Item | string>;
-  openIndex?: number | null;
-  defaultOpenIndex?: number | null;
-  onChange?: (index: number | null) => void;
+  expanded?: number[];
+  defaultExpanded?: number[];
+  allowMultiple?: boolean;
+  onToggle?: (index: number, openIndices: number[]) => void;
+  onChange?: (openIndices: number[]) => void;
   accentColor?: string;
   surfaceColor?: string;
   textColor?: string;
@@ -2755,75 +4910,143 @@ export interface ${componentName}Props {
   paused?: boolean;
 }
 
-const DEFAULT_ITEMS: ${componentName}Item[] = ${JSON.stringify(defaultItems)};
-${accConstCode}
+const DEFAULT_ITEMS: ${componentName}Item[] = ${JSON.stringify(acc.items)};
+const DEFAULT_EXPANDED: number[] = ${JSON.stringify(defaultExpanded)};
+const ITEM_STYLES: Array<CSSProperties | null> = ${JSON.stringify(acc.itemStyles)} as unknown as Array<CSSProperties | null>;
+const TRIGGER_STYLES: CSSProperties[] = ${JSON.stringify(acc.triggerStyles)} as unknown as CSSProperties[];
+const PANEL_STYLES: Array<CSSProperties | null> = ${JSON.stringify(acc.panelStyles)} as unknown as Array<CSSProperties | null>;
+const INDICATOR_STYLES: Array<CSSProperties | null> = ${JSON.stringify(acc.indicatorStyles)} as unknown as Array<CSSProperties | null>;
+const DEFAULT_INDICATOR_OPEN = ${JSON.stringify(acc.indicatorOpen)};
+const DEFAULT_INDICATOR_CLOSED = ${JSON.stringify(acc.indicatorClosed)};
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
+
 export function ${componentName}({
   items = DEFAULT_ITEMS,
-  openIndex,
-  defaultOpenIndex = ${accOpenIdx},
+  expanded,
+  defaultExpanded,
+  allowMultiple = ${JSON.stringify(allowMultipleDefault)},
+  onToggle,
   onChange,
-  accentColor = ${JSON.stringify(safeAccentColor)},
-  surfaceColor = ${JSON.stringify(safeSurfaceBg)},
-  textColor = ${JSON.stringify(safeTextColor)},
+  accentColor = DEFAULT_ACCENT_COLOR,
+  surfaceColor = DEFAULT_SURFACE_COLOR,
+  textColor = DEFAULT_TEXT_COLOR,
   disabled = false,
   className = '',
   style,
 }: ${componentName}Props) {
-  const baseId = useId();
-  const [internalOpen, setInternalOpen] = useState<number | null>(defaultOpenIndex);
-  const activeOpen = openIndex !== undefined ? openIndex : internalOpen;
-
+  const rawUid = useId();
+  const baseId = 'uui-' + String(rawUid).replace(/[^a-zA-Z0-9_-]/g, '');
   const normalized: ${componentName}Item[] = items.map((item) =>
     typeof item === 'string' ? { title: item, content: '' } : item,
   );
+  const initialOpen = (): number[] => {
+    const src = Array.isArray(expanded)
+      ? expanded
+      : Array.isArray(defaultExpanded)
+        ? defaultExpanded
+        : DEFAULT_EXPANDED;
+    return [...new Set(src.filter((v) => Number.isInteger(v) && v >= 0 && v < normalized.length))];
+  };
+  const [internalOpen, setInternalOpen] = useState<number[]>(initialOpen);
+  useEffect(() => {
+    if (Array.isArray(expanded)) {
+      setInternalOpen([...new Set(expanded.filter((v) => Number.isInteger(v) && v >= 0 && v < normalized.length))]);
+    }
+  }, [expanded, normalized.length]);
+  const openIndices = internalOpen;
 
   const toggleIndex = (idx: number) => {
     if (disabled) return;
-    const next = activeOpen === idx ? null : idx;
-    if (openIndex === undefined) setInternalOpen(next);
+    let next: number[];
+    if (allowMultiple) {
+      next = openIndices.includes(idx)
+        ? openIndices.filter((i) => i !== idx)
+        : [...openIndices, idx].sort((a, b) => a - b);
+    } else {
+      next = openIndices.length === 1 && openIndices[0] === idx ? [] : [idx];
+    }
+    setInternalOpen(next);
+    onToggle?.(idx, next);
     onChange?.(next);
   };
 
+  const onTriggerKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggleIndex(idx);
+    }
+  };
+
+  const accentCustom = accentColor !== DEFAULT_ACCENT_COLOR;
+  const surfaceCustom = surfaceColor !== DEFAULT_SURFACE_COLOR;
+  const textCustom = textColor !== DEFAULT_TEXT_COLOR;
   const cssVars = {
     '--${cssPrefix}-accent': accentColor,
     '--${cssPrefix}-surface': surfaceColor,
     '--${cssPrefix}-text': textColor,
   } as CSSProperties;
+  const themeStyle: CSSProperties = {
+    ...(surfaceCustom ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}),
+    ...(textCustom ? { color: textColor } : {}),
+  };
 
   return (
     <div
       data-uui-target=""
       className={\`${cssPrefix} \${className}\`.trim()}
-      style={{ ...cssVars, ...style }}
+      style={{ ...cssVars, ...themeStyle, ...style }}
     >
       {normalized.map((item, idx) => {
-        const isOpen = activeOpen === idx;
+        const isOpen = openIndices.includes(idx);
+        const triggerId = \`\${baseId}-trigger-\${idx}\`;
         const panelId = \`\${baseId}-panel-\${idx}\`;
+        const itemBase = ITEM_STYLES.length ? ITEM_STYLES[Math.min(idx, ITEM_STYLES.length - 1)] : null;
+        const itemStyle: CSSProperties | undefined = itemBase
+          ? { ...itemBase, ...(surfaceCustom ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}) }
+          : undefined;
+        const triggerStyle = TRIGGER_STYLES.length
+          ? {
+              ...TRIGGER_STYLES[Math.min(idx, TRIGGER_STYLES.length - 1)],
+              ...(textCustom ? { color: textColor } : {}),
+            }
+          : undefined;
+        const panelBase = PANEL_STYLES.length ? PANEL_STYLES[Math.min(idx, PANEL_STYLES.length - 1)] : null;
+        const panelStyle: CSSProperties | undefined = panelBase
+          ? { ...panelBase, ...(textCustom ? { color: textColor } : {}) }
+          : undefined;
+        const indicatorBase = INDICATOR_STYLES.length ? INDICATOR_STYLES[Math.min(idx, INDICATOR_STYLES.length - 1)] : null;
+        const indicatorStyle: CSSProperties = {
+          ...(indicatorBase || {}),
+          ...(accentCustom ? { color: accentColor } : {}),
+        };
+        const indicatorChar =
+          typeof item.indicator === 'string' && item.indicator.length > 0
+            ? item.indicator
+            : isOpen
+              ? DEFAULT_INDICATOR_OPEN
+              : DEFAULT_INDICATOR_CLOSED;
         return (
-          <div
-            key={\`\${idx}-\${item.title}\`}
-            className="${cssPrefix}__item"
-            style={${measuredAccordionTriggers.length > 0 ? `ACC_ITEM_STYLES[Math.min(idx, ACC_ITEM_STYLES.length - 1)] ?? undefined` : 'undefined'}}
-          >
+          <div key={\`\${idx}-\${item.title}\`} className="${cssPrefix}__item" style={itemStyle}>
             <button
+              id={triggerId}
               type="button"
               aria-expanded={isOpen}
               aria-controls={panelId}
               disabled={disabled}
               className="${cssPrefix}__trigger"
-              style={${measuredAccordionTriggers.length > 0 ? `ACC_TRIGGER_STYLES[Math.min(idx, ACC_TRIGGER_STYLES.length - 1)]` : 'undefined'}}
+              style={triggerStyle}
               onClick={() => toggleIndex(idx)}
+              onKeyDown={(e) => onTriggerKeyDown(e, idx)}
             >
               <span>{item.title}</span>
-              <span aria-hidden="true" className="${cssPrefix}__chevron">▾</span>
+              <span aria-hidden="true" className="${cssPrefix}__chevron" style={indicatorStyle}>
+                {indicatorChar}
+              </span>
             </button>
             {isOpen && (
-              <div
-                id={panelId}
-                role="region"
-                className="${cssPrefix}__panel"
-                style={${measuredAccordionTriggers.length > 0 ? `ACC_PANEL_STYLES[Math.min(idx, ACC_PANEL_STYLES.length - 1)] ?? undefined` : 'undefined'}}
-              >
+              <div id={panelId} role="region" aria-labelledby={triggerId} className="${cssPrefix}__panel" style={panelStyle}>
                 {item.content}
               </div>
             )}
@@ -2842,7 +5065,15 @@ ${framerFooter}`;
     const defaultLabel = primaryControl?.labels?.[0] || slots.title || 'Value';
     const percentText = measuredNodes.find((n) => /^\d+(?:\.\d+)?%$/.test(n.text))?.text || '';
     const sliderUnit = percentText ? '%' : '';
-    const sliderDefault = percentText ? Number.parseFloat(percentText) : 50;
+    const sliderDefault =
+      primaryControl?.value !== undefined && Number.isFinite(Number(primaryControl.value))
+        ? Number(primaryControl.value)
+        : percentText
+          ? Number.parseFloat(percentText)
+          : 50;
+    const sliderMin = primaryControl?.min !== null && primaryControl?.min !== undefined && Number.isFinite(Number(primaryControl.min)) ? Number(primaryControl.min) : 0;
+    const sliderMax = primaryControl?.max !== null && primaryControl?.max !== undefined && Number.isFinite(Number(primaryControl.max)) ? Number(primaryControl.max) : 100;
+    const sliderStep = primaryControl?.step !== null && primaryControl?.step !== undefined && Number(primaryControl.step) > 0 ? Number(primaryControl.step) : 1;
     const sliderLabelNode =
       measuredNodes.find((n) => n.text === defaultLabel) ||
       measuredNodes.find((n) => n.text && !/^\d+(?:\.\d+)?%$/.test(n.text));
@@ -2850,7 +5081,7 @@ ${framerFooter}`;
     const sliderStyleConst = `const SLIDER_LABEL_STYLE: CSSProperties = ${JSON.stringify(sliderLabelNode?.styles || {})} as unknown as CSSProperties;
 const SLIDER_VALUE_STYLE: CSSProperties = ${JSON.stringify(sliderValueNode?.styles || {})} as unknown as CSSProperties;
 `;
-    return `import { type CSSProperties, useRef, useState } from 'react';
+    return `import { type CSSProperties, useEffect, useRef, useState } from 'react';
 ${framerImport}${cssImport}
 export interface ${componentName}Props {
   value?: number;
@@ -2874,9 +5105,9 @@ ${sliderStyleConst}
 export function ${componentName}({
   value,
   defaultValue = ${Number.isFinite(sliderDefault) ? sliderDefault : 50},
-  min = 0,
-  max = 100,
-  step = 1,
+  min = ${sliderMin},
+  max = ${sliderMax},
+  step = ${sliderStep},
   onChange,
   label = ${JSON.stringify(defaultLabel)},
   accentColor = ${JSON.stringify(safeAccentColor)},
@@ -2887,15 +5118,18 @@ export function ${componentName}({
   style,
 }: ${componentName}Props) {
   const trackRef = useRef<HTMLDivElement>(null);
-  const [internalVal, setInternalVal] = useState<number>(defaultValue);
-  const current = Math.max(min, Math.min(max, value !== undefined ? value : internalVal));
+  const [internalVal, setInternalVal] = useState<number>(value !== undefined ? Number(value) : defaultValue);
+  useEffect(() => {
+    if (value !== undefined && Number.isFinite(Number(value))) setInternalVal(Number(value));
+  }, [value]);
+  const current = Math.max(min, Math.min(max, internalVal));
   const pct = max > min ? ((current - min) / (max - min)) * 100 : 0;
 
   const commit = (raw: number) => {
     if (disabled) return;
     const stepped = Math.round((raw - min) / Math.max(1e-6, step)) * step + min;
     const clamped = Math.max(min, Math.min(max, Number(stepped.toFixed(4))));
-    if (value === undefined) setInternalVal(clamped);
+    setInternalVal(clamped);
     onChange?.(clamped);
   };
 
@@ -2912,12 +5146,16 @@ export function ${componentName}({
     '--${cssPrefix}-surface': surfaceColor,
     '--${cssPrefix}-text': textColor,
   } as CSSProperties;
+  const themeStyle: CSSProperties = {
+    ...(surfaceColor !== ${JSON.stringify(safeSurfaceBg)} ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}),
+    ...(textColor !== ${JSON.stringify(safeTextColor)} ? { color: textColor } : {}),
+  };
 
   return (
     <div
       data-uui-target=""
       className={\`${cssPrefix} \${className}\`.trim()}
-      style={{ ...cssVars, ...style }}
+      style={{ ...cssVars, ...themeStyle, ...style }}
     >
       <div className="${cssPrefix}__header">
         <span style={SLIDER_LABEL_STYLE}>{label}</span>
@@ -2983,36 +5221,78 @@ ${framerFooter}`;
   const generalRootTag = allowedGeneralRootTags.has(rawGeneralRootTag) ? rawGeneralRootTag : 'div';
   const defaultTitle = slots.title || componentName;
   const defaultSubtitle = slots.subtitle || '';
+  const generalTextNodes = measuredNodePlan.nodes.filter((n) => n.text && !n.inputType && !n.svg);
+  const titleNode =
+    generalTextNodes.find((n) => n.text === defaultTitle) ||
+    (slots.title ? generalTextNodes.find((n) => n.text === slots.title) : null) ||
+    null;
+  const subtitleText = defaultSubtitle || (slots.subtitle ? String(slots.subtitle) : '');
+  const subtitleNode = subtitleText
+    ? generalTextNodes.find((n) => n.id !== titleNode?.id && n.text === subtitleText) || null
+    : null;
+  const generalButtonOrder = measuredNodePlan.nodes
+    .filter((n) => n.kind === 'button' || n.tag === 'button')
+    .map((n) => n.id);
+  const usesOnSubmit =
+    generalRootTag === 'form' ||
+    measuredNodePlan.nodes.some((n) => n.tag === 'form') ||
+    (isButtonRoot && structure.rootTag === 'form');
   const measuredContent =
     measuredNodePlan.nodes.length > 0
-      ? buildReactMeasuredContent(measuredNodePlan, { disabledExpr: 'disabled' })
+      ? buildReactMeasuredContent(measuredNodePlan, {
+          disabledExpr: 'disabled',
+          scopeIds: true,
+          theme: true,
+          hasOnSubmit: usesOnSubmit,
+          contentById: {
+            ...(titleNode ? { [titleNode.id]: 'title' } : {}),
+            ...(subtitleNode ? { [subtitleNode.id]: 'subtitle' } : {}),
+          },
+          buttonClickCode: (node) => {
+            if (node.kind !== 'button' && node.tag !== 'button') return '';
+            const idx = generalButtonOrder.indexOf(node.id);
+            return `onClick?.(${idx}, ${JSON.stringify(node.text || '')}); onAction?.();`;
+          },
+        })
       : null;
   const hasMeasuredContent = Boolean(measuredContent);
-  const reactImport = measuredContent?.needsUseState
-    ? `import { useState, type CSSProperties, type ReactNode } from 'react';`
-    : `import type { CSSProperties, ReactNode } from 'react';`;
-  const measuredConstants = measuredContent ? `${measuredContent.styleMapCode}\n` : '';
-  const propsDestructure = hasMeasuredContent
-    ? `  accentColor = ${JSON.stringify(safeAccentColor)},
-  surfaceColor = ${JSON.stringify(safeSurfaceBg)},
-  textColor = ${JSON.stringify(safeTextColor)},
-  interactive = true,
-  disabled = false,
-  onClick,
-  children,
-  className = '',
-  style,`
-    : `  title = ${JSON.stringify(defaultTitle)},
-  subtitle = ${JSON.stringify(defaultSubtitle)},
-  accentColor = ${JSON.stringify(safeAccentColor)},
-  surfaceColor = ${JSON.stringify(safeSurfaceBg)},
-  textColor = ${JSON.stringify(safeTextColor)},
-  interactive = true,
-  disabled = false,
-  onClick,
-  children,
-  className = '',
-  style,`;
+  const pointerEnabled = pointerEffectKind !== 'none';
+  const usesTitle = !hasMeasuredContent || Boolean(titleNode);
+  const usesSubtitle = !hasMeasuredContent || Boolean(subtitleNode);
+  const importNames = ['type CSSProperties', 'type ReactNode'];
+  if (measuredContent?.needsUseState || pointerEnabled) importNames.push('useState');
+  if (measuredContent?.needsUseId) importNames.push('useId');
+  if (pointerEnabled) importNames.push('useEffect');
+  const reactImport = `import { ${importNames.join(', ')} } from 'react';`;
+  const constantLines = [
+    usesTitle ? `const DEFAULT_TITLE = ${JSON.stringify(defaultTitle)};` : '',
+    usesSubtitle ? `const DEFAULT_SUBTITLE = ${JSON.stringify(defaultSubtitle)};` : '',
+    `const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};`,
+    `const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};`,
+    `const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};`,
+    pointerEnabled ? `const DEFAULT_TILT_DEGREES = ${defaultTiltDegrees};` : '',
+    measuredContent ? measuredContent.styleMapCode : '',
+  ].filter(Boolean);
+  const measuredConstants = `${constantLines.join('\n')}\n`;
+  const destructureLines = [
+    usesTitle ? '  title = DEFAULT_TITLE,' : '',
+    usesSubtitle ? '  subtitle = DEFAULT_SUBTITLE,' : '',
+    '  accentColor = DEFAULT_ACCENT_COLOR,',
+    '  surfaceColor = DEFAULT_SURFACE_COLOR,',
+    '  textColor = DEFAULT_TEXT_COLOR,',
+    '  interactive = true,',
+    '  disabled = false,',
+    '  onClick,',
+    '  onAction,',
+    usesOnSubmit ? '  onSubmit,' : '',
+    pointerEnabled ? '  tiltDegrees = DEFAULT_TILT_DEGREES,' : '',
+    pointerEnabled ? '  magnetStrength = 1,' : '',
+    pointerEnabled ? '  reducedMotion,' : '',
+    '  children,',
+    "  className = '',",
+    '  style,',
+  ].filter(Boolean);
+  const propsDestructure = destructureLines.join('\n');
   const innerBlock = hasMeasuredContent
     ? `${measuredContent.hooksCode}
   const measuredInner = ${measuredContent.jsx};
@@ -3033,12 +5313,65 @@ ${framerFooter}`;
     </>
   );
   const inner = children ?? fallbackInner;`;
+  const pointerHooks = pointerEnabled
+    ? `  const POINTER_EFFECT: string = ${JSON.stringify(pointerEffectKind)};
+  const TILT_DIR_X = ${tiltDirXDefault};
+  const TILT_DIR_Y = ${tiltDirYDefault};
+  const MAGNET_RANGE_X = ${magnetRangeXDefault};
+  const MAGNET_RANGE_Y = ${magnetRangeYDefault};
+  const MAGNET_DIR_X = ${magnetDirXDefault};
+  const MAGNET_DIR_Y = ${magnetDirYDefault};
+  const [pointerTransform, setPointerTransform] = useState<string>('none');
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = () => setPrefersReducedMotion(mq.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+  const isReducedMotion = reducedMotion ?? prefersReducedMotion;
+  const handlePointerMove = (e: { clientX: number; clientY: number; currentTarget: EventTarget & Element }) => {
+    if (!interactive || disabled || isReducedMotion || POINTER_EFFECT === 'none') return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const nx = (e.clientX - r.left) / Math.max(1, r.width) - 0.5;
+    const ny = (e.clientY - r.top) / Math.max(1, r.height) - 0.5;
+    if (POINTER_EFFECT === 'tilt') {
+      const rotY = nx * 2 * Number(tiltDegrees) * (TILT_DIR_X || 1);
+      const rotX = ny * 2 * Number(tiltDegrees) * (TILT_DIR_Y || -1);
+      setPointerTransform(\`perspective(700px) rotateX(\${rotX.toFixed(2)}deg) rotateY(\${rotY.toFixed(2)}deg)\`);
+    } else if (POINTER_EFFECT === 'magnetic') {
+      const dx = nx * MAGNET_RANGE_X * Number(magnetStrength) * (MAGNET_DIR_X || 1);
+      const dy = ny * MAGNET_RANGE_Y * Number(magnetStrength) * (MAGNET_DIR_Y || 1);
+      setPointerTransform(\`translate3d(\${dx.toFixed(2)}px, \${dy.toFixed(2)}px, 0)\`);
+    }
+  };
+  const handlePointerLeave = () => {
+    if (POINTER_EFFECT !== 'none') setPointerTransform('none');
+  };`
+    : '';
+  const pointerHandlersJsx = pointerEnabled
+    ? `\n      onPointerMove={handlePointerMove}\n      onPointerLeave={handlePointerLeave}`
+    : '';
+  const rootTransformStyle = pointerEnabled ? 'transform: pointerTransform, ' : '';
   const rootRoleAttr = structure.role
     ? `role={${JSON.stringify(structure.role)}}`
     : `role={interactive && onClick ? 'button' : undefined}`;
   const rootAriaLabelAttr = structure.ariaLabel
     ? `aria-label={${JSON.stringify(structure.ariaLabel)}}`
     : '';
+  const rootFormAttrs =
+    generalRootTag === 'form'
+      ? `\n      onSubmit={(e) => {\n        e.preventDefault();\n        const fd = new FormData(e.currentTarget);\n        const vals: Record<string, string> = {};\n        fd.forEach((v, k) => {\n          vals[k] = String(v);\n        });\n        onSubmit?.(vals);\n      }}`
+      : '';
+  const buttonFormAttrs =
+    isButtonRoot && structure.rootTag === 'form'
+      ? `\n        onSubmit={(e) => {\n          e.preventDefault();\n          const fd = new FormData(e.currentTarget);\n          const vals: Record<string, string> = {};\n          fd.forEach((v, k) => {\n            vals[k] = String(v);\n          });\n          onSubmit?.(vals);\n        }}`
+      : '';
 
   return `${reactImport}
 ${framerImport}${cssImport}
@@ -3050,7 +5383,12 @@ export interface ${componentName}Props {
   textColor?: string;
   interactive?: boolean;
   disabled?: boolean;
-  onClick?: () => void;
+  onClick?: (index?: number, label?: string) => void;
+  onAction?: () => void;
+  onSubmit?: (values: Record<string, string>) => void;
+  tiltDegrees?: number;
+  magnetStrength?: number;
+  reducedMotion?: boolean;
   children?: ReactNode;
   className?: string;
   style?: CSSProperties;
@@ -3067,6 +5405,17 @@ ${propsDestructure}
     '--${cssPrefix}-surface': surfaceColor,
     '--${cssPrefix}-text': textColor,
   } as CSSProperties;
+  const accentCustom = accentColor !== DEFAULT_ACCENT_COLOR;
+  const surfaceCustom = surfaceColor !== DEFAULT_SURFACE_COLOR;
+  const textCustom = textColor !== DEFAULT_TEXT_COLOR;
+  const themeStyle: CSSProperties = {
+    ...(surfaceCustom ? { backgroundColor: surfaceColor, backgroundImage: 'none' } : {}),
+    ...(textCustom ? { color: textColor } : {}),
+    ...(${isButtonRoot ? 'true' : 'false'} && accentCustom
+      ? { backgroundColor: accentColor, backgroundImage: 'none', borderColor: accentColor }
+      : {}),
+  };
+${pointerHooks}
 
   const classes = \`${cssPrefix} \${interactive ? '${cssPrefix}--interactive' : ''} \${className}\`.trim();
 
@@ -3079,9 +5428,13 @@ ${innerBlock}
         data-uui-target=""
         ${rootAriaLabelAttr}
         disabled={disabled}
-        onClick={() => !disabled && onClick?.()}
+        onClick={() => {
+          if (disabled) return;
+          onClick?.();
+          onAction?.();
+        }}${pointerHandlersJsx}
         className={classes}
-        style={{ ...cssVars, ...style }}
+        style={{ ...cssVars, ...themeStyle, ${rootTransformStyle}...style }}
       >
         {inner}
       </button>
@@ -3094,7 +5447,11 @@ ${innerBlock}
       ${rootRoleAttr}
       ${rootAriaLabelAttr}
       tabIndex={interactive && onClick && !disabled ? 0 : undefined}
-      onClick={() => interactive && !disabled && onClick?.()}
+      onClick={() => {
+        if (!interactive || disabled) return;
+        onClick?.();
+        onAction?.();
+      }}${rootFormAttrs}${pointerHandlersJsx}
       onKeyDown={(e) => {
         if (interactive && !disabled && onClick && (e.key === 'Enter' || e.key === ' ')) {
           e.preventDefault();
@@ -3102,7 +5459,7 @@ ${innerBlock}
         }
       }}
       className={classes}
-      style={{ ...cssVars, ...style }}
+      style={{ ...cssVars, ...themeStyle, ${rootTransformStyle}...style }}
     >
       {inner}
     </${generalRootTag}>
@@ -3123,9 +5480,10 @@ function buildReactKineticDom(withFramer) {
       timeAware: true,
       pausedExpr: 'paused',
     });
-    const reactImport = content.needsUseState
-      ? `import { useState, type CSSProperties, type ReactNode } from 'react';`
-      : `import type { CSSProperties, ReactNode } from 'react';`;
+    const kineticImportParts = ['type CSSProperties', 'type ReactNode'];
+    if (content.needsUseState) kineticImportParts.unshift('useState');
+    if (content.needsUseId) kineticImportParts.push('useId');
+    const reactImport = `import { ${kineticImportParts.join(', ')} } from 'react';`;
     const timeParamLine = content.hasAnimated ? `  time,\n` : '';
     return `${reactImport}
 ${framerImport}${cssImport}
@@ -3157,6 +5515,7 @@ ${timeParamLine}  paused = false,
   style,
 }: ${componentName}Props) {
 ${content.hooksCode}
+  const measuredInner = ${content.jsx};
 
   return (
     <div
@@ -3165,7 +5524,7 @@ ${content.hooksCode}
       className={\`${cssPrefix} \${className}\`.trim()}
       style={{ width, height, backgroundColor, ...style }}
     >
-${content.jsx}
+      {measuredInner}
     </div>
   );
 }
@@ -3201,13 +5560,33 @@ interface TrajectoryKeyframe {
   h: number;
   opacity: number;
   scale: number;
+  rotationDeg?: number;
+}
+
+interface RotationalMotionSpec {
+  is_rotational: boolean;
+  shape: string;
+  angular_vel_deg_s: number;
+  direction: number;
+  start_angle_deg: number;
+  arc_sweep_deg: number;
+  outer_radius: number;
+  inner_radius: number;
+  stroke_width: number;
+  ring_color: string;
+  track_color: string | null;
+  center_x: number;
+  center_y: number;
+  cycle_duration_s: number;
+  loop: boolean;
+  total_rotation_deg: number;
 }
 
 interface TrajectorySpec {
   id: string;
   label: string;
   color: string;
-  shape: 'pill' | 'rect' | 'circle';
+  shape: 'pill' | 'rect' | 'circle' | 'spinner-arc';
   width: number;
   height: number;
   borderRadius: number;
@@ -3216,6 +5595,7 @@ interface TrajectorySpec {
   endX: number;
   endY: number;
   keyframes: TrajectoryKeyframe[];
+  rotationalMotion?: RotationalMotionSpec;
 }
 
 const DEFAULT_STIFFNESS = ${k.stiffness};
@@ -3253,8 +5633,10 @@ function sampleTrajectory(
   stiffness: number,
   damping: number,
   useSpringOverride: boolean,
-): { x: number; y: number; w: number; h: number; opacity: number; scale: number } {
+): { x: number; y: number; w: number; h: number; opacity: number; scale: number; rotationDeg: number } {
   const kfs = tr.keyframes;
+  const hasRotKeyframes = kfs.some((kf) => typeof kf.rotationDeg === 'number');
+  const rm = tr.rotationalMotion;
   if (!useSpringOverride && kfs.length >= 2) {
     const tFirst = kfs[0].t;
     const tLast = kfs[kfs.length - 1].t;
@@ -3267,6 +5649,14 @@ function sampleTrajectory(
     const b = kfs[hi];
     const seg = Math.max(1e-5, b.t - a.t);
     const u = Math.max(0, Math.min(1, (targetT - a.t) / seg));
+    let rotationDeg = 0;
+    if (hasRotKeyframes) {
+      const ra = typeof a.rotationDeg === 'number' ? a.rotationDeg : 0;
+      const rb = typeof b.rotationDeg === 'number' ? b.rotationDeg : 0;
+      rotationDeg = ra + (rb - ra) * u;
+    } else if (rm) {
+      rotationDeg = rm.angular_vel_deg_s * tSec * (rm.direction >= 0 ? 1 : -1);
+    }
     return {
       x: a.x + (b.x - a.x) * u,
       y: a.y + (b.y - a.y) * u,
@@ -3274,6 +5664,7 @@ function sampleTrajectory(
       h: a.h + (b.h - a.h) * u,
       opacity: a.opacity + (b.opacity - a.opacity) * u,
       scale: a.scale + (b.scale - a.scale) * u,
+      rotationDeg,
     };
   }
   const p = evalSpring(tSec, stiffness, damping, DEFAULT_MASS);
@@ -3284,6 +5675,7 @@ function sampleTrajectory(
     h: tr.height,
     opacity: 1,
     scale: 1,
+    rotationDeg: rm ? rm.angular_vel_deg_s * tSec * (rm.direction >= 0 ? 1 : -1) : 0,
   };
 }
 
@@ -3333,11 +5725,21 @@ export function ${componentName}({
     for (let i = 0; i < TRAJECTORIES.length; i++) {
       const el = itemRefs.current[i];
       if (!el) continue;
-      const sample = sampleTrajectory(TRAJECTORIES[i], localSec, durSec, stiffness, damping, useSpringOverride);
+      const tr = TRAJECTORIES[i];
+      const sample = sampleTrajectory(tr, localSec, durSec, stiffness, damping, useSpringOverride);
       el.style.width = \`\${sample.w.toFixed(2)}px\`;
       el.style.height = \`\${sample.h.toFixed(2)}px\`;
       el.style.opacity = String(sample.opacity.toFixed(3));
       el.style.transform = \`translate3d(\${sample.x.toFixed(2)}px, \${sample.y.toFixed(2)}px, 0) scale(\${sample.scale.toFixed(3)})\`;
+      const rm = tr.rotationalMotion;
+      if (rm) {
+        const arc = el.querySelector('[data-uui-arc]') as SVGCircleElement | null;
+        if (arc) {
+          const c = Math.max(1, Math.max(tr.width, tr.height) / 2);
+          const angle = rm.start_angle_deg + sample.rotationDeg - rm.arc_sweep_deg / 2;
+          arc.setAttribute('transform', \`rotate(\${angle.toFixed(2)} \${c.toFixed(2)} \${c.toFixed(2)})\`);
+        }
+      }
     }
   };
 
@@ -3377,24 +5779,87 @@ export function ${componentName}({
         ...style,
       }}
     >
-      {TRAJECTORIES.map((tr, idx) => (
-        <div
-          key={tr.id}
-          ref={(el) => {
-            itemRefs.current[idx] = el;
-          }}
-          className="${cssPrefix}__item"
-          style={{
-            width: tr.width,
-            height: tr.height,
-            borderRadius: tr.borderRadius,
-            background: idx === 0 ? accentColor : tr.color,
-            transform: \`translate3d(\${tr.startX}px, \${tr.startY}px, 0)\`,
-          }}
-        >
-          {${isVideoMotionStage ? 'null' : 'idx === 0 && tr.label ? tr.label : null'}}
-        </div>
-      ))}
+      {TRAJECTORIES.map((tr, idx) => {
+        const rm = tr.rotationalMotion;
+        if (tr.shape === 'spinner-arc' && rm) {
+          const size = Math.max(8, Math.max(tr.width, tr.height));
+          const c = size / 2;
+          const rMid = Math.max(1, (rm.outer_radius + rm.inner_radius) / 2);
+          const trackWidth = Math.max(1.5, rm.stroke_width * 0.18);
+          const trackRadius = Math.max(trackWidth, rm.outer_radius - rm.stroke_width * 0.28);
+          const circumference = 2 * Math.PI * rMid;
+          const sweep = Math.max(0, Math.min(360, rm.arc_sweep_deg));
+          const arcLen = circumference * (sweep / 360);
+          const startRotation = rm.start_angle_deg - sweep / 2;
+          return (
+            <div
+              key={tr.id}
+              ref={(el) => {
+                itemRefs.current[idx] = el;
+              }}
+              className="${cssPrefix}__item"
+              style={{
+                width: tr.width,
+                height: tr.height,
+                borderRadius: 0,
+                background: 'transparent',
+                boxShadow: 'none',
+                transform: \`translate3d(\${tr.startX}px, \${tr.startY}px, 0)\`,
+              }}
+            >
+              <svg
+                width={size}
+                height={size}
+                viewBox={\`0 0 \${size} \${size}\`}
+                style={{ display: 'block', overflow: 'visible' }}
+                aria-hidden="true"
+              >
+                {rm.track_color ? (
+                  <circle
+                    cx={c}
+                    cy={c}
+                    r={trackRadius}
+                    fill="none"
+                    stroke={rm.track_color}
+                    strokeWidth={trackWidth}
+                  />
+                ) : null}
+                <circle
+                  data-uui-arc="true"
+                  cx={c}
+                  cy={c}
+                  r={rMid}
+                  fill="none"
+                  stroke={idx === 0 ? accentColor : rm.ring_color}
+                  strokeWidth={rm.stroke_width}
+                  strokeLinecap="round"
+                  strokeDasharray={circumference}
+                  strokeDashoffset={Math.max(0, circumference - arcLen)}
+                  transform={\`rotate(\${startRotation.toFixed(2)} \${c.toFixed(2)} \${c.toFixed(2)})\`}
+                />
+              </svg>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={tr.id}
+            ref={(el) => {
+              itemRefs.current[idx] = el;
+            }}
+            className="${cssPrefix}__item"
+            style={{
+              width: tr.width,
+              height: tr.height,
+              borderRadius: tr.borderRadius,
+              background: idx === 0 ? accentColor : tr.color,
+              transform: \`translate3d(\${tr.startX}px, \${tr.startY}px, 0)\`,
+            }}
+          >
+            {${isVideoMotionStage ? 'null' : 'idx === 0 && tr.label ? tr.label : null'}}
+          </div>
+        );
+      })}
       {children ? <div className="${cssPrefix}__slot">{children}</div> : null}
     </div>
   );
@@ -4199,16 +6664,27 @@ export default Example;
 
 function buildHtmlModule() {
   if (strategyPath === 'interactive-dom') {
-    if (domKind === 'tabs') {
-      const defaultItems = extractDefaultTabItems();
-      const defaultIdx = Math.max(0, Math.min(defaultItems.length - 1, Number(primaryControl?.activeIndex) || 0));
-      const selectedTabNode =
-        measuredTabNodes.find((n) => n.ariaSelected === true || n.ariaPressed === true) ||
-        measuredTabNodes[defaultIdx] ||
-        measuredTabNodes[0] ||
-        null;
-      const unselectedTabNode = measuredTabNodes.find((n) => n !== selectedTabNode) || selectedTabNode;
-      const tabGeometryHtml = measuredTabNodes.map((n) => ({
+    if (domKind === 'tabs' || domKind === 'segmented') {
+      const isSegmented = domKind === 'segmented';
+      const segmentedTexts = measuredSegmentedNodes.map((n) => n.text).filter(Boolean);
+      const defaultItems =
+        isSegmented && segmentedTexts.length >= 2 ? segmentedTexts : extractDefaultTabItems();
+      const tabNodeSource = isSegmented ? measuredSegmentedNodes : measuredTabNodes;
+      const selectedNodeIdx = tabNodeSource.findIndex((n) => n.ariaSelected === true || n.ariaPressed === true);
+      const defaultIdx = Math.max(
+        0,
+        Math.min(
+          defaultItems.length - 1,
+          Number.isInteger(primaryControl?.activeIndex) && Number(primaryControl.activeIndex) >= 0
+            ? Number(primaryControl.activeIndex)
+            : selectedNodeIdx >= 0
+              ? selectedNodeIdx
+              : 0,
+        ),
+      );
+      const selectedTabNode = tabNodeSource[selectedNodeIdx >= 0 ? selectedNodeIdx : defaultIdx] || tabNodeSource[0] || null;
+      const unselectedTabNode = tabNodeSource.find((n) => n !== selectedTabNode) || selectedTabNode;
+      const tabGeometryHtml = tabNodeSource.map((n) => ({
         width: n.rect.w,
         height: n.rect.h,
         flex: '0 0 auto',
@@ -4238,34 +6714,58 @@ function buildHtmlModule() {
               backgroundColor: node.styles.backgroundColor || 'transparent',
               backgroundImage: node.styles.backgroundImage || 'none',
               boxShadow: node.styles.boxShadow || 'none',
+              color: node.styles.color || undefined,
             }
           : {};
-      const htmlTabConst = hasMeasuredTabs
+      const hasMeasuredHtml = tabNodeSource.length >= 2;
+      const htmlTabConst = hasMeasuredHtml
         ? `  const TAB_GEOMETRY = ${JSON.stringify(tabGeometryHtml)};
   const TAB_SELECTED_STYLE = ${JSON.stringify(tabVisualHtml(selectedTabNode))};
   const TAB_UNSELECTED_STYLE = ${JSON.stringify(tabVisualHtml(unselectedTabNode))};`
         : '';
-      const htmlTabStyleApply = hasMeasuredTabs
+      const htmlTabStyleApply = hasMeasuredHtml
         ? `      const tabStyle = Object.assign({}, TAB_GEOMETRY[Math.min(idx, TAB_GEOMETRY.length - 1)] || {}, sel ? TAB_SELECTED_STYLE : TAB_UNSELECTED_STYLE);
-      Object.assign(btn.style, tabStyle);`
-        : '';
+      applyStyleObj(btn, tabStyle);
+      if (sel && opts.accentColor !== DEFAULT_ACCENT_COLOR) {
+        btn.style.backgroundColor = opts.accentColor;
+        btn.style.backgroundImage = 'none';
+        btn.style.borderColor = opts.accentColor;
+      }
+      if (opts.textColor !== DEFAULT_TEXT_COLOR) btn.style.color = opts.textColor;`
+        : `      if (sel && opts.accentColor !== DEFAULT_ACCENT_COLOR) {
+        btn.style.backgroundColor = opts.accentColor;
+        btn.style.borderColor = opts.accentColor;
+      }
+      if (opts.textColor !== DEFAULT_TEXT_COLOR) btn.style.color = opts.textColor;`;
       return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
+const DEFAULT_ITEMS = ${JSON.stringify(defaultItems)};
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
 export function mount${componentName}(container, options = {}) {
 ${htmlTabConst}
   const opts = {
-    items: ${JSON.stringify(defaultItems)},
+    items: DEFAULT_ITEMS,
     activeIndex: ${defaultIdx},
-    accentColor: ${JSON.stringify(safeAccentColor)},
-    surfaceColor: ${JSON.stringify(safeSurfaceBg)},
-    textColor: ${JSON.stringify(safeTextColor)},
+    accentColor: DEFAULT_ACCENT_COLOR,
+    surfaceColor: DEFAULT_SURFACE_COLOR,
+    textColor: DEFAULT_TEXT_COLOR,
     disabled: false,
     onChange: null,
     ...options,
   };
+  let currentIndex = Math.max(0, Math.min(DEFAULT_ITEMS.length - 1, Number(opts.activeIndex) || 0));
+  const applyStyleObj = (el, obj) => {
+    for (const k of Object.keys(obj || {})) {
+      const v = obj[k];
+      if (v === undefined || v === null) continue;
+      el.style[k] = typeof v === 'number' ? v + 'px' : String(v);
+    }
+  };
 
   const root = document.createElement('div');
   root.setAttribute('data-uui-target', '');
-  root.setAttribute('role', 'tablist');
+  root.setAttribute('role', '${isSegmented ? 'group' : 'tablist'}');
   root.setAttribute('aria-label', ${JSON.stringify(structure.ariaLabel || componentName)});
   root.className = '${cssPrefix}';
 
@@ -4276,57 +6776,81 @@ ${htmlTabConst}
 
   let buttons = [];
   const updateIndicator = () => {
-    const activeBtn = buttons[opts.activeIndex];
+    const activeBtn = buttons[currentIndex];
     if (!activeBtn) return;
     indicator.style.width = activeBtn.offsetWidth + 'px';
     indicator.style.transform = 'translateX(' + activeBtn.offsetLeft + 'px)';
+    if (opts.accentColor !== DEFAULT_ACCENT_COLOR) indicator.style.background = opts.accentColor;
+    else indicator.style.background = '';
   };
 
   const selectIndex = (nextIdx, moveFocus = false) => {
     if (opts.disabled || buttons.length === 0) return;
     const len = buttons.length;
-    opts.activeIndex = ((nextIdx % len) + len) % len;
+    currentIndex = ((nextIdx % len) + len) % len;
+    opts.activeIndex = currentIndex;
     buttons.forEach((btn, i) => {
-      const sel = i === opts.activeIndex;
-      btn.setAttribute('aria-selected', String(sel));
+      const sel = i === currentIndex;
+      if (${isSegmented ? 'true' : 'false'}) {
+        btn.setAttribute('aria-pressed', String(sel));
+      } else {
+        btn.setAttribute('aria-selected', String(sel));
+      }
       btn.tabIndex = sel ? 0 : -1;
     });
     updateIndicator();
-    if (moveFocus) buttons[opts.activeIndex]?.focus();
-    if (typeof opts.onChange === 'function') opts.onChange(opts.activeIndex, opts.items[opts.activeIndex]);
+    if (moveFocus) buttons[currentIndex]?.focus();
+    if (typeof opts.onChange === 'function') opts.onChange(currentIndex, (opts.items || DEFAULT_ITEMS)[currentIndex]);
   };
 
   const render = () => {
     root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
     root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
     root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
+    if (opts.surfaceColor !== DEFAULT_SURFACE_COLOR) {
+      root.style.backgroundColor = opts.surfaceColor;
+      root.style.backgroundImage = 'none';
+    } else {
+      root.style.backgroundColor = '';
+      root.style.backgroundImage = '';
+    }
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) root.style.color = opts.textColor;
+    else root.style.color = '';
     for (const b of buttons) b.remove();
     buttons = [];
-    const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : ${JSON.stringify(defaultItems)};
-    opts.activeIndex = Math.max(0, Math.min(list.length - 1, Number(opts.activeIndex) || 0));
+    const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : DEFAULT_ITEMS;
+    currentIndex = Math.max(0, Math.min(list.length - 1, Number(currentIndex) || 0));
+    opts.activeIndex = currentIndex;
     list.forEach((label, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = '${cssPrefix}__tab';
-      btn.setAttribute('role', 'tab');
-      const sel = idx === opts.activeIndex;
-      btn.setAttribute('aria-selected', String(sel));
+      ${isSegmented ? '' : "btn.setAttribute('role', 'tab');"}
+      const sel = idx === currentIndex;
+      if (${isSegmented ? 'true' : 'false'}) {
+        btn.setAttribute('aria-pressed', String(sel));
+      } else {
+        btn.setAttribute('aria-selected', String(sel));
+      }
       btn.tabIndex = sel ? 0 : -1;
       btn.disabled = Boolean(opts.disabled);
 ${htmlTabStyleApply}
       btn.textContent = String(label);
       btn.addEventListener('click', () => selectIndex(idx, false));
       btn.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowRight') { e.preventDefault(); selectIndex(idx + 1, true); }
-        else if (e.key === 'ArrowLeft') { e.preventDefault(); selectIndex(idx - 1, true); }
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); selectIndex(idx + 1, true); }
+        else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); selectIndex(idx - 1, true); }
         else if (e.key === 'Home') { e.preventDefault(); selectIndex(0, true); }
         else if (e.key === 'End') { e.preventDefault(); selectIndex(list.length - 1, true); }
+        else if (${isSegmented ? 'true' : 'false'} && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); selectIndex(idx, false); }
       });
       root.appendChild(btn);
       buttons.push(btn);
     });
-    requestAnimationFrame(updateIndicator);
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(updateIndicator);
   };
+  let rafId = 0;
 
   container.appendChild(root);
   render();
@@ -4334,10 +6858,645 @@ ${htmlTabStyleApply}
   window.addEventListener('resize', onResize);
 
   return {
-    update(next = {}) { Object.assign(opts, next); render(); },
-    renderAt(_t = 0, overrides = {}) { Object.assign(opts, overrides); render(); },
+    update(next = {}) { Object.assign(opts, next); if (next.activeIndex !== undefined) currentIndex = Number(next.activeIndex); render(); },
+    renderAt(_t = 0, overrides = {}) { Object.assign(opts, overrides); if (overrides.activeIndex !== undefined) currentIndex = Number(overrides.activeIndex); render(); },
     resume() {},
-    destroy() { window.removeEventListener('resize', onResize); root.remove(); },
+    destroy() { if (rafId) cancelAnimationFrame(rafId); window.removeEventListener('resize', onResize); root.remove(); },
+  };
+}
+export default mount${componentName};
+`;
+    }
+
+    if (domKind === 'checkbox-group') {
+      const cg = extractCheckboxGroupData();
+      const rootTag = String(structure.rootTag || 'div').toLowerCase() === 'fieldset' ? 'fieldset' : 'div';
+      return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
+let __uuiMountSeq = 0;
+const DEFAULT_ITEMS = ${JSON.stringify(cg.items.map((it) => it.label))};
+const DEFAULT_CHECKED = ${JSON.stringify(cg.items.map((it) => it.checked))};
+const ITEM_DISABLED = ${JSON.stringify(cg.items.map((it) => it.disabled))};
+const ITEM_IDS = ${JSON.stringify(cg.items.map((it) => it.itemId))};
+const LABEL_IDS = ${JSON.stringify(cg.items.map((it) => it.labelId))};
+const LABEL_STYLES = ${JSON.stringify(cg.items.map((it) => it.labelStyle || {}))};
+const INPUT_STYLES = ${JSON.stringify(cg.items.map((it) => it.inputStyle || {}))};
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
+
+export function mount${componentName}(container, options = {}) {
+  const uid = 'uui-${cssPrefix}-' + (++__uuiMountSeq);
+  const opts = {
+    items: DEFAULT_ITEMS,
+    checked: null,
+    defaultChecked: null,
+    accentColor: DEFAULT_ACCENT_COLOR,
+    surfaceColor: DEFAULT_SURFACE_COLOR,
+    textColor: DEFAULT_TEXT_COLOR,
+    disabled: false,
+    onChange: null,
+    ...options,
+  };
+  let stateChecked = (Array.isArray(opts.defaultChecked) && opts.defaultChecked.length > 0
+    ? opts.defaultChecked
+    : Array.isArray(opts.checked) && opts.checked.length > 0
+      ? opts.checked
+      : DEFAULT_CHECKED).slice();
+
+  const root = document.createElement('${rootTag}');
+  root.setAttribute('data-uui-target', '');
+  root.className = '${cssPrefix}';
+
+  const render = () => {
+    root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
+    root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
+    root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
+    if (opts.surfaceColor !== DEFAULT_SURFACE_COLOR) {
+      root.style.backgroundColor = opts.surfaceColor;
+      root.style.backgroundImage = 'none';
+    } else {
+      root.style.backgroundColor = '';
+      root.style.backgroundImage = '';
+    }
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) root.style.color = opts.textColor;
+    else root.style.color = '';
+    root.textContent = '';
+    const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : DEFAULT_ITEMS;
+    if (stateChecked.length < list.length) {
+      stateChecked = list.map((_, i) => Boolean(stateChecked[i]));
+    }
+    const accentCustom = opts.accentColor !== DEFAULT_ACCENT_COLOR;
+    list.forEach((label, idx) => {
+      const inputId = uid + '-' + (ITEM_IDS[idx] || ('checkbox-' + idx));
+      const labelId = uid + '-' + (LABEL_IDS[idx] || ('checkbox-label-' + idx));
+      const labelEl = document.createElement('label');
+      labelEl.id = labelId;
+      labelEl.htmlFor = inputId;
+      labelEl.className = '${cssPrefix}__check-label';
+      Object.assign(labelEl.style, LABEL_STYLES[Math.min(idx, LABEL_STYLES.length - 1)] || {});
+      if (opts.textColor !== DEFAULT_TEXT_COLOR) labelEl.style.color = opts.textColor;
+      const input = document.createElement('input');
+      input.id = inputId;
+      input.type = 'checkbox';
+      input.className = '${cssPrefix}__checkbox';
+      input.checked = Boolean(stateChecked[idx]);
+      input.disabled = Boolean(opts.disabled || ITEM_DISABLED[idx]);
+      Object.assign(input.style, INPUT_STYLES[Math.min(idx, INPUT_STYLES.length - 1)] || {});
+      if (accentCustom) input.style.accentColor = opts.accentColor;
+      input.addEventListener('change', () => {
+        const next = list.map((_, i) => Boolean(stateChecked[i]));
+        next[idx] = Boolean(input.checked);
+        stateChecked = next;
+        if (typeof opts.onChange === 'function') opts.onChange(next.slice());
+      });
+      const textSpan = document.createElement('span');
+      textSpan.textContent = String(label);
+      labelEl.append(input, textSpan);
+      root.appendChild(labelEl);
+    });
+  };
+
+  container.appendChild(root);
+  render();
+  return {
+    update(next = {}) {
+      Object.assign(opts, next);
+      if (next.checked !== undefined && Array.isArray(next.checked)) stateChecked = next.checked.slice();
+      if (next.defaultChecked !== undefined && Array.isArray(next.defaultChecked)) stateChecked = next.defaultChecked.slice();
+      render();
+    },
+    renderAt(_t = 0, overrides = {}) {
+      Object.assign(opts, overrides);
+      if (overrides.checked !== undefined && Array.isArray(overrides.checked)) stateChecked = overrides.checked.slice();
+      render();
+    },
+    resume() {},
+    destroy() { root.remove(); },
+  };
+}
+export default mount${componentName};
+`;
+    }
+
+    if (domKind === 'radiogroup') {
+      const rg = extractRadioGroupData();
+      const selectedIdx = rg.initial;
+      const selectedSource = rg.items[selectedIdx]?.style || rg.items[0]?.style || {};
+      const unselectedSource = rg.items.find((_, idx) => idx !== selectedIdx)?.style || selectedSource;
+      return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
+let __uuiMountSeq = 0;
+const DEFAULT_ITEMS = ${JSON.stringify(rg.items.map((it) => it.label))};
+const ITEM_DISABLED = ${JSON.stringify(rg.items.map((it) => it.disabled))};
+const OPTION_STYLES = ${JSON.stringify(rg.items.map((it) => it.style || {}))};
+const OPTION_WIDTHS = ${JSON.stringify(rg.items.map((it) => it.width))};
+const OPTION_HEIGHTS = ${JSON.stringify(rg.items.map((it) => it.height))};
+const SELECTED_STYLE = ${JSON.stringify(selectedSource)};
+const UNSELECTED_STYLE = ${JSON.stringify(unselectedSource)};
+const DEFAULT_VALUE = ${selectedIdx};
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
+
+export function mount${componentName}(container, options = {}) {
+  const uid = 'uui-${cssPrefix}-' + (++__uuiMountSeq);
+  const opts = {
+    items: DEFAULT_ITEMS,
+    value: DEFAULT_VALUE,
+    defaultValue: DEFAULT_VALUE,
+    accentColor: DEFAULT_ACCENT_COLOR,
+    surfaceColor: DEFAULT_SURFACE_COLOR,
+    textColor: DEFAULT_TEXT_COLOR,
+    disabled: false,
+    onChange: null,
+    ...options,
+  };
+  let current = Number.isFinite(Number(opts.value !== undefined ? opts.value : opts.defaultValue))
+    ? Number(opts.value !== undefined ? opts.value : opts.defaultValue)
+    : DEFAULT_VALUE;
+  const root = document.createElement('div');
+  root.setAttribute('data-uui-target', '');
+  root.setAttribute('role', 'radiogroup');
+  root.setAttribute('aria-label', ${JSON.stringify(structure.ariaLabel || componentName)});
+  root.className = '${cssPrefix}';
+  let buttons = [];
+
+  const styleOption = (btn, idx, selected) => {
+    const width = OPTION_WIDTHS[Math.min(idx, OPTION_WIDTHS.length - 1)];
+    const height = OPTION_HEIGHTS[Math.min(idx, OPTION_HEIGHTS.length - 1)];
+    const base = Object.assign({}, OPTION_STYLES[Math.min(idx, OPTION_STYLES.length - 1)] || {}, selected ? SELECTED_STYLE : UNSELECTED_STYLE);
+    btn.removeAttribute('style');
+    Object.assign(btn.style, base);
+    if (width) { btn.style.width = '100%'; btn.style.maxWidth = width + 'px'; }
+    if (height) btn.style.minHeight = height + 'px';
+    const accentCustom = opts.accentColor !== DEFAULT_ACCENT_COLOR;
+    if (selected && accentCustom) {
+      btn.style.backgroundColor = opts.accentColor;
+      btn.style.backgroundImage = 'none';
+      btn.style.borderColor = opts.accentColor;
+      btn.style.color = '#ffffff';
+    }
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) {
+      btn.style.color = selected && accentCustom ? '#ffffff' : opts.textColor;
+    }
+  };
+
+  const updateSelection = (focusIdx) => {
+    const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : DEFAULT_ITEMS;
+    current = Math.max(0, Math.min(list.length - 1, Number(current) || 0));
+    buttons.forEach((btn, idx) => {
+      const selected = idx === current;
+      btn.setAttribute('aria-checked', String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+      styleOption(btn, idx, selected);
+    });
+    if (focusIdx !== undefined && focusIdx !== null) {
+      const target = buttons[((focusIdx % list.length) + list.length) % list.length];
+      if (target) target.focus();
+    }
+  };
+
+  const selectIndex = (idx, focus = false) => {
+    const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : DEFAULT_ITEMS;
+    if (opts.disabled || list.length === 0) return;
+    const clamped = ((idx % list.length) + list.length) % list.length;
+    if (ITEM_DISABLED[clamped]) return;
+    current = clamped;
+    opts.value = clamped;
+    updateSelection(focus ? clamped : undefined);
+    if (typeof opts.onChange === 'function') opts.onChange(clamped, list[clamped]);
+  };
+
+  const render = () => {
+    root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
+    root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
+    root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
+    if (opts.surfaceColor !== DEFAULT_SURFACE_COLOR) {
+      root.style.backgroundColor = opts.surfaceColor;
+      root.style.backgroundImage = 'none';
+    } else {
+      root.style.backgroundColor = '';
+      root.style.backgroundImage = '';
+    }
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) root.style.color = opts.textColor;
+    else root.style.color = '';
+    root.textContent = '';
+    buttons = [];
+    const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : DEFAULT_ITEMS;
+    current = Math.max(0, Math.min(list.length - 1, Number(current) || 0));
+    list.forEach((label, idx) => {
+      const btn = document.createElement('button');
+      btn.id = uid + '-option-' + idx;
+      btn.type = 'button';
+      btn.setAttribute('role', 'radio');
+      btn.setAttribute('aria-checked', String(idx === current));
+      btn.tabIndex = idx === current ? 0 : -1;
+      btn.disabled = Boolean(opts.disabled || ITEM_DISABLED[idx]);
+      btn.className = '${cssPrefix}__radio';
+      btn.textContent = String(label);
+      styleOption(btn, idx, idx === current);
+      btn.addEventListener('click', () => selectIndex(idx, false));
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); selectIndex(idx + 1, true); }
+        else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); selectIndex(idx - 1, true); }
+        else if (e.key === 'Home') { e.preventDefault(); selectIndex(0, true); }
+        else if (e.key === 'End') { e.preventDefault(); selectIndex(list.length - 1, true); }
+        else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); selectIndex(idx, false); }
+      });
+      root.appendChild(btn);
+      buttons.push(btn);
+    });
+  };
+
+  container.appendChild(root);
+  render();
+  return {
+    update(next = {}) {
+      Object.assign(opts, next);
+      if (next.value !== undefined || next.defaultValue !== undefined) {
+        const raw = next.value !== undefined ? next.value : next.defaultValue;
+        if (Number.isFinite(Number(raw))) current = Number(raw);
+      }
+      render();
+    },
+    renderAt(_t = 0, overrides = {}) {
+      Object.assign(opts, overrides);
+      if (overrides.value !== undefined && Number.isFinite(Number(overrides.value))) current = Number(overrides.value);
+      render();
+    },
+    resume() {},
+    destroy() { root.remove(); },
+  };
+}
+export default mount${componentName};
+`;
+    }
+
+    if (domKind === 'stepper') {
+      const st = extractStepperData();
+      const outputId = st.outputNode?.id || null;
+      const decId = st.decrementNode?.id || null;
+      const incId = st.incrementNode?.id || null;
+      const stepperPlan = createStepperPlan();
+      const measuredScript = stepperPlan.nodes.length > 0 ? buildHtmlMeasuredNodesScript(stepperPlan.nodes) : '';
+      const hasMeasured = stepperPlan.nodes.length > 0;
+      return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
+${measuredScript}
+let __uuiMountSeq = 0;
+const DEC_OUTPUT_ID = ${JSON.stringify(outputId)};
+const DEC_BUTTON_ID = ${JSON.stringify(decId)};
+const INC_BUTTON_ID = ${JSON.stringify(incId)};
+const DEC_ARIA = ${JSON.stringify(st.decrementAria)};
+const INC_ARIA = ${JSON.stringify(st.incrementAria)};
+${hasMeasured ? '' : `const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};`}
+
+export function mount${componentName}(container, options = {}) {
+  const opts = {
+    value: ${st.defaultValue},
+    defaultValue: ${st.defaultValue},
+    min: ${st.min},
+    max: ${st.max},
+    step: ${st.step},
+    unit: ${JSON.stringify(st.unit)},
+    accentColor: DEFAULT_ACCENT_COLOR,
+    surfaceColor: DEFAULT_SURFACE_COLOR,
+    textColor: DEFAULT_TEXT_COLOR,
+    disabled: false,
+    onChange: null,
+    ...options,
+  };
+  let current = Number.isFinite(Number(opts.value !== undefined ? opts.value : opts.defaultValue))
+    ? Number(opts.value !== undefined ? opts.value : opts.defaultValue)
+    : ${st.defaultValue};
+  const root = document.createElement('div');
+  root.setAttribute('data-uui-target', '');
+  root.className = '${cssPrefix}';
+  let hooks = null;
+  let outputEl = null;
+  let decEl = null;
+  let incEl = null;
+
+  const valueLabel = () => String(current) + String(opts.unit || '');
+  const clampValue = (raw) => Math.max(Number(opts.min), Math.min(Number(opts.max), Number(Number(raw).toFixed(6))));
+  const stepBy = (delta) => {
+    if (opts.disabled) return;
+    const next = clampValue(current + delta * Number(opts.step || 1));
+    current = next;
+    opts.value = next;
+    render();
+    if (typeof opts.onChange === 'function') opts.onChange(next);
+  };
+  const render = () => {
+    root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
+    root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
+    root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
+    if (opts.surfaceColor !== DEFAULT_SURFACE_COLOR) {
+      root.style.backgroundColor = opts.surfaceColor;
+      root.style.backgroundImage = 'none';
+    } else {
+      root.style.backgroundColor = '';
+      root.style.backgroundImage = '';
+    }
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) root.style.color = opts.textColor;
+    else root.style.color = '';
+    if (outputEl) {
+      outputEl.textContent = valueLabel();
+      if (typeof outputEl.value === 'string') outputEl.value = valueLabel();
+    }
+    if (decEl) decEl.disabled = Boolean(opts.disabled) || current <= Number(opts.min);
+    if (incEl) incEl.disabled = Boolean(opts.disabled) || current >= Number(opts.max);
+    if (hooks && typeof hooks.applyTheme === 'function') hooks.applyTheme();
+  };
+  if (${hasMeasured ? 'true' : 'false'}) {
+    hooks = mountMeasuredNodes(root, opts, {
+      accentNodeIds: ${JSON.stringify([decId, incId].filter(Boolean))},
+      onElement(node, el) {
+        if (node.id === DEC_OUTPUT_ID) {
+          outputEl = el;
+          if (!el.classList.contains('${cssPrefix}__output')) el.classList.add('${cssPrefix}__output');
+        }
+        if (node.id === DEC_BUTTON_ID) {
+          decEl = el;
+          el.setAttribute('aria-label', DEC_ARIA);
+          el.addEventListener('click', (e) => { e.stopPropagation(); stepBy(-1); });
+        }
+        if (node.id === INC_BUTTON_ID) {
+          incEl = el;
+          el.setAttribute('aria-label', INC_ARIA);
+          el.addEventListener('click', (e) => { e.stopPropagation(); stepBy(1); });
+        }
+      },
+    });
+  } else {
+    const wrap = document.createElement('div');
+    wrap.style.display = 'inline-flex';
+    wrap.style.alignItems = 'center';
+    wrap.style.gap = '12px';
+    const decBtn = document.createElement('button');
+    decBtn.type = 'button';
+    decBtn.className = '${cssPrefix}__step-btn';
+    decBtn.setAttribute('aria-label', DEC_ARIA);
+    decBtn.textContent = '−';
+    decBtn.addEventListener('click', () => stepBy(-1));
+    decEl = decBtn;
+    const out = document.createElement('output');
+    out.className = '${cssPrefix}__output';
+    outputEl = out;
+    const incBtn = document.createElement('button');
+    incBtn.type = 'button';
+    incBtn.className = '${cssPrefix}__step-btn';
+    incBtn.setAttribute('aria-label', INC_ARIA);
+    incBtn.textContent = '+';
+    incBtn.addEventListener('click', () => stepBy(1));
+    incEl = incBtn;
+    wrap.append(decBtn, out, incBtn);
+    root.appendChild(wrap);
+  }
+
+  container.appendChild(root);
+  render();
+  return {
+    update(next = {}) {
+      Object.assign(opts, next);
+      if (next.value !== undefined || next.defaultValue !== undefined) {
+        const raw = next.value !== undefined ? next.value : next.defaultValue;
+        if (Number.isFinite(Number(raw))) current = Number(raw);
+      }
+      render();
+    },
+    renderAt(_t = 0, overrides = {}) {
+      Object.assign(opts, overrides);
+      if (overrides.value !== undefined && Number.isFinite(Number(overrides.value))) current = Number(overrides.value);
+      render();
+    },
+    resume() {},
+    destroy() { root.remove(); },
+  };
+}
+export default mount${componentName};
+`;
+    }
+
+    if (domKind === 'dropdown') {
+      const dd = extractDropdownData();
+      const itemLabels = dd.items.map((it) => it.label);
+      const itemDisabled = dd.items.map((it) => it.disabled);
+      return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
+let __uuiMountSeq = 0;
+const DEFAULT_ITEMS = ${JSON.stringify(itemLabels)};
+const ITEM_DISABLED = ${JSON.stringify(itemDisabled)};
+const DEFAULT_OPEN = ${JSON.stringify(dd.defaultOpen)};
+const DEFAULT_SELECTED = ${dd.defaultSelected};
+const TRIGGER_LABEL = ${JSON.stringify(dd.triggerLabel)};
+const TRIGGER_INDICATOR = ${JSON.stringify(dd.triggerIndicator || null)};
+const TRIGGER_STYLE = ${JSON.stringify({ ...dd.triggerStyle, boxSizing: 'border-box' })};
+const MENU_STYLE = ${JSON.stringify({ ...dd.menuStyle })};
+const ITEM_STYLE = ${JSON.stringify({ ...dd.itemStyle })};
+const MENU_ROLE = ${JSON.stringify(dd.menuRole)};
+const ITEM_ROLE = ${JSON.stringify(dd.itemRole)};
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
+
+export function mount${componentName}(container, options = {}) {
+  const uid = 'uui-${cssPrefix}-' + (++__uuiMountSeq);
+  const opts = {
+    items: DEFAULT_ITEMS,
+    open: DEFAULT_OPEN,
+    defaultOpen: DEFAULT_OPEN,
+    selectedIndex: DEFAULT_SELECTED,
+    accentColor: DEFAULT_ACCENT_COLOR,
+    surfaceColor: DEFAULT_SURFACE_COLOR,
+    textColor: DEFAULT_TEXT_COLOR,
+    disabled: false,
+    onSelect: null,
+    onOpenChange: null,
+    ...options,
+  };
+  let isOpen = typeof opts.open === 'boolean' ? opts.open : Boolean(opts.defaultOpen);
+  let selected = Number.isFinite(Number(opts.selectedIndex)) ? Number(opts.selectedIndex) : DEFAULT_SELECTED;
+  const root = document.createElement('div');
+  root.setAttribute('data-uui-target', '');
+  root.className = '${cssPrefix}';
+
+  const trigger = document.createElement('button');
+  trigger.id = uid + '-trigger';
+  trigger.type = 'button';
+  trigger.className = '${cssPrefix}__dropdown-trigger';
+  Object.assign(trigger.style, TRIGGER_STYLE);
+  const labelSpan = document.createElement('span');
+  labelSpan.textContent = TRIGGER_LABEL;
+  trigger.appendChild(labelSpan);
+  if (TRIGGER_INDICATOR) {
+    const indSpan = document.createElement('span');
+    indSpan.setAttribute('aria-hidden', 'true');
+    indSpan.textContent = TRIGGER_INDICATOR;
+    trigger.appendChild(indSpan);
+  }
+  const menu = document.createElement('div');
+  menu.id = uid + '-menu';
+  menu.setAttribute('role', MENU_ROLE);
+  menu.setAttribute('aria-labelledby', uid + '-trigger');
+  menu.className = '${cssPrefix}__dropdown-menu';
+  Object.assign(menu.style, MENU_STYLE);
+  root.append(trigger, menu);
+
+  let itemEls = [];
+  const setOpenState = (next, focusTrigger) => {
+    isOpen = Boolean(next);
+    opts.open = isOpen;
+    if (focusTrigger) trigger.focus();
+    if (typeof opts.onOpenChange === 'function') opts.onOpenChange(isOpen);
+  };
+  const focusItem = (idx) => {
+    if (itemEls.length === 0) return;
+    const target = itemEls[((idx % itemEls.length) + itemEls.length) % itemEls.length];
+    if (target) target.focus();
+  };
+  const selectItem = (idx) => {
+    const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : DEFAULT_ITEMS;
+    if (opts.disabled || ITEM_DISABLED[idx] || !list[idx]) return;
+    selected = idx;
+    opts.selectedIndex = idx;
+    setOpenState(false, true);
+    render();
+    if (typeof opts.onSelect === 'function') opts.onSelect(idx, list[idx]);
+  };
+
+  const renderItems = () => {
+    menu.textContent = '';
+    itemEls = [];
+    const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : DEFAULT_ITEMS;
+    list.forEach((label, idx) => {
+      const btn = document.createElement('button');
+      btn.id = uid + '-item-' + idx;
+      btn.type = 'button';
+      btn.setAttribute('role', ITEM_ROLE);
+      btn.setAttribute('aria-selected', String(idx === selected));
+      btn.disabled = Boolean(opts.disabled || ITEM_DISABLED[idx]);
+      btn.className = '${cssPrefix}__dropdown-item';
+      Object.assign(btn.style, ITEM_STYLE);
+      if (idx === selected) {
+        if (opts.accentColor !== DEFAULT_ACCENT_COLOR) {
+          btn.style.backgroundColor = opts.accentColor;
+          btn.style.backgroundImage = 'none';
+          btn.style.color = '#ffffff';
+        } else {
+          btn.style.outline = '2px solid ' + opts.accentColor;
+          btn.style.outlineOffset = '-2px';
+        }
+      }
+      if (opts.textColor !== DEFAULT_TEXT_COLOR && !(idx === selected && opts.accentColor !== DEFAULT_ACCENT_COLOR)) {
+        btn.style.color = opts.textColor;
+      }
+      btn.textContent = String(label);
+      btn.addEventListener('click', () => selectItem(idx));
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectItem(idx); }
+      });
+      menu.appendChild(btn);
+      itemEls.push(btn);
+    });
+  };
+
+  const render = () => {
+    root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
+    root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
+    root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) root.style.color = opts.textColor;
+    else root.style.color = '';
+    trigger.disabled = Boolean(opts.disabled);
+    trigger.setAttribute('aria-haspopup', MENU_ROLE);
+    trigger.setAttribute('aria-expanded', String(isOpen));
+    trigger.setAttribute('aria-controls', uid + '-menu');
+    Object.assign(trigger.style, TRIGGER_STYLE);
+    if (opts.accentColor !== DEFAULT_ACCENT_COLOR) trigger.style.borderColor = opts.accentColor;
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) trigger.style.color = opts.textColor;
+    Object.assign(menu.style, MENU_STYLE);
+    if (opts.surfaceColor !== DEFAULT_SURFACE_COLOR) {
+      menu.style.backgroundColor = opts.surfaceColor;
+      menu.style.backgroundImage = 'none';
+    }
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) menu.style.color = opts.textColor;
+    menu.hidden = !isOpen;
+    menu.style.display = isOpen ? '' : 'none';
+    renderItems();
+  };
+
+  trigger.addEventListener('click', () => {
+    if (opts.disabled) return;
+    setOpenState(!isOpen);
+    render();
+  });
+  trigger.addEventListener('keydown', (e) => {
+    if (opts.disabled) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!isOpen) { setOpenState(true); render(); }
+      focusItem(0);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!isOpen) { setOpenState(true); render(); }
+      const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : DEFAULT_ITEMS;
+      focusItem(list.length - 1);
+    } else if (e.key === 'Escape' && isOpen) {
+      e.preventDefault();
+      setOpenState(false);
+      render();
+    }
+  });
+  menu.addEventListener('keydown', (e) => {
+    const activeIdx = itemEls.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') { e.preventDefault(); focusItem(activeIdx < 0 ? 0 : activeIdx + 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); focusItem(activeIdx < 0 ? itemEls.length - 1 : activeIdx - 1); }
+    else if (e.key === 'Home') { e.preventDefault(); focusItem(0); }
+    else if (e.key === 'End') { e.preventDefault(); focusItem(itemEls.length - 1); }
+    else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpenState(false, true);
+      render();
+    }
+  });
+  const onDocPointerDown = (e) => {
+    if (!isOpen) return;
+    if (!root.contains(e.target)) {
+      setOpenState(false);
+      render();
+    }
+  };
+  const onDocKeyDown = (e) => {
+    if (isOpen && e.key === 'Escape') {
+      setOpenState(false, true);
+      render();
+    }
+  };
+  document.addEventListener('pointerdown', onDocPointerDown, true);
+  document.addEventListener('keydown', onDocKeyDown);
+
+  container.appendChild(root);
+  render();
+  return {
+    update(next = {}) {
+      Object.assign(opts, next);
+      if (typeof next.open === 'boolean') isOpen = next.open;
+      if (typeof next.defaultOpen === 'boolean' && next.open === undefined) isOpen = next.defaultOpen;
+      if (next.selectedIndex !== undefined && Number.isFinite(Number(next.selectedIndex))) selected = Number(next.selectedIndex);
+      render();
+    },
+    renderAt(_t = 0, overrides = {}) {
+      Object.assign(opts, overrides);
+      if (typeof overrides.open === 'boolean') isOpen = overrides.open;
+      if (overrides.selectedIndex !== undefined && Number.isFinite(Number(overrides.selectedIndex))) selected = Number(overrides.selectedIndex);
+      render();
+    },
+    resume() {},
+    destroy() {
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
+      document.removeEventListener('keydown', onDocKeyDown);
+      root.remove();
+    },
   };
 }
 export default mount${componentName};
@@ -4353,6 +7512,24 @@ export default mount${componentName};
           primaryControl?.checked !== undefined
             ? Boolean(primaryControl.checked)
             : primarySwitchHtml.ariaChecked === true;
+        const toggleLabelNodeHtml =
+          (primarySwitchHtml.labelNodeId && measuredNodePlan.byId.get(primarySwitchHtml.labelNodeId)) ||
+          measuredNodePlan.nodes.find(
+            (n) =>
+              n.id !== primarySwitchHtml.id &&
+              n.text &&
+              n.text.trim() === String(defaultLabel).trim() &&
+              n.tag !== 'input' &&
+              n.tag !== 'button',
+          ) ||
+          measuredNodePlan.nodes.find(
+            (n) =>
+              n.id !== primarySwitchHtml.id &&
+              n.text &&
+              n.text.trim() === String(defaultLabel).trim(),
+          ) ||
+          null;
+        const toggleLabelNodeIdHtml = toggleLabelNodeHtml?.id || null;
         const measuredScript = buildHtmlMeasuredNodesScript(measuredNodePlan.nodes);
         return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
 ${measuredScript}
@@ -4371,17 +7548,31 @@ export function mount${componentName}(container, options = {}) {
   const root = document.createElement('div');
   root.setAttribute('data-uui-target', '');
   root.className = '${cssPrefix}';
-  const mountHooks = mountMeasuredNodes(root, {}, {
+  const mountHooks = mountMeasuredNodes(root, opts, {
     initialChecked: { ${JSON.stringify(primarySwitchHtml.id)}: Boolean(opts.checked) },
     onCheckedChange: (id, next) => {
       opts.checked = next;
       if (typeof opts.onChange === 'function') opts.onChange(next);
     },
   });
+  const primarySwitchEl = mountHooks.elements.get(${JSON.stringify(primarySwitchHtml.id)}) || null;
+  const labelEl = ${toggleLabelNodeIdHtml ? `mountHooks.elements.get(${JSON.stringify(toggleLabelNodeIdHtml)}) || null` : 'null'};
   const render = () => {
     root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
     root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
     root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
+    if (opts.surfaceColor !== DEFAULT_SURFACE_COLOR) {
+      root.style.backgroundColor = opts.surfaceColor;
+      root.style.backgroundImage = 'none';
+    } else {
+      root.style.backgroundColor = '';
+      root.style.backgroundImage = '';
+    }
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) root.style.color = opts.textColor;
+    else root.style.color = '';
+    if (primarySwitchEl) primarySwitchEl.setAttribute('aria-checked', String(Boolean(opts.checked)));
+    if (labelEl) labelEl.textContent = String(opts.label || '');
+    if (typeof mountHooks.applyTheme === 'function') mountHooks.applyTheme();
   };
   container.appendChild(root);
   render();
@@ -4455,137 +7646,146 @@ export default mount${componentName};
     }
 
     if (domKind === 'accordion') {
-      const defaultItems = extractDefaultAccordionItems();
-      const findAccContainer = (trigger) => {
-        const candidates = measuredNodes.filter(
-          (n) =>
-            n.id !== trigger.id &&
-            n.rect.w >= trigger.rect.w - 1 &&
-            n.rect.h >= trigger.rect.h - 1 &&
-            n.rect.x <= trigger.rect.x + 1 &&
-            n.rect.y <= trigger.rect.y + 1 &&
-            n.rect.x + n.rect.w >= trigger.rect.x + trigger.rect.w - 1 &&
-            n.rect.y + n.rect.h >= trigger.rect.y + trigger.rect.h - 1,
-        );
-        candidates.sort((a, b) => a.rect.w * a.rect.h - b.rect.w * b.rect.h);
-        return candidates[0] || null;
-      };
-      const accTriggerStyles = measuredAccordionTriggers.map((n) => ({
-        width: '100%',
-        boxSizing: 'border-box',
-        appearance: 'none',
-        margin: 0,
-        cursor: 'pointer',
-        ...n.styles,
-        display: n.styles.display || 'flex',
-        alignItems: n.styles.alignItems || 'center',
-        justifyContent: n.styles.justifyContent || 'space-between',
-      }));
-      const accItemStyles = measuredAccordionTriggers.map((n) => {
-        const container = findAccContainer(n);
-        if (!container) return null;
-        return {
-          backgroundColor: container.styles.backgroundColor,
-          backgroundImage: container.styles.backgroundImage,
-          border: container.styles.border,
-          borderRadius: container.styles.borderRadius,
-          boxShadow: container.styles.boxShadow,
-          overflow: container.styles.overflow,
-        };
-      });
-      const accPanelStyles = defaultItems.map((item, idx) => {
-        const trig = measuredAccordionTriggers[idx];
-        const match = measuredNodes.find(
-          (n) =>
-            n.text &&
-            n.text.length > 2 &&
-            n.text !== item.title &&
-            (n.text === item.content || (n.rect.y >= (trig?.rect.y ?? 0) && item.content && item.content.includes(n.text))),
-        );
-        return match ? match.styles : null;
-      });
-      const accOpenIdx = (() => {
-        if (typeof primaryControl?.activeIndex === 'number' && primaryControl.activeIndex >= 0) {
-          return Math.min(defaultItems.length - 1, primaryControl.activeIndex);
-        }
-        const activeTriggerIdx = measuredAccordionTriggers.findIndex((n) => n.ariaExpanded === true);
-        return activeTriggerIdx >= 0 ? activeTriggerIdx : 0;
-      })();
+      const acc = extractAccordionData();
       return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
-const DEFAULT_ITEMS = ${JSON.stringify(defaultItems)};
-const ITEM_STYLES = ${JSON.stringify(accItemStyles)};
-const TRIGGER_STYLES = ${JSON.stringify(accTriggerStyles)};
-const PANEL_STYLES = ${JSON.stringify(accPanelStyles)};
+let __uuiMountSeq = 0;
+const DEFAULT_ITEMS = ${JSON.stringify(acc.configItems.map((it) => ({ title: it.title, content: it.content })))};
+const DEFAULT_INDICATORS = ${JSON.stringify(acc.configItems.map((it) => it.indicator || null))};
+const DEFAULT_EXPANDED = ${JSON.stringify(acc.expandedIndices)};
+const ITEM_STYLES = ${JSON.stringify(acc.itemStyles)};
+const TRIGGER_STYLES = ${JSON.stringify(acc.triggerStyles)};
+const PANEL_STYLES = ${JSON.stringify(acc.panelStyles)};
+const INDICATOR_STYLES = ${JSON.stringify(acc.indicatorStyles)};
+const INDICATOR_OPEN = ${JSON.stringify(acc.indicatorOpen)};
+const INDICATOR_CLOSED = ${JSON.stringify(acc.indicatorClosed)};
+const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};
 
 export function mount${componentName}(container, options = {}) {
+  const uid = 'uui-${cssPrefix}-' + (++__uuiMountSeq);
   const opts = {
     items: DEFAULT_ITEMS,
-    openIndex: ${accOpenIdx},
-    accentColor: ${JSON.stringify(safeAccentColor)},
-    surfaceColor: ${JSON.stringify(safeSurfaceBg)},
-    textColor: ${JSON.stringify(safeTextColor)},
+    expanded: null,
+    defaultExpanded: DEFAULT_EXPANDED,
+    allowMultiple: ${JSON.stringify(acc.allowMultiple)},
+    accentColor: DEFAULT_ACCENT_COLOR,
+    surfaceColor: DEFAULT_SURFACE_COLOR,
+    textColor: DEFAULT_TEXT_COLOR,
     disabled: false,
+    onToggle: null,
     onChange: null,
     ...options,
   };
-  let openIndex = opts.openIndex !== undefined ? opts.openIndex : ${accOpenIdx};
-  const baseId = '${cssPrefix}-' + Math.random().toString(36).slice(2, 8);
+  let openIndices = (Array.isArray(opts.expanded) ? opts.expanded : Array.isArray(opts.defaultExpanded) ? opts.defaultExpanded : DEFAULT_EXPANDED)
+    .filter((v, i, arr) => Number.isInteger(v) && v >= 0 && arr.indexOf(v) === i);
   const root = document.createElement('div');
   root.setAttribute('data-uui-target', '');
   root.className = '${cssPrefix}';
 
-  const normalizeItems = () => {
+  const normalize = () => {
     const list = Array.isArray(opts.items) && opts.items.length > 0 ? opts.items : DEFAULT_ITEMS;
     return list.map((item) => (typeof item === 'string' ? { title: item, content: '' } : item));
   };
+  const toggleIndex = (idx) => {
+    if (opts.disabled) return;
+    let next;
+    if (opts.allowMultiple) {
+      next = openIndices.includes(idx)
+        ? openIndices.filter((i) => i !== idx)
+        : openIndices.concat([idx]).sort((a, b) => a - b);
+    } else {
+      next = openIndices.length === 1 && openIndices[0] === idx ? [] : [idx];
+    }
+    openIndices = next;
+    opts.expanded = next.slice();
+    render();
+    if (typeof opts.onToggle === 'function') opts.onToggle(idx, next.slice());
+    if (typeof opts.onChange === 'function') opts.onChange(next.slice());
+  };
 
   const render = () => {
+    const activeId = document.activeElement && root.contains(document.activeElement) ? document.activeElement.id : null;
     root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
     root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
     root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
-    root.textContent = '';
-    const list = normalizeItems();
-    if (openIndex !== null && openIndex !== undefined) {
-      openIndex = Math.max(0, Math.min(list.length - 1, Number(openIndex)));
+    if (opts.surfaceColor !== DEFAULT_SURFACE_COLOR) {
+      root.style.backgroundColor = opts.surfaceColor;
+      root.style.backgroundImage = 'none';
+    } else {
+      root.style.backgroundColor = '';
+      root.style.backgroundImage = '';
     }
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) root.style.color = opts.textColor;
+    else root.style.color = '';
+    root.textContent = '';
+    const list = normalize();
+    openIndices = openIndices.filter((idx) => idx >= 0 && idx < list.length);
+    const accentCustom = opts.accentColor !== DEFAULT_ACCENT_COLOR;
+    const surfaceCustom = opts.surfaceColor !== DEFAULT_SURFACE_COLOR;
+    const textCustom = opts.textColor !== DEFAULT_TEXT_COLOR;
     list.forEach((item, idx) => {
-      const isOpen = openIndex === idx;
+      const isOpen = openIndices.includes(idx);
       const itemEl = document.createElement('div');
       itemEl.className = '${cssPrefix}__item';
-      if (ITEM_STYLES[idx]) Object.assign(itemEl.style, ITEM_STYLES[idx]);
-      const panelId = baseId + '-panel-' + idx;
+      if (ITEM_STYLES[idx]) {
+        Object.assign(itemEl.style, ITEM_STYLES[idx]);
+        if (surfaceCustom) {
+          itemEl.style.backgroundColor = opts.surfaceColor;
+          itemEl.style.backgroundImage = 'none';
+        }
+      }
+      const triggerId = uid + '-trigger-' + idx;
+      const panelId = uid + '-panel-' + idx;
       const trig = document.createElement('button');
+      trig.id = triggerId;
       trig.type = 'button';
       trig.className = '${cssPrefix}__trigger';
       trig.setAttribute('aria-expanded', String(isOpen));
       trig.setAttribute('aria-controls', panelId);
       trig.disabled = Boolean(opts.disabled);
-      if (TRIGGER_STYLES[idx]) Object.assign(trig.style, TRIGGER_STYLES[idx]);
+      if (TRIGGER_STYLES[idx]) {
+        Object.assign(trig.style, TRIGGER_STYLES[idx]);
+        if (textCustom) trig.style.color = opts.textColor;
+      }
       const titleSpan = document.createElement('span');
       titleSpan.textContent = String(item.title || '');
       const chev = document.createElement('span');
       chev.setAttribute('aria-hidden', 'true');
       chev.className = '${cssPrefix}__chevron';
-      chev.textContent = '▾';
+      if (INDICATOR_STYLES[idx]) Object.assign(chev.style, INDICATOR_STYLES[idx]);
+      if (accentCustom) chev.style.color = opts.accentColor;
+      chev.textContent = typeof item.indicator === 'string' && item.indicator.length > 0
+        ? item.indicator
+        : (isOpen ? INDICATOR_OPEN : INDICATOR_CLOSED);
       trig.append(titleSpan, chev);
-      trig.addEventListener('click', () => {
-        if (opts.disabled) return;
-        openIndex = openIndex === idx ? null : idx;
-        render();
-        if (typeof opts.onChange === 'function') opts.onChange(openIndex);
+      trig.addEventListener('click', () => toggleIndex(idx));
+      trig.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleIndex(idx);
+        }
       });
       itemEl.appendChild(trig);
       if (isOpen) {
         const panel = document.createElement('div');
         panel.id = panelId;
         panel.setAttribute('role', 'region');
+        panel.setAttribute('aria-labelledby', triggerId);
         panel.className = '${cssPrefix}__panel';
-        if (PANEL_STYLES[idx]) Object.assign(panel.style, PANEL_STYLES[idx]);
+        if (PANEL_STYLES[idx]) {
+          Object.assign(panel.style, PANEL_STYLES[idx]);
+          if (textCustom) panel.style.color = opts.textColor;
+        }
         panel.textContent = String(item.content || '');
         itemEl.appendChild(panel);
       }
       root.appendChild(itemEl);
     });
+    if (activeId) {
+      const restored = document.getElementById(activeId);
+      if (restored && root.contains(restored) && typeof restored.focus === 'function') restored.focus();
+    }
   };
 
   container.appendChild(root);
@@ -4593,12 +7793,13 @@ export function mount${componentName}(container, options = {}) {
   return {
     update(next = {}) {
       Object.assign(opts, next);
-      if (next.openIndex !== undefined) openIndex = next.openIndex;
+      if (Array.isArray(next.expanded)) openIndices = next.expanded.slice();
+      if (Array.isArray(next.defaultExpanded) && next.expanded === undefined) openIndices = next.defaultExpanded.slice();
       render();
     },
     renderAt(_t = 0, overrides = {}) {
       Object.assign(opts, overrides);
-      if (overrides.openIndex !== undefined) openIndex = overrides.openIndex;
+      if (Array.isArray(overrides.expanded)) openIndices = overrides.expanded.slice();
       render();
     },
     resume() {},
@@ -4613,7 +7814,24 @@ export default mount${componentName};
       const defaultLabel = primaryControl?.labels?.[0] || slots.title || 'Value';
       const percentText = measuredNodes.find((n) => /^\d+(?:\.\d+)?%$/.test(n.text))?.text || '';
       const sliderUnit = percentText ? '%' : '';
-      const sliderDefault = percentText ? Number.parseFloat(percentText) : 50;
+      const sliderDefault =
+        primaryControl?.value !== undefined && Number.isFinite(Number(primaryControl.value))
+          ? Number(primaryControl.value)
+          : percentText
+            ? Number.parseFloat(percentText)
+            : 50;
+      const sliderMin =
+        primaryControl?.min !== null && primaryControl?.min !== undefined && Number.isFinite(Number(primaryControl.min))
+          ? Number(primaryControl.min)
+          : 0;
+      const sliderMax =
+        primaryControl?.max !== null && primaryControl?.max !== undefined && Number.isFinite(Number(primaryControl.max))
+          ? Number(primaryControl.max)
+          : 100;
+      const sliderStep =
+        primaryControl?.step !== null && primaryControl?.step !== undefined && Number(primaryControl.step) > 0
+          ? Number(primaryControl.step)
+          : 1;
       const sliderLabelNode =
         measuredNodes.find((n) => n.text === defaultLabel) ||
         measuredNodes.find((n) => n.text && !/^\d+(?:\.\d+)?%$/.test(n.text));
@@ -4624,9 +7842,9 @@ const SLIDER_VALUE_STYLE = ${JSON.stringify(sliderValueNode?.styles || {})};
 export function mount${componentName}(container, options = {}) {
   const opts = {
     value: ${Number.isFinite(sliderDefault) ? sliderDefault : 50},
-    min: 0,
-    max: 100,
-    step: 1,
+    min: ${sliderMin},
+    max: ${sliderMax},
+    step: ${sliderStep},
     label: ${JSON.stringify(defaultLabel)},
     accentColor: ${JSON.stringify(safeAccentColor)},
     surfaceColor: ${JSON.stringify(safeSurfaceBg)},
@@ -4735,14 +7953,68 @@ export default mount${componentName};
     const rawGeneralRootTagHtml = String(structure.rootTag || 'div').toLowerCase();
     const generalRootTagHtml = allowedGeneralRootTagsHtml.has(rawGeneralRootTagHtml) ? rawGeneralRootTagHtml : 'div';
     const htmlRootTagExpr = isButtonRootHtml ? 'button' : generalRootTagHtml;
-    if (measuredNodePlan.nodes.length > 0) {
-      const measuredScript = buildHtmlMeasuredNodesScript(measuredNodePlan.nodes);
-      return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
-${measuredScript}
-
-export function mount${componentName}(container, options = {}) {
-  const opts = {
-    title: ${JSON.stringify(slots.title || componentName)},
+    const htmlPointerEffect = pointerEffectKind;
+    const htmlPointerScript =
+      htmlPointerEffect !== 'none'
+        ? `  const POINTER_EFFECT = ${JSON.stringify(htmlPointerEffect)};
+  const TILT_DIR_X = ${tiltDirXDefault};
+  const TILT_DIR_Y = ${tiltDirYDefault};
+  const MAGNET_RANGE_X = ${magnetRangeXDefault};
+  const MAGNET_RANGE_Y = ${magnetRangeYDefault};
+  const MAGNET_DIR_X = ${magnetDirXDefault};
+  const MAGNET_DIR_Y = ${magnetDirYDefault};
+  let pointerTransform = 'none';
+  const prefersReducedNow = () => {
+    if (typeof opts.reducedMotion === 'boolean') return opts.reducedMotion;
+    try {
+      return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    } catch {
+      return false;
+    }
+  };
+  const handlePointerMove = (e) => {
+    if (POINTER_EFFECT === 'none' || !opts.interactive || opts.disabled || prefersReducedNow()) return;
+    const r = root.getBoundingClientRect();
+    const nx = (e.clientX - r.left) / Math.max(1, r.width) - 0.5;
+    const ny = (e.clientY - r.top) / Math.max(1, r.height) - 0.5;
+    if (POINTER_EFFECT === 'tilt') {
+      const rotY = nx * 2 * Number(opts.tiltDegrees) * (TILT_DIR_X || 1);
+      const rotX = ny * 2 * Number(opts.tiltDegrees) * (TILT_DIR_Y || -1);
+      pointerTransform = 'perspective(700px) rotateX(' + rotX.toFixed(2) + 'deg) rotateY(' + rotY.toFixed(2) + 'deg)';
+    } else if (POINTER_EFFECT === 'magnetic') {
+      const dx = nx * MAGNET_RANGE_X * Number(opts.magnetStrength) * (MAGNET_DIR_X || 1);
+      const dy = ny * MAGNET_RANGE_Y * Number(opts.magnetStrength) * (MAGNET_DIR_Y || 1);
+      pointerTransform = 'translate3d(' + dx.toFixed(2) + 'px, ' + dy.toFixed(2) + 'px, 0)';
+    }
+    root.style.transform = pointerTransform;
+  };
+  const handlePointerLeave = () => {
+    pointerTransform = 'none';
+    if (POINTER_EFFECT !== 'none') root.style.transform = 'none';
+  };
+  root.addEventListener('pointermove', handlePointerMove);
+  root.addEventListener('pointerleave', handlePointerLeave);
+`
+        : '';
+    const htmlPointerCleanup =
+      htmlPointerEffect !== 'none'
+        ? `root.removeEventListener('pointermove', handlePointerMove);
+      root.removeEventListener('pointerleave', handlePointerLeave);`
+        : '';
+    const htmlPointerStyleLine = htmlPointerEffect !== 'none' ? `root.style.transform = pointerTransform;` : '';
+    const htmlFormSubmitScript =
+      generalRootTagHtml === 'form'
+        ? `root.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (typeof opts.onSubmit !== 'function') return;
+    const vals = {};
+    try {
+      new FormData(root).forEach((v, k) => { vals[k] = String(v); });
+    } catch {}
+    opts.onSubmit(vals);
+  });`
+        : '';
+    const htmlGeneralOpts = `    title: ${JSON.stringify(slots.title || componentName)},
     subtitle: ${JSON.stringify(slots.subtitle || '')},
     accentColor: ${JSON.stringify(safeAccentColor)},
     surfaceColor: ${JSON.stringify(safeSurfaceBg)},
@@ -4750,6 +8022,42 @@ export function mount${componentName}(container, options = {}) {
     interactive: true,
     disabled: false,
     onClick: null,
+    onAction: null,
+    onSubmit: null,
+    tiltDegrees: ${defaultTiltDegrees},
+    magnetStrength: 1,
+    reducedMotion: undefined,`;
+    const htmlGeneralRenderBody = `    root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
+    root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
+    root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
+    if (opts.surfaceColor !== DEFAULT_SURFACE_COLOR) {
+      root.style.backgroundColor = opts.surfaceColor;
+      root.style.backgroundImage = 'none';
+    } else {
+      root.style.backgroundColor = '';
+      root.style.backgroundImage = '';
+    }
+    if (opts.textColor !== DEFAULT_TEXT_COLOR) root.style.color = opts.textColor;
+    else root.style.color = '';
+    if (${isButtonRootHtml ? 'true' : 'false'} && opts.accentColor !== DEFAULT_ACCENT_COLOR) {
+      root.style.backgroundColor = opts.accentColor;
+      root.style.backgroundImage = 'none';
+      root.style.borderColor = opts.accentColor;
+    } else if (${isButtonRootHtml ? 'true' : 'false'}) {
+      root.style.backgroundColor = '';
+      root.style.backgroundImage = '';
+      root.style.borderColor = '';
+    }
+    root.className = opts.interactive ? '${cssPrefix}${isButtonRootHtml ? '' : ` ${cssPrefix}--interactive`}' : '${cssPrefix}';
+    ${htmlPointerStyleLine}`;
+    if (measuredNodePlan.nodes.length > 0) {
+      const measuredScript = buildHtmlMeasuredNodesScript(measuredNodePlan.nodes);
+      return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
+${measuredScript}
+
+export function mount${componentName}(container, options = {}) {
+  const opts = {
+${htmlGeneralOpts}
     ...options,
   };
   const root = document.createElement('${htmlRootTagExpr}');
@@ -4759,15 +8067,17 @@ export function mount${componentName}(container, options = {}) {
   ${structure.ariaLabel ? `root.setAttribute('aria-label', ${JSON.stringify(structure.ariaLabel)});` : ''}
   root.className = '${cssPrefix}${isButtonRootHtml ? '' : ` ${cssPrefix}--interactive`}';
   const handleRootClick = () => {
-    if (opts.interactive && !opts.disabled && typeof opts.onClick === 'function') opts.onClick();
+    if (!opts.interactive || opts.disabled) return;
+    if (typeof opts.onClick === 'function') opts.onClick();
+    if (typeof opts.onAction === 'function') opts.onAction();
   };
   root.addEventListener('click', handleRootClick);
-  const hooks = mountMeasuredNodes(root, {});
+  ${htmlFormSubmitScript}
+${htmlPointerScript}
+  const hooks = mountMeasuredNodes(root, opts, {});
   const render = () => {
-    root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
-    root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
-    root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
-    root.className = opts.interactive ? '${cssPrefix}${isButtonRootHtml ? '' : ` ${cssPrefix}--interactive`}' : '${cssPrefix}';
+${htmlGeneralRenderBody}
+    if (hooks && typeof hooks.applyTheme === 'function') hooks.applyTheme();
   };
   container.appendChild(root);
   render();
@@ -4776,23 +8086,23 @@ export function mount${componentName}(container, options = {}) {
     update(next = {}) { Object.assign(opts, next); render(); },
     renderAt(t = 0, overrides = {}) { Object.assign(opts, overrides); hooks.applyTime(t); render(); },
     resume() { hooks.applyTime(undefined); },
-    destroy() { root.remove(); },
+    destroy() {
+      root.removeEventListener('click', handleRootClick);
+      ${htmlPointerCleanup}
+      root.remove();
+    },
   };
 }
 export default mount${componentName};
 `;
     }
     return `// Standalone ESM component generated by unmake-ui v3.0 (${componentName})
+${measuredNodePlan.nodes.length > 0 ? '' : `const DEFAULT_ACCENT_COLOR = ${JSON.stringify(DEFAULT_ACCENT_COLOR)};
+const DEFAULT_SURFACE_COLOR = ${JSON.stringify(DEFAULT_SURFACE_COLOR)};
+const DEFAULT_TEXT_COLOR = ${JSON.stringify(DEFAULT_TEXT_COLOR)};`}
 export function mount${componentName}(container, options = {}) {
   const opts = {
-    title: ${JSON.stringify(slots.title || componentName)},
-    subtitle: ${JSON.stringify(slots.subtitle || '')},
-    accentColor: ${JSON.stringify(safeAccentColor)},
-    surfaceColor: ${JSON.stringify(safeSurfaceBg)},
-    textColor: ${JSON.stringify(safeTextColor)},
-    interactive: true,
-    disabled: false,
-    onClick: null,
+${htmlGeneralOpts}
     ...options,
   };
   const root = document.createElement('${htmlRootTagExpr}');
@@ -4815,11 +8125,15 @@ export function mount${componentName}(container, options = {}) {
     root.append(bar, titleEl, subEl);
   }
 
+${htmlPointerScript}
+  const handleRootClick = () => {
+    if (!opts.interactive || opts.disabled) return;
+    if (typeof opts.onClick === 'function') opts.onClick();
+    if (typeof opts.onAction === 'function') opts.onAction();
+  };
+  root.addEventListener('click', handleRootClick);
   const render = () => {
-    root.style.setProperty('--${cssPrefix}-accent', String(opts.accentColor));
-    root.style.setProperty('--${cssPrefix}-surface', String(opts.surfaceColor));
-    root.style.setProperty('--${cssPrefix}-text', String(opts.textColor));
-    root.className = opts.interactive ? '${cssPrefix}${isButtonRootHtml ? '' : ` ${cssPrefix}--interactive`}' : '${cssPrefix}';
+${htmlGeneralRenderBody}
     root.disabled = Boolean(opts.disabled);
     if (${isButtonRootHtml ? 'true' : 'false'}) {
       root.textContent = String(opts.title || '');
@@ -4829,9 +8143,6 @@ export function mount${componentName}(container, options = {}) {
       subEl.style.display = opts.subtitle ? '' : 'none';
     }
   };
-  root.addEventListener('click', () => {
-    if (opts.interactive && !opts.disabled && typeof opts.onClick === 'function') opts.onClick();
-  });
   container.appendChild(root);
   render();
 
@@ -4839,7 +8150,11 @@ export function mount${componentName}(container, options = {}) {
     update(next = {}) { Object.assign(opts, next); render(); },
     renderAt(_t = 0, overrides = {}) { Object.assign(opts, overrides); render(); },
     resume() {},
-    destroy() { root.remove(); },
+    destroy() {
+      root.removeEventListener('click', handleRootClick);
+      ${htmlPointerCleanup}
+      root.remove();
+    },
   };
 }
 export default mount${componentName};
@@ -4914,6 +8229,8 @@ function evalSpring(tSec, stiffness, damping, mass) {
 
 function sampleTrajectory(tr, tSec, durSec, stiffness, damping, useSpring) {
   const kfs = tr.keyframes || [];
+  const rm = tr.rotationalMotion || null;
+  const hasRotKeyframes = kfs.some((kf) => typeof kf.rotationDeg === 'number');
   if (!useSpring && kfs.length >= 2) {
     const tFirst = kfs[0].t;
     const tLast = kfs[kfs.length - 1].t;
@@ -4925,6 +8242,14 @@ function sampleTrajectory(tr, tSec, durSec, stiffness, damping, useSpring) {
     const a = kfs[hi - 1];
     const b = kfs[hi];
     const u = Math.max(0, Math.min(1, (targetT - a.t) / Math.max(1e-5, b.t - a.t)));
+    let rotationDeg = 0;
+    if (hasRotKeyframes) {
+      const ra = typeof a.rotationDeg === 'number' ? a.rotationDeg : 0;
+      const rb = typeof b.rotationDeg === 'number' ? b.rotationDeg : 0;
+      rotationDeg = ra + (rb - ra) * u;
+    } else if (rm) {
+      rotationDeg = rm.angular_vel_deg_s * tSec * (rm.direction >= 0 ? 1 : -1);
+    }
     return {
       x: a.x + (b.x - a.x) * u,
       y: a.y + (b.y - a.y) * u,
@@ -4932,6 +8257,7 @@ function sampleTrajectory(tr, tSec, durSec, stiffness, damping, useSpring) {
       h: a.h + (b.h - a.h) * u,
       opacity: a.opacity + (b.opacity - a.opacity) * u,
       scale: a.scale + (b.scale - a.scale) * u,
+      rotationDeg,
     };
   }
   const p = evalSpring(tSec, stiffness, damping, DEFAULT_MASS);
@@ -4942,6 +8268,7 @@ function sampleTrajectory(tr, tSec, durSec, stiffness, damping, useSpring) {
     h: tr.height,
     opacity: 1,
     scale: 1,
+    rotationDeg: rm ? rm.angular_vel_deg_s * tSec * (rm.direction >= 0 ? 1 : -1) : 0,
   };
 }
 
@@ -4963,12 +8290,59 @@ export function mount${componentName}(container, options = {}) {
   root.setAttribute('data-uui-target', '');
   root.className = '${cssPrefix}';
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
   const els = TRAJECTORIES.map((tr, idx) => {
     const el = document.createElement('div');
     el.className = '${cssPrefix}__item';
-    el.style.borderRadius = tr.borderRadius + 'px';
-    el.style.background = idx === 0 ? opts.accentColor : tr.color;
-    ${isVideoMotionStage ? '' : 'if (idx === 0 && tr.label) el.textContent = tr.label;'}
+    const rm = tr.rotationalMotion;
+    if (tr.shape === 'spinner-arc' && rm) {
+      const size = Math.max(8, Math.max(tr.width, tr.height));
+      const c = size / 2;
+      const rMid = Math.max(1, (rm.outer_radius + rm.inner_radius) / 2);
+      const circumference = 2 * Math.PI * rMid;
+      const sweep = Math.max(0, Math.min(360, rm.arc_sweep_deg));
+      const arcLen = circumference * (sweep / 360);
+      el.style.borderRadius = '0px';
+      el.style.background = 'transparent';
+      el.style.boxShadow = 'none';
+      const svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('width', String(size));
+      svg.setAttribute('height', String(size));
+      svg.setAttribute('viewBox', '0 0 ' + size + ' ' + size);
+      svg.setAttribute('aria-hidden', 'true');
+      svg.style.display = 'block';
+      svg.style.overflow = 'visible';
+      if (rm.track_color) {
+        const track = document.createElementNS(SVG_NS, 'circle');
+        const trackWidth = Math.max(1.5, rm.stroke_width * 0.18);
+        const trackRadius = Math.max(trackWidth, rm.outer_radius - rm.stroke_width * 0.28);
+        track.setAttribute('cx', String(c));
+        track.setAttribute('cy', String(c));
+        track.setAttribute('r', String(trackRadius));
+        track.setAttribute('fill', 'none');
+        track.setAttribute('stroke', rm.track_color);
+        track.setAttribute('stroke-width', String(trackWidth));
+        svg.appendChild(track);
+      }
+      const arc = document.createElementNS(SVG_NS, 'circle');
+      arc.setAttribute('data-uui-arc', 'true');
+      arc.setAttribute('cx', String(c));
+      arc.setAttribute('cy', String(c));
+      arc.setAttribute('r', String(rMid));
+      arc.setAttribute('fill', 'none');
+      arc.setAttribute('stroke', idx === 0 ? opts.accentColor : rm.ring_color);
+      arc.setAttribute('stroke-width', String(rm.stroke_width));
+      arc.setAttribute('stroke-linecap', 'round');
+      arc.setAttribute('stroke-dasharray', String(circumference));
+      arc.setAttribute('stroke-dashoffset', String(Math.max(0, circumference - arcLen)));
+      arc.setAttribute('transform', 'rotate(' + (rm.start_angle_deg - sweep / 2).toFixed(2) + ' ' + c.toFixed(2) + ' ' + c.toFixed(2) + ')');
+      svg.appendChild(arc);
+      el.appendChild(svg);
+    } else {
+      el.style.borderRadius = tr.borderRadius + 'px';
+      el.style.background = idx === 0 ? opts.accentColor : tr.color;
+      ${isVideoMotionStage ? '' : 'if (idx === 0 && tr.label) el.textContent = tr.label;'}
+    }
     root.appendChild(el);
     return el;
   });
@@ -4981,7 +8355,9 @@ export function mount${componentName}(container, options = {}) {
     root.style.width = opts.width + 'px';
     root.style.height = opts.height + 'px';
     root.style.background = opts.backgroundColor;
-    if (els[0]) els[0].style.background = opts.accentColor;
+    if (els[0] && !(TRAJECTORIES[0] && TRAJECTORIES[0].shape === 'spinner-arc')) {
+      els[0].style.background = opts.accentColor;
+    }
 
     const durSec = Math.max(0.05, Number(opts.durationMs) / 1000);
     const localSec = reducedMotion
@@ -4999,6 +8375,16 @@ export function mount${componentName}(container, options = {}) {
       el.style.height = s.h.toFixed(2) + 'px';
       el.style.opacity = s.opacity.toFixed(3);
       el.style.transform = \`translate3d(\${s.x.toFixed(2)}px, \${s.y.toFixed(2)}px, 0) scale(\${s.scale.toFixed(3)})\`;
+      const rm = tr.rotationalMotion;
+      if (rm) {
+        const arc = el.querySelector('[data-uui-arc]');
+        if (arc) {
+          const c = Math.max(1, Math.max(tr.width, tr.height) / 2);
+          const angle = rm.start_angle_deg + s.rotationDeg - rm.arc_sweep_deg / 2;
+          arc.setAttribute('transform', 'rotate(' + angle.toFixed(2) + ' ' + c.toFixed(2) + ' ' + c.toFixed(2) + ')');
+          if (i === 0) arc.setAttribute('stroke', opts.accentColor);
+        }
+      }
     });
   };
 
@@ -7149,6 +10535,7 @@ if (values.target === 'react') {
     `${componentName}.css`,
     'Example.tsx',
     'README.md',
+    'preview-entry.tsx',
     'preview.html',
     'preview.bundle.js',
     'preview.bundle.css',
@@ -7255,31 +10642,83 @@ if (values.target === 'react') {
     hasInitialVerificationReport,
   });
   await writeFile(join(outDir, 'preview.html'), previewHtml, 'utf8');
-  emittedFiles.push('preview.html');
+  emittedFiles.push(previewJsFile, previewCssFile, 'preview.html');
 
   const readme = buildReadme(values.target, emittedFiles);
   await writeFile(join(outDir, 'README.md'), readme, 'utf8');
   emittedFiles.push('README.md');
-  packageFiles.push('README.md');
+  packageFiles.push(previewJsFile, previewCssFile, 'preview.html', 'README.md');
   void deliveredDisplayName;
 }
 
-// Optional --package flag: create component.zip inside outDir with zero shell injection
+// Optional --package flag: fresh atomic component.zip inside outDir with zero shell injection.
+// Never merges into an existing archive and never touches unrelated user files in outDir.
 if (values.package) {
   const zipName = 'component.zip';
-  const existingFiles = packageFiles.filter((rel) => existsSync(join(outDir, rel)));
-  try {
-    execFileSync('zip', ['-q', '-r', zipName, ...existingFiles], { cwd: outDir });
-  } catch {
-    const pyScript = `
+  const zipPath = join(outDir, zipName);
+  const tmpZipPath = join(outDir, `.component-${process.pid}-${Date.now()}.zip`);
+  const missingPackageFiles = packageFiles.filter((rel) => !existsSync(join(outDir, rel)));
+  if (missingPackageFiles.length > 0) {
+    fail(`Cannot package component.zip: missing required file(s): ${missingPackageFiles.join(', ')}`);
+  }
+  const packageList = packageFiles.slice();
+  const pyScript = `
 import os, sys, zipfile
-out_dir, zip_name = sys.argv[1], sys.argv[2]
+out_dir, tmp_path = sys.argv[1], sys.argv[2]
 files = sys.argv[3:]
-with zipfile.ZipFile(os.path.join(out_dir, zip_name), 'w', zipfile.ZIP_DEFLATED) as zf:
+with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as zf:
     for rel in files:
-        zf.write(os.path.join(out_dir, rel), rel)
+        full = os.path.join(out_dir, rel)
+        if os.path.isdir(full):
+            for root, dirs, names in os.walk(full):
+                dirs.sort()
+                for name in sorted(names):
+                    fpath = os.path.join(root, name)
+                    arc = os.path.relpath(fpath, out_dir).replace(os.sep, '/')
+                    zf.write(fpath, arc)
+        else:
+            zf.write(full, rel.replace(os.sep, '/'))
 `;
-    execFileSync('python3', ['-c', pyScript, outDir, zipName, ...existingFiles]);
+  const verifyScript = `
+import os, sys, zipfile
+out_dir, zip_path = sys.argv[1], sys.argv[2]
+files = sys.argv[3:]
+with zipfile.ZipFile(zip_path, 'r') as zf:
+    names = zf.namelist()
+expected = []
+for rel in files:
+    full = os.path.join(out_dir, rel)
+    if os.path.isdir(full):
+        for root, dirs, subnames in os.walk(full):
+            dirs.sort()
+            for name in sorted(subnames):
+                expected.append(os.path.relpath(os.path.join(root, name), out_dir).replace(os.sep, '/'))
+    else:
+        expected.append(rel.replace(os.sep, '/'))
+if sorted(names) != sorted(expected):
+    sys.stderr.write('zip file list mismatch: ' + repr(sorted(names)) + ' != ' + repr(sorted(expected)))
+    sys.exit(3)
+`;
+  try {
+    try {
+      execFileSync('zip', ['-q', '-r', tmpZipPath, ...packageList], {
+        cwd: outDir,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      if (!existsSync(tmpZipPath)) throw new Error('zip binary produced no archive');
+    } catch {
+      await unlink(tmpZipPath).catch(() => {});
+      execFileSync('python3', ['-c', pyScript, outDir, tmpZipPath, ...packageList], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    }
+    execFileSync('python3', ['-c', verifyScript, outDir, tmpZipPath, ...packageList], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await rename(tmpZipPath, zipPath);
+  } catch (err) {
+    await unlink(tmpZipPath).catch(() => {});
+    fail(`Failed to create atomic component.zip: ${err.message}`);
   }
   emittedFiles.push(zipName);
 }
