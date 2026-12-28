@@ -1,10 +1,17 @@
-// Resilient Chromium discovery and launch for unmake-ui v3.0 (by Pranav / @pranavk429).
-// Priority: UNMAKE_CHROMIUM / PW_CHROMIUM env -> Playwright bundled -> cached ms-playwright -> system Chrome/Edge/Brave/Arc.
-import { existsSync, readdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+// Resilient Chromium discovery, Warm Persistent Browser Daemon (connectOverCDP),
+// and isolated BrowserContext lifecycle for unmake-ui v4.0 (by Pranav / @pranavk429).
+import { spawn } from 'node:child_process';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
-import { fail } from './common.mjs';
+import { fail, sleep } from './common.mjs';
+
+const UID = typeof process.getuid === 'function' ? process.getuid() : 'user';
+const DAEMON_STATE_PATH = join(tmpdir(), `unmake-ui-daemon-${UID}.json`);
+const DAEMON_IDLE_MS = Number(process.env.UNMAKE_DAEMON_IDLE_MS) || 10 * 60 * 1000;
 
 function getPlatformCacheRoots(platform) {
   const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH];
@@ -31,10 +38,8 @@ function getPlatformRelPaths(platform, arch) {
       'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
       'chrome-headless-shell-mac-x64/chrome-headless-shell',
     ];
-    // On arm64 macOS, prefer native arm64 first and allow x64 Rosetta fallback last.
     return arch === 'arm64' ? [...new Set([...arm64Paths, ...x64Paths])] : x64Paths;
   }
-
   if (platform === 'win32') {
     return [
       'chrome-win64/chrome.exe',
@@ -43,8 +48,6 @@ function getPlatformRelPaths(platform, arch) {
       'chrome-headless-shell-win/chrome-headless-shell.exe',
     ];
   }
-
-  // Linux / other POSIX
   const arm64Linux = [
     'chrome-linux-arm64/chrome',
     'chrome-headless-shell-linux-arm64/chrome-headless-shell',
@@ -114,10 +117,7 @@ function findSystemBrowsers(platform = process.platform) {
       [join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'), 'Windows Google Chrome (x86)'],
       [join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'), 'Windows Google Chrome (User)'],
       [join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), 'Windows Microsoft Edge'],
-      [join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), 'Windows Microsoft Edge (x86)'],
-      [join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), 'Windows Microsoft Edge (User)'],
       [join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'), 'Windows Brave'],
-      [join(localAppData, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'), 'Windows Brave (User)'],
     ];
   } else {
     paths = [
@@ -149,6 +149,225 @@ export function discoverBrowsers() {
     attempts.push({ label: sys.label, options: { executablePath: sys.executablePath } });
   }
   return attempts;
+}
+
+export function findExecutablePath() {
+  const envBin = process.env.UNMAKE_CHROMIUM || process.env.PW_CHROMIUM;
+  if (envBin && existsSync(envBin)) return envBin;
+  try {
+    const pwExec = chromium.executablePath();
+    if (pwExec && existsSync(pwExec)) return pwExec;
+  } catch {
+    // Fallback to cache/system
+  }
+  const cached = findCachedPlaywrightChromium();
+  if (cached.length > 0) return cached[0].executablePath;
+  const sys = findSystemBrowsers();
+  if (sys.length > 0) return sys[0].executablePath;
+  return null;
+}
+
+async function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function probeCdpPort(port, timeoutMs = 350) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: controller.signal });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (data && typeof data.webSocketDebuggerUrl === 'string') {
+      return {
+        wsEndpoint: data.webSocketDebuggerUrl,
+        browser: data.Browser || 'Chromium',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readDaemonState() {
+  if (!existsSync(DAEMON_STATE_PATH)) return null;
+  try {
+    const raw = JSON.parse(await readFile(DAEMON_STATE_PATH, 'utf8'));
+    if (!raw || typeof raw.port !== 'number' || typeof raw.pid !== 'number') return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+export async function getDaemonStatus() {
+  const state = await readDaemonState();
+  if (!state) return { running: false, port: null, pid: null, wsEndpoint: null };
+  const probe = await probeCdpPort(state.port, 300);
+  if (!probe) return { running: false, port: state.port, pid: state.pid, wsEndpoint: null };
+  return {
+    running: true,
+    port: state.port,
+    pid: state.pid,
+    watchdogPid: state.watchdogPid || null,
+    wsEndpoint: probe.wsEndpoint,
+    browser: probe.browser,
+    profileDir: state.profileDir || null,
+  };
+}
+
+export async function shutdownDaemon() {
+  const state = await readDaemonState();
+  if (state) {
+    for (const pid of [state.watchdogPid, state.pid]) {
+      if (typeof pid === 'number' && pid > 1) {
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch {
+          // Process already exited
+        }
+      }
+    }
+    if (state.port) {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const alive = await probeCdpPort(state.port, 150);
+        if (!alive) break;
+        await sleep(50);
+      }
+      if (typeof state.pid === 'number' && state.pid > 1) {
+        try {
+          process.kill(state.pid, 'SIGKILL');
+        } catch {
+          // Already gone
+        }
+      }
+    }
+    if (state.profileDir && state.profileDir.startsWith(tmpdir())) {
+      await rm(state.profileDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  await unlink(DAEMON_STATE_PATH).catch(() => {});
+}
+
+function spawnIdleWatchdog(chromePid, port, profileDir, statePath, idleMs) {
+  const watchdogCode = `
+    const fs = require('node:fs');
+    const chromePid = ${chromePid};
+    const port = ${port};
+    const profileDir = ${JSON.stringify(profileDir)};
+    const statePath = ${JSON.stringify(statePath)};
+    const idleMs = ${Math.max(15000, idleMs)};
+    let lastActive = Date.now();
+
+    function cleanupAndExit() {
+      try { process.kill(chromePid, 'SIGTERM'); } catch {}
+      try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+      try { fs.unlinkSync(statePath); } catch {}
+      process.exit(0);
+    }
+
+    async function check() {
+      try {
+        process.kill(chromePid, 0);
+      } catch {
+        try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+        try { fs.unlinkSync(statePath); } catch {}
+        process.exit(0);
+      }
+      try {
+        const res = await fetch('http://127.0.0.1:' + port + '/json/list');
+        if (!res.ok) return cleanupAndExit();
+        const targets = await res.json();
+        const activePages = targets.filter((t) => t.type === 'page' && t.url && t.url !== 'about:blank');
+        if (activePages.length > 0) {
+          lastActive = Date.now();
+        } else if (Date.now() - lastActive > idleMs) {
+          return cleanupAndExit();
+        }
+      } catch {
+        return cleanupAndExit();
+      }
+    }
+
+    setInterval(check, 20000);
+  `;
+  const child = spawn(process.execPath, ['-e', watchdogCode], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.unref();
+  return child.pid;
+}
+
+async function startDaemon() {
+  const execPath = findExecutablePath();
+  if (!execPath) return null;
+
+  const port = await getFreePort();
+  const profileDir = join(tmpdir(), `unmake-ui-profile-${UID}-${process.pid}-${Date.now()}`);
+  await mkdir(profileDir, { recursive: true });
+
+  const args = [
+    '--headless=new',
+    `--remote-debugging-port=${port}`,
+    '--remote-debugging-address=127.0.0.1',
+    `--user-data-dir=${profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--disable-renderer-backgrounding',
+    '--use-gl=angle',
+    '--enable-webgl',
+    '--ignore-gpu-blocklist',
+    'about:blank',
+  ];
+
+  const child = spawn(execPath, args, {
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.unref();
+
+  const deadline = Date.now() + 8000;
+  let probe = null;
+  while (Date.now() < deadline) {
+    probe = await probeCdpPort(port, 250);
+    if (probe) break;
+    await sleep(60);
+  }
+
+  if (!probe) {
+    try {
+      process.kill(child.pid, 'SIGKILL');
+    } catch {}
+    rmSync(profileDir, { recursive: true, force: true });
+    return null;
+  }
+
+  const watchdogPid = spawnIdleWatchdog(child.pid, port, profileDir, DAEMON_STATE_PATH, DAEMON_IDLE_MS);
+  const state = {
+    pid: child.pid,
+    watchdogPid,
+    port,
+    wsEndpoint: probe.wsEndpoint,
+    profileDir,
+    startedAt: Date.now(),
+  };
+  await writeFile(DAEMON_STATE_PATH, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  return state;
 }
 
 async function tryLaunchAll(attempts, args, timeoutMs) {
@@ -202,7 +421,6 @@ export async function launchBrowser(extraArgsOrOptions = [], maybeOptions = {}) 
   }
 
   const allErrors = [...primary.errors];
-
   if (gpuFallback) {
     const fallbackArgs = [
       ...primaryArgs.filter((a) => !a.startsWith('--use-angle=')),
@@ -223,8 +441,75 @@ export async function launchBrowser(extraArgsOrOptions = [], maybeOptions = {}) 
     'Install one with: npx playwright-core install chromium',
   ].join('\n');
 
-  if (throwOnError) {
-    throw new Error(message);
-  }
+  if (throwOnError) throw new Error(message);
   return fail(message);
+}
+
+/**
+ * Acquires a fast isolated BrowserContext + Page.
+ * Uses the warm 127.0.0.1 Chromium daemon (~30ms attach) unless ephemeral=true or UNMAKE_NO_DAEMON=1.
+ */
+export async function acquireBrowserContext({
+  viewport = { width: 1440, height: 900 },
+  deviceScaleFactor = 2,
+  colorScheme,
+  ephemeral = false,
+  extraArgs = [],
+} = {}) {
+  const disableDaemon = Boolean(ephemeral || process.env.UNMAKE_NO_DAEMON === '1' || extraArgs.length > 0);
+  const ctxOpts = {
+    viewport,
+    deviceScaleFactor,
+    ...(colorScheme ? { colorScheme } : {}),
+  };
+
+  if (!disableDaemon) {
+    let status = await getDaemonStatus();
+    if (!status.running) {
+      const started = await startDaemon();
+      if (started) {
+        status = { running: true, wsEndpoint: started.wsEndpoint, port: started.port, pid: started.pid };
+      }
+    }
+
+    if (status.running && status.wsEndpoint) {
+      try {
+        const browser = await chromium.connectOverCDP(status.wsEndpoint, { timeout: 3000 });
+        const context = await browser.newContext(ctxOpts);
+        const page = await context.newPage();
+        let released = false;
+        return {
+          browser,
+          context,
+          page,
+          isDaemon: true,
+          async release() {
+            if (released) return;
+            released = true;
+            await context.close().catch(() => {});
+            await browser.close().catch(() => {});
+          },
+        };
+      } catch {
+        // Stale daemon connection: fall through to ephemeral launch
+      }
+    }
+  }
+
+  const browser = await launchBrowser({ extraArgs });
+  const context = await browser.newContext(ctxOpts);
+  const page = await context.newPage();
+  let released = false;
+  return {
+    browser,
+    context,
+    page,
+    isDaemon: false,
+    async release() {
+      if (released) return;
+      released = true;
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+    },
+  };
 }

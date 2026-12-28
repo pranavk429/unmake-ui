@@ -1,9 +1,9 @@
 {
   "name": "unmake-ui",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
   "type": "module",
-  "description": "Agent skill for reverse-engineering UI components, interactions, motion, and visual effects from live website URLs or video/GIF recordings into verified, editable code.",
+  "description": "Agent skill for surgical UI forensics, AI-crafted 60fps interactive reconstruction, and a full-bleed live preview studio from live URLs or video/GIF recordings.",
   "author": "Pranav (@pranavk429)",
   "license": "MIT",
   "repository": {
@@ -17,15 +17,12 @@
     "setup": "npm ci --prefix skills/unmake-ui/scripts",
     "doctor": "node skills/unmake-ui/scripts/doctor.mjs",
     "validate:skill": "node --input-type=module -e 'import fs from \"node:fs\";const p=\"skills/unmake-ui/SKILL.md\";const raw=fs.readFileSync(p,\"utf8\").replaceAll(String.fromCharCode(13),\"\");const lines=raw.split(String.fromCharCode(10));if(lines[0]!==\"---\"){console.error(\"validate:skill: missing YAML frontmatter\");process.exit(1);}const end=lines.indexOf(\"---\",1);if(end<0){console.error(\"validate:skill: unterminated YAML frontmatter\");process.exit(1);}const fm=lines.slice(1,end);let name=\"\";let desc=null;let inDesc=false;for(const line of fm){if(line.startsWith(\"name:\")){name=line.slice(5).trim().replace(/^\"|\"$/g,\"\");inDesc=false;}else if(line.startsWith(\"description:\")){const rest=line.slice(12).trim();if(rest===\">\"||rest===\"|\"||rest===\">-\"||rest===\"|-\"){desc=[];inDesc=true;}else{desc=[rest.replace(/^\"|\"$/g,\"\")];inDesc=false;}}else if(inDesc&&(line.startsWith(\" \")||line.startsWith(\"\\t\"))){desc.push(line.trim());}else if(inDesc&&line.trim()!==\"\"){inDesc=false;}}if(!name||!/^[a-z0-9-]+$/.test(name)){console.error(\"validate:skill: invalid or missing name\");process.exit(1);}const description=desc?desc.join(\" \").replace(/\\s+/g,\" \").trim():\"\";if(!description){console.error(\"validate:skill: missing description\");process.exit(1);}if(description.length>1024){console.error(\"validate:skill: description too long (\"+description.length+\" > 1024)\");process.exit(1);}if(description.includes(\"<\")||description.includes(\">\")){console.error(\"validate:skill: description cannot contain angle brackets\");process.exit(1);}if(lines.length>200){console.error(\"validate:skill: SKILL.md too long (\"+lines.length+\" > 200 lines)\");process.exit(1);}console.log(\"validate:skill: PASS (name=\"+name+\", description=\"+description.length+\"/1024 chars, lines=\"+lines.length+\"/200)\");'",
-    "test:unit": "node skills/unmake-ui/scripts/test/v2-unit.test.mjs",
-    "test:integrity": "node skills/unmake-ui/scripts/test/integrity.test.mjs",
-    "test:preview": "node skills/unmake-ui/scripts/test/preview-workbench.test.mjs",
-    "test:video": "node skills/unmake-ui/scripts/test/video-motion.test.mjs",
-    "test:semantics": "node skills/unmake-ui/scripts/test/semantics.test.mjs",
-    "test:export": "node skills/unmake-ui/scripts/test/customization-export.test.mjs",
-    "test:verifier": "node skills/unmake-ui/scripts/test/verifier-false-positives.test.mjs",
-    "test:e2e": "node skills/unmake-ui/scripts/test/run-tests.mjs",
-    "test": "npm run test:unit && npm run test:integrity && npm run test:preview && npm run test:video && npm run test:semantics && npm run test:export && npm run test:verifier && npm run test:e2e",
-    "benchmark": "node skills/unmake-ui/scripts/test/run-benchmarks.mjs"
+    "test:daemon": "node --test skills/unmake-ui/scripts/test/browser-daemon.test.mjs",
+    "test:core": "node --test skills/unmake-ui/scripts/test/core-libs.test.mjs",
+    "test:url": "node --test skills/unmake-ui/scripts/test/capture-url.test.mjs",
+    "test:video": "node --test skills/unmake-ui/scripts/test/analyze-video.test.mjs",
+    "test:preview": "node --test skills/unmake-ui/scripts/test/preview-studio.test.mjs",
+    "test:pipeline": "node --test skills/unmake-ui/scripts/test/verify-autotune-export.test.mjs",
+    "test": "npm run validate:skill && npm run test:daemon && npm run test:core && npm run test:url && npm run test:video && npm run test:preview && npm run test:pipeline"
   }
 }

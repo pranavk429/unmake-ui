@@ -1,9 +1,9 @@
 {
   "name": "unmake-ui-scripts",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
   "type": "module",
-  "description": "Local Playwright/CDP extraction, video/GIF motion forensics, universal component compiler, GPU inverse solver, and strict verification for unmake-ui v3.0.",
+  "description": "Warm-daemon CDP URL forensics, semantic video/GIF motion forensics, full-bleed live preview studio, zero-IPC GPU parameter locker, and fast perceptual verifier for unmake-ui v4.0.",
   "author": "Pranav (@pranavk429)",
   "license": "MIT",
   "engines": {
@@ -12,13 +12,13 @@
   "scripts": {
     "doctor": "node doctor.mjs",
     "capture-url": "node capture-url.mjs",
-    "autotune": "node autotune.mjs",
-    "emit": "node emit.mjs",
+    "preview": "node preview.mjs",
     "verify": "node verify.mjs",
-    "improve": "node improve.mjs",
+    "autotune": "node autotune.mjs",
     "inspect": "node inspect.mjs",
+    "export": "node export.mjs",
     "detect-project": "node detect-project.mjs",
-    "test": "node test/run-tests.mjs"
+    "test": "node --test test/browser-daemon.test.mjs test/core-libs.test.mjs test/capture-url.test.mjs test/analyze-video.test.mjs test/preview-studio.test.mjs test/verify-autotune-export.test.mjs"
   },
   "dependencies": {
     "esbuild": "^0.25.0",
@@ -26,11 +26,11 @@
     "playwright-core": "^1.50.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "sharp": "^0.35.6"
+    "sharp": "^0.35.6",
+    "typescript": "^5.8.0"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
-    "typescript": "^5.8.0"
+    "@types/react-dom": "^19.0.0"
   }
 }
