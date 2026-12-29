@@ -281,6 +281,10 @@ async function main() {
       visualResults.length > 0
         ? round(visualResults.reduce((s, r) => s + r.matchScore, 0) / visualResults.length, 1)
         : null;
+    const avgSharpness =
+      visualResults.length > 0
+        ? round(visualResults.reduce((s, r) => s + (r.sharpnessRatio ?? 1), 0) / visualResults.length, 3)
+        : null;
     const nextFixes = [];
     for (const r of visualResults) {
       for (const fix of r.nextFixes || []) {
@@ -312,13 +316,13 @@ async function main() {
       performance: perfStats,
       interaction: { responded: interactionResponded, domChanged, visualDelta: round(visualDelta, 2) },
       reducedMotion: { passed: reducedMotionPassed, driftMAE: round(rmDiff, 2) },
-      visual: { matchScore: avgMatch, frames: visualResults, comparisonPng: comparisonPath },
+      visual: { matchScore: avgMatch, sharpnessRatio: avgSharpness, frames: visualResults, comparisonPng: comparisonPath },
       nextFixes: nextFixes.slice(0, 5),
     };
 
     await writeJson(join(outDir, 'report.json'), report);
     console.log(
-      `VERDICT: ${verdict} | match=${avgMatch ?? 'n/a'}% | ${perfStats.medianFps} fps | interactive=${interactionResponded} | errors=${runtimeErrors.length}`,
+      `VERDICT: ${verdict} | match=${avgMatch ?? 'n/a'}% | sharp=${avgSharpness ?? 'n/a'} | ${perfStats.medianFps} fps | interactive=${interactionResponded} | errors=${runtimeErrors.length}`,
     );
     if (nextFixes.length > 0) {
       for (const f of nextFixes) console.log(`  - ${f}`);

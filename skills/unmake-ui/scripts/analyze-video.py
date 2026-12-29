@@ -4,7 +4,7 @@
 Zero ML weights (FFmpeg/ffprobe + NumPy + SciPy + Pillow):
   1. Single streaming FFmpeg decode (<=480px analysis pass, <=180 frames) + VFR-safe timestamps
   2. Semantic temporal state segmentation (Rest -> Onset -> PeakVelocity -> Apex -> Overshoot -> Settle)
-  3. Native-resolution beat frame extraction + annotated contact-sheet.png + 2x magnified detail-crops.png
+  3. Native-resolution beat frame extraction + annotated contact-sheet.png + 1:1 lossless detail-crops.png
   4. Hard optical & motion math: OKLCH/Hex color ramps, BIC-ranked spring/bezier/linear/periodic curve fits,
      2D FFT spatial pitch, and advisory mechanism signals (never forcing rigid code templates)
 """
@@ -313,7 +313,7 @@ def build_contact_sheet(beats: List[Dict[str, Any]], paths: List[Path], out_path
         return
     imgs = [Image.open(p).convert("RGB") for p in paths]
     nw, nh = imgs[0].size
-    tile_max = 320
+    tile_max = 640
     scale = min(1.0, float(tile_max) / float(max(nw, nh, 1)))
     tw, th = max(64, int(round(nw * scale))), max(48, int(round(nh * scale)))
     header_h = 26
@@ -346,41 +346,39 @@ def build_detail_crops(apex_path: Path, out_path: Path) -> None:
     gy = ndimage.sobel(gray, axis=0)
     mag = np.hypot(gx, gy)
 
-    crop_s = max(48, min(140, min(w, h) // 3))
-    box_energy = ndimage.uniform_filter(mag, size=crop_s)
+    crop_s = max(96, min(240, min(w, h) // 2))
+    crop_w = min(w, crop_s)
+    crop_h = min(h, crop_s)
+    box_energy = ndimage.uniform_filter(mag, size=min(crop_w, crop_h))
     picks: List[Tuple[int, int]] = []
     work = box_energy.copy()
-    margin = crop_s // 2
+    margin_x, margin_y = crop_w // 2, crop_h // 2
 
     for _ in range(3):
-        if h > crop_s and w > crop_s:
-            sub = work[margin : h - margin, margin : w - margin]
+        if h > crop_h and w > crop_w:
+            sub = work[margin_y : h - margin_y, margin_x : w - margin_x]
             if sub.size == 0:
                 break
             iy, ix = np.unravel_index(int(np.argmax(sub)), sub.shape)
-            cy, cx = int(iy + margin), int(ix + margin)
+            cy, cx = int(iy + margin_y), int(ix + margin_x)
         else:
             cy, cx = h // 2, w // 2
         picks.append((cx, cy))
-        y0, y1 = max(0, cy - crop_s), min(h, cy + crop_s)
-        x0, x1 = max(0, cx - crop_s), min(w, cx + crop_s)
+        y0, y1 = max(0, cy - crop_h), min(h, cy + crop_h)
+        x0, x1 = max(0, cx - crop_w), min(w, cx + crop_w)
         work[y0:y1, x0:x1] = -1.0
 
-    zoom = 2
-    tile_s = min(280, crop_s * zoom)
     pad = 10
     header_h = 24
-    canvas = Image.new("RGB", (len(picks) * (tile_s + pad) + pad, tile_s + header_h + pad * 2), (12, 15, 22))
+    canvas = Image.new("RGB", (len(picks) * (crop_w + pad) + pad, crop_h + header_h + pad * 2), (12, 15, 22))
     draw = ImageDraw.Draw(canvas)
     for i, (cx, cy) in enumerate(picks):
-        x0 = max(0, min(w - crop_s, cx - crop_s // 2))
-        y0 = max(0, min(h - crop_s, cy - crop_s // 2))
-        patch = img.crop((x0, y0, min(w, x0 + crop_s), min(h, y0 + crop_s))).resize(
-            (tile_s, tile_s), Image.Resampling.BICUBIC
-        )
-        px = pad + i * (tile_s + pad)
-        draw.rectangle([px, pad, px + tile_s, pad + header_h - 1], fill=(22, 28, 40))
-        draw.text((px + 8, pad + 6), f"2x Detail #{i + 1} ({x0},{y0})", fill=(125, 211, 252))
+        x0 = max(0, min(w - crop_w, cx - crop_w // 2))
+        y0 = max(0, min(h - crop_h, cy - crop_h // 2))
+        patch = img.crop((x0, y0, x0 + crop_w, y0 + crop_h))
+        px = pad + i * (crop_w + pad)
+        draw.rectangle([px, pad, px + crop_w, pad + header_h - 1], fill=(22, 28, 40))
+        draw.text((px + 8, pad + 6), f"1:1 Detail #{i + 1} ({x0},{y0})", fill=(125, 211, 252))
         canvas.paste(patch, (px, pad + header_h))
     canvas.save(out_path)
 

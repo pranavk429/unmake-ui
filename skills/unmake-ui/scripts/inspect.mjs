@@ -58,9 +58,10 @@ if (slice === 'diff') {
   push(`Interaction: responded=${r.interaction?.responded} (domChanged=${r.interaction?.domChanged}, visualDelta=${r.interaction?.visualDelta})`);
   push(`ReducedMotion: passed=${r.reducedMotion?.passed} | Typecheck: ${r.typecheck?.status} | Errors: ${r.runtime?.errors?.length || 0}`);
   if (r.visual?.matchScore != null) {
-    push(`Visual Match: ${r.visual.matchScore}%`);
+    const sharpNote = r.visual.sharpnessRatio != null ? ` | Sharpness: ${Math.round(r.visual.sharpnessRatio * 100)}%` : '';
+    push(`Visual Match: ${r.visual.matchScore}%${sharpNote}`);
     for (const f of r.visual.frames || []) {
-      push(`  [${f.label}] match=${f.matchScore}% oklab=${f.oklabDelta} edge=${f.edgeAlignment} IoU=${f.silhouetteIoU} fgMAE=${f.zones?.foregroundMAE}`);
+      push(`  [${f.label}] match=${f.matchScore}% sharp=${f.sharpnessRatio ?? 'n/a'} oklab=${f.oklabDelta} edge=${f.edgeAlignment} IoU=${f.silhouetteIoU} fgMAE=${f.zones?.foregroundMAE}`);
     }
   }
   if (r.nextFixes?.length) {

@@ -1,9 +1,9 @@
 {
   "name": "unmake-ui-scripts",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "private": true,
   "type": "module",
-  "description": "Warm-daemon CDP URL forensics, semantic video/GIF motion forensics, full-bleed live preview studio, zero-IPC GPU parameter locker, and fast perceptual verifier for unmake-ui v4.0.",
+  "description": "Warm-daemon CDP URL forensics, semantic video/GIF motion forensics, full-bleed live preview studio, zero-IPC GPU parameter locker, and fast perceptual verifier for unmake-ui v4.1.",
   "author": "Pranav (@pranavk429)",
   "license": "MIT",
   "engines": {

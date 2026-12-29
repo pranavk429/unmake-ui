@@ -12,11 +12,11 @@ description: >
 metadata:
   author: Pranav (@pranavk429)
   repository: https://github.com/pranavk429/unmake-ui
-  version: "4.0.0"
+  version: "4.1.0"
   license: MIT
 ---
 
-# unmake-ui v4.0 — Surgical Forensics + AI Craft + Live Studio
+# unmake-ui v4.1 — Surgical Forensics + AI Craft + Live Studio
 
 Reverse-engineer any UI component from a **live URL** or **video/GIF** into a smooth, 60fps, genuinely interactive component — delivering an **instant full-bleed live preview first**, live tweaking second, and clean plug-and-play code on demand.
 
@@ -24,8 +24,9 @@ Reverse-engineer any UI component from a **live URL** or **video/GIF** into a sm
 
 1. **Measure first, craft directly — never use rigid templates.** Extract exact browser/video truth in ~2s, then author clean, bespoke, readable component code (`<=400` lines).
 2. **Interaction-first, never a dead video scrubber.** Every component must respond naturally to real pointer hover, press, drag, toggle, and keyboard events. Even for video inputs, infer the real user trigger and wire physical state/spring response. Keep `time?: number` strictly as a passive override for verification.
-3. **60fps guaranteed on every shader/canvas.** Bake adaptive DPR scaling, `IntersectionObserver` + `visibilitychange` auto-pause, zero per-frame React re-renders, and compile-once shaders into every GPU component (read `references/gpu-performance.md` when building WebGL/Canvas effects).
-4. **Preview-First UX — zero code dumps upfront.** Show the live interactive studio link first in 4 crisp plain-English lines. Hand over clean standalone code only when the user asks to export or integrate.
+3. **60fps guaranteed on every shader/canvas.** Bake warmup-gated integer DPR scaling, `IntersectionObserver` + `visibilitychange` auto-pause, zero per-frame React re-renders, and compile-once shaders into every GPU component.
+4. **Retina-sharp output — zero fractional blur.** Lock canvases to integer native DPR (`2` or `1`), keep crisp text/icons/1px borders in DOM/SVG over optical `<canvas>`, use `fwidth(d)` SDF AA, and never wrap UI in fractional `transform: scale()` (read `references/gpu-performance.md`).
+5. **Preview-First UX — zero code dumps upfront.** Show the live interactive studio link first in 4 crisp plain-English lines. Hand over clean standalone code only when the user asks to export or integrate.
 
 ## Setup
 
@@ -45,7 +46,7 @@ Run commands from the target workspace root so artifacts stay organized in `.uui
 | Input | Command | Notes |
 |---|---|---|
 | **Live URL** | `node "$SCRIPTS/capture-url.mjs" "<url>" --hint "<plain description>"` | Pass `--selector "<css>"` if known, or `--allow-local` only for local dev servers. If `NEEDS_TARGET` is printed, view `.uui/url/scout.png` and either lock onto `#N` immediately or ask the user which `#N` they want. |
-| **Video / GIF** | `python3 "$SCRIPTS/analyze-video.py" "<path/to/clip.mp4\|gif>"` | Extracts semantic state beats (`Rest -> Onset -> Peak -> Apex -> Settle`), annotated `contact-sheet.png`, 2x magnified `detail-crops.png`, and motion/color math. |
+| **Video / GIF** | `python3 "$SCRIPTS/analyze-video.py" "<path/to/clip.mp4\|gif>"` | Extracts semantic state beats (`Rest -> Onset -> Peak -> Apex -> Settle`), annotated `contact-sheet.png`, 1:1 lossless `detail-crops.png`, and motion/color math. |
 
 Never capture pages behind logins, paywalls, or CAPTCHAs.
 

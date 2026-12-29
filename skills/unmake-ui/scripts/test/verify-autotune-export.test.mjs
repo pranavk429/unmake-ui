@@ -169,8 +169,32 @@ test('verify v4, autotune v4, inspect v4, and export v4 work fast and accurately
       tuneOut,
     ]);
     const tuneRes = JSON.parse(await readFile(tuneOut, 'utf8'));
+    assert.equal(tuneRes.grid.width, 144, `expected sharper default 144px optimization grid, got ${tuneRes.grid.width}`);
     assert.ok(tuneRes.lossAfter < tuneRes.lossBefore * 0.45, `expected major loss reduction: before=${tuneRes.lossBefore} after=${tuneRes.lossAfter}`);
     assert.ok(Math.abs(tuneRes.bestParams.radius - 0.36) < 0.08, `expected tuned radius near 0.36, got ${tuneRes.bestParams.radius}`);
+
+    // 2b. Verify with reference surfaces sharpnessRatio in report.json and inspect diff
+    const orbVerifyOut = join(tmp, 'verify-orb');
+    await execFileAsync(process.execPath, [
+      join(SCRIPTS_DIR, 'verify.mjs'),
+      '--dir',
+      orbDir,
+      '--ref',
+      refOrbPng,
+      '--out',
+      orbVerifyOut,
+    ]);
+    const orbReport = JSON.parse(await readFile(join(orbVerifyOut, 'report.json'), 'utf8'));
+    assert.equal(typeof orbReport.visual.sharpnessRatio, 'number', 'verify report.visual must include sharpnessRatio');
+    assert.equal(typeof orbReport.visual.frames[0].sharpnessRatio, 'number', 'per-frame visual report must include sharpnessRatio');
+    const { stdout: orbDiff } = await execFileAsync(process.execPath, [
+      join(SCRIPTS_DIR, 'inspect.mjs'),
+      'diff',
+      '--dir',
+      orbVerifyOut,
+    ]);
+    assert.ok(orbDiff.split('\n').length <= 80);
+    assert.match(orbDiff, /Sharpness|sharp=/i);
 
     // 3. Export v4 enforces strict tsc, strips studio bloat, and builds atomic component.zip
     const exportOut = join(tmp, 'exported');

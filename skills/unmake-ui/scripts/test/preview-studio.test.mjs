@@ -97,21 +97,61 @@ test('preview studio renders full-bleed unclipped canvas, auto-discovers real pr
     await titleInput.fill('Live Edited Title');
     assert.equal(await page.textContent('[data-uui-target] h2'), 'Live Edited Title');
 
-    // Toggle tall oversized component (1100x1400 in 1024x700 viewport) in 100% mode:
-    // Top & left MUST NOT clip into unreachable negative scroll coordinates!
-    await page.click('[data-frame="100%"]');
+    // Toggle tall oversized component (1100x1400 in 1024x700 viewport) while in Fit mode:
+    // .uui-mount MUST NEVER use blurry CSS transform: scale(...) — must use layout-level CSS zoom!
     await page.click('#uui-tweaks-drawer input[data-prop="tall"]');
+    await page.waitForTimeout(120);
+    const fitZoomCheck = await page.evaluate(() => {
+      const mount = document.querySelector('.uui-mount');
+      const cs = getComputedStyle(mount);
+      return {
+        inlineTransform: mount.style.transform || '',
+        computedTransform: cs.transform,
+        zoom: Number(cs.zoom || mount.style.zoom || 1),
+      };
+    });
+    assert.equal(fitZoomCheck.inlineTransform, '', '.uui-mount must NEVER set inline transform: scale(...)');
+    assert.equal(fitZoomCheck.computedTransform, 'none', `.uui-mount must NEVER use transform: scale(...), got ${fitZoomCheck.computedTransform}`);
+    assert.ok(fitZoomCheck.zoom > 0.1 && fitZoomCheck.zoom < 1, `expected CSS zoom < 1 for oversized component in Fit mode, got ${fitZoomCheck.zoom}`);
+
+    // Switch to 100% mode:
+    // Top & left MUST NOT clip into unreachable negative scroll coordinates, and zoom resets to 1!
+    await page.click('[data-frame="100%"]');
     await page.waitForTimeout(100);
     const clipCheck = await page.evaluate(() => {
       const stage = document.getElementById('uui-stage');
+      const mount = document.querySelector('.uui-mount');
       stage.scrollTop = 0;
       stage.scrollLeft = 0;
       const r = document.querySelector('[data-uui-target]').getBoundingClientRect();
-      return { top: r.top, left: r.left, scrollH: stage.scrollHeight, clientH: stage.clientHeight };
+      const cs = getComputedStyle(mount);
+      return {
+        top: r.top,
+        left: r.left,
+        scrollH: stage.scrollHeight,
+        clientH: stage.clientHeight,
+        transform: cs.transform,
+        zoom: Number(cs.zoom || 1),
+      };
     });
     assert.ok(clipCheck.top >= 0, `oversized component clipped off top! top=${clipCheck.top}`);
     assert.ok(clipCheck.left >= 0, `oversized component clipped off left! left=${clipCheck.left}`);
     assert.ok(clipCheck.scrollH > clipCheck.clientH, 'stage must scroll smoothly for tall components');
+    assert.equal(clipCheck.transform, 'none', '.uui-mount must not use transform in 100% mode');
+    assert.equal(clipCheck.zoom, 1, '.uui-mount zoom must be 1 in 100% mode');
+
+    // Switch to Mobile mode cleanly
+    await page.click('[data-frame="mobile"]');
+    await page.waitForTimeout(60);
+    const mobileCheck = await page.evaluate(() => {
+      const mount = document.querySelector('.uui-mount');
+      return {
+        hasMobileClass: mount.classList.contains('uui-mount--mobile'),
+        transform: getComputedStyle(mount).transform,
+      };
+    });
+    assert.equal(mobileCheck.hasMobileClass, true, 'Mobile mode should apply uui-mount--mobile');
+    assert.equal(mobileCheck.transform, 'none', 'Mobile mode must not use transform: scale(...)');
 
     // 2. Clean ?bare=1 mode has NO dock and mounts component directly
     await page.goto(`${srv.url}?bare=1`, { waitUntil: 'load' });

@@ -76,6 +76,19 @@ function computeForegroundMask(rgba, width, height, bgRgb) {
   return { mask, count };
 }
 
+function computeSharpness(luma, width, height) {
+  if (width < 3 || height < 3) return 0;
+  let sum = 0;
+  const count = (width - 2) * (height - 2);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = y * width + x;
+      sum += Math.abs(4 * luma[idx] - luma[idx - 1] - luma[idx + 1] - luma[idx - width] - luma[idx + width]);
+    }
+  }
+  return sum / count;
+}
+
 async function decodeNormalized(input, targetW = null, targetH = null) {
   let pipe = sharp(input, { limitInputPixels: false }).flatten({ background: '#000000' }).ensureAlpha();
   const meta = await sharp(input, { limitInputPixels: false }).metadata();
@@ -216,6 +229,10 @@ export async function comparePerceptual(refInput, buildInput) {
   const silhouetteIoU = union > 0 ? inter / union : 1;
   const edgeAlignment =
     edgeEnergySum > 1e-3 ? Math.max(0, 1 - edgeDiffSum / (edgeEnergySum + innerN * 2)) : 1;
+  const refSharpness = computeSharpness(rLuma, W, H);
+  const buildSharpness = computeSharpness(bLuma, W, H);
+  const sharpnessRatio =
+    refSharpness < 1e-3 && buildSharpness < 1e-3 ? 1 : round(buildSharpness / Math.max(1e-3, refSharpness), 3);
 
   // Composite perceptual score (0..100)
   const colorScore = Math.max(0, 1 - oklabDelta / 0.35);
@@ -223,6 +240,11 @@ export async function comparePerceptual(refInput, buildInput) {
   const matchScore = oklabDelta === 0 && !sizeMismatch ? 100 : round(Math.max(0, Math.min(100, sizeMismatch ? rawScore * 0.7 : rawScore)), 1);
 
   const nextFixes = [];
+  if (refSharpness > 6 && sharpnessRatio < 0.58) {
+    nextFixes.push(
+      `BLURRY OUTPUT: build edge sharpness is ${Math.round(sharpnessRatio * 100)}% of reference — lock integer Retina DPR (2x), avoid fractional CSS transform:scale(), and keep crisp text/borders in DOM/SVG.`,
+    );
+  }
   if (sizeMismatch) {
     nextFixes.push(`Fix component dimensions: reference is ${refW}x${refH}px, build is ${buildW}x${buildH}px.`);
   }
@@ -244,6 +266,9 @@ export async function comparePerceptual(refInput, buildInput) {
     oklabDelta: round(oklabDelta, 4),
     edgeAlignment: round(edgeAlignment, 3),
     silhouetteIoU: round(silhouetteIoU, 3),
+    sharpnessRatio,
+    refSharpness: round(refSharpness, 2),
+    buildSharpness: round(buildSharpness, 2),
     meanMAE: round(meanMAE, 2),
     mismatchPercent: round(mismatchPercent, 2),
     zones: {

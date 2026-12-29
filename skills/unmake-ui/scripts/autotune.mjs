@@ -22,7 +22,7 @@ Options:
   --ref <dir>         Reference directory (.uui/url or .uui/video)
   --ref-image <png>   Explicit single reference PNG
   --tune <spec>       Comma-separated ranges: key:lo:hi[:init],...
-  --size <px>         Max optimization grid dimension (default: 96)
+  --size <px>         Max optimization grid dimension (default: 144)
   --evals <n>         Max evaluations (default: 120)
   --out <path>        Output JSON path (default: .uui/autotune.json)
   -h, --help          Show this help
@@ -35,7 +35,7 @@ const { values } = parseArgs({
     ref: { type: 'string' },
     'ref-image': { type: 'string' },
     tune: { type: 'string' },
-    size: { type: 'string', default: '96' },
+    size: { type: 'string', default: '144' },
     evals: { type: 'string', default: '120' },
     out: { type: 'string', default: '.uui/autotune.json' },
     help: { type: 'boolean', short: 'h', default: false },
@@ -93,7 +93,7 @@ async function loadRefFrames() {
 const refFrames = await loadRefFrames();
 const meta = await sharp(refFrames[0].path, { limitInputPixels: false }).metadata();
 const aspect = Math.max(0.2, Math.min(5, (meta.width || 1) / Math.max(1, meta.height || 1)));
-const maxSide = Math.min(160, Math.max(48, Number(values.size) || 96));
+const maxSide = Math.min(160, Math.max(48, Number(values.size) || 144));
 const gridW = aspect >= 1 ? maxSide : Math.max(32, Math.round(maxSide * aspect));
 const gridH = aspect >= 1 ? Math.max(32, Math.round(maxSide / aspect)) : maxSide;
 const evalBudget = Math.min(240, Math.max(24, Number(values.evals) || 120));
@@ -234,9 +234,9 @@ try {
         const iou = union > 0 ? inter / union : 1;
 
         return (
-          0.35 * (sumLab / N) +
-          0.25 * (1 - Math.max(-1, Math.min(1, ssim))) +
-          0.25 * (edgeDiff / (innerN * 255)) +
+          0.30 * (sumLab / N) +
+          0.23 * (1 - Math.max(-1, Math.min(1, ssim))) +
+          0.32 * (edgeDiff / (innerN * 255)) +
           0.15 * (1 - iou)
         );
       };

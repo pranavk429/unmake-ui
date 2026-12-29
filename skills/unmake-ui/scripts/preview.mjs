@@ -181,10 +181,10 @@ function StudioApp() {
       if (!stage || !inner) return;
       const availW = Math.max(200, stage.clientWidth - 96);
       const availH = Math.max(200, stage.clientHeight - 130);
-      const natW = inner.scrollWidth || inner.offsetWidth || 1;
-      const natH = inner.scrollHeight || inner.offsetHeight || 1;
-      const s = Math.min(1, availW / natW, availH / natH);
-      setFitScale(Number(s.toFixed(3)));
+      const natW = inner.offsetWidth || inner.scrollWidth || 1;
+      const natH = inner.offsetHeight || inner.scrollHeight || 1;
+      const s = Number(Math.min(1, availW / natW, availH / natH).toFixed(3));
+      setFitScale((prev) => (Math.abs(prev - s) > 0.005 ? s : prev));
     };
     recompute();
     const ro = new ResizeObserver(recompute);
@@ -259,7 +259,7 @@ function StudioApp() {
     {
       ref: measureRef,
       className: 'uui-mount' + (frameMode === 'mobile' ? ' uui-mount--mobile' : ''),
-      style: frameMode === 'fit' && fitScale < 1 ? { transform: 'scale(' + fitScale + ')', transformOrigin: 'center center' } : undefined,
+      style: frameMode === 'fit' && fitScale < 1 ? { zoom: fitScale } : undefined,
     },
     compareMode === 'side' && activeRef
       ? React.createElement(

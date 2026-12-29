@@ -58,6 +58,26 @@ test('perceptual diff scores identical images at 100% and detects color/shift di
   }
 });
 
+test('perceptual blur gate flags Gaussian-blurred builds with sharpnessRatio < 0.58 and BLURRY OUTPUT fix', async () => {
+  const refPng = await makeBoxPng({});
+  const sameRes = await comparePerceptual(refPng, refPng);
+  assert.ok(sameRes.refSharpness > 6, `expected sharp reference > 6, got ${sameRes.refSharpness}`);
+  assert.equal(sameRes.sharpnessRatio, 1);
+  assert.equal(sameRes.nextFixes.some((f) => f.includes('BLURRY OUTPUT')), false);
+
+  const blurredPng = await sharp(refPng).blur(2.5).png().toBuffer();
+  const blurRes = await comparePerceptual(refPng, blurredPng);
+  assert.ok(blurRes.refSharpness > 6, `expected refSharpness > 6, got ${blurRes.refSharpness}`);
+  assert.ok(
+    blurRes.sharpnessRatio < 0.58,
+    `expected sharpnessRatio < 0.58 for blurred build, got ${blurRes.sharpnessRatio}`,
+  );
+  assert.ok(
+    blurRes.nextFixes.some((f) => f.includes('BLURRY OUTPUT')),
+    `expected BLURRY OUTPUT in nextFixes, got ${JSON.stringify(blurRes.nextFixes)}`,
+  );
+});
+
 test('prop-parser extracts real TypeScript interface props, JSDoc descriptions, and defaults', () => {
   const sampleTsx = `
 import { type CSSProperties, type ReactNode } from 'react';
