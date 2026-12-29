@@ -12,7 +12,7 @@
   "plugins": [
     {
       "name": "unmake-ui",
-      "description": "Surgical UI forensics, AI-crafted 60fps interactive reconstruction, live preview studio, and clean code export on demand.",
+      "description": "Reverse-engineer UI components, micro-interactions, spring animations, and WebGL shaders from a URL or video into interactive code with a live preview studio.",
       "source": "./",
       "strict": false,
       "skills": [

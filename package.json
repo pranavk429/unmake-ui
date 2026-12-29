@@ -3,7 +3,7 @@
   "version": "4.1.0",
   "private": true,
   "type": "module",
-  "description": "Agent skill for surgical UI forensics, AI-crafted 60fps interactive reconstruction, and a full-bleed live preview studio from live URLs or video/GIF recordings.",
+  "description": "Agent skill for reverse-engineering UI components, micro-interactions, spring animations, and WebGL shaders from a live URL or video into interactive code.",
   "author": "Pranav (@pranavk429)",
   "license": "MIT",
   "repository": {

@@ -1,53 +1,62 @@
 # unmake-ui
 
-Reverse-engineer **WebGL shaders, liquid metal, liquid glass, spring animations, micro-interactions, and interactive UI sections** from any live URL or short video into 60fps interactive code, with a local live preview studio.
+An agent skill for reverse-engineering UI from a live URL or short recording into working, interactive code.
 
+[![skills.sh](https://skills.sh/b/pranavk429/unmake-ui)](https://skills.sh/pranavk429/unmake-ui)
 [![CI](https://github.com/pranavk429/unmake-ui/actions/workflows/ci.yml/badge.svg)](https://github.com/pranavk429/unmake-ui/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-black.svg)](LICENSE)
-[![Node >= 20.9](https://img.shields.io/badge/node-%3E%3D20.9-black.svg)](package.json)
+[![License: MIT](https://img.shields.io/badge/license-MIT-neutral.svg)](LICENSE)
 
-<!-- Drop your launch demo video or GIF here by editing README.md on GitHub and dragging the .mp4 into this line -->
+<!-- Drag and drop your launch demo video here when editing on GitHub -->
 
-Runs 100% locally with Chromium CDP, `esbuild`, and FFmpeg. No API keys, no cloud uploads, no hosted backend.
+Give your coding agent a public URL or a short `.mp4` / `.gif` clip. `unmake-ui` inspects the DOM, hover and press states, fonts, motion curves, and WebGL shaders locally, then opens a live preview studio where you can interact with the result, compare it against the original, tweak props, and export clean code when you're ready.
 
----
+Everything runs on your machine using Chromium, `esbuild`, and FFmpeg. No API keys or external services.
+
+## What you can throw at it
+
+It works on everyday controls (buttons, toggles, tab bars, menus, cards), but the main reason it exists is for the harder stuff that screenshots alone usually flatten into static boxes:
+
+- WebGL and GLSL shaders (liquid metal, chrome, holographic foil, fluid and aurora canvases, heavy shader footers)
+- Optical effects like SVG `feDisplacementMap` glass and WebGL refraction
+- Spring animations, morphing pills, sliding indicators, and pointer-driven physics
+- Micro-interactions like magnetic buttons, 3D hover tilt cards, custom cursors, and floating docks
+- Interactive UI components from either a live page or a short screen recording
 
 ## Install
 
-Works with **Claude Code**, **Codex**, **Cursor**, **Antigravity**, **OpenCode**, **Windsurf**, and **Gemini CLI** via the open [Agent Skills](https://agentskills.io) format.
+Follows the [Agent Skills](https://agentskills.io/) format, so it works with Claude Code, Codex, Cursor, Antigravity, OpenCode, Windsurf, and Gemini CLI.
 
-### Skills CLI (recommended)
+Using the [skills](https://github.com/vercel-labs/skills) CLI:
 
 ```bash
 npx skills add pranavk429/unmake-ui
 ```
 
-### Claude Code Plugin Marketplace
+In Claude Code via the plugin marketplace:
 
-```text
+```bash
 /plugin marketplace add pranavk429/unmake-ui
 /plugin install unmake-ui
 ```
 
-### Manual install
+Or with the GitHub CLI:
 
 ```bash
-git clone https://github.com/pranavk429/unmake-ui.git
-cp -R unmake-ui/skills/unmake-ui ~/.agents/skills/unmake-ui
+gh skill install pranavk429/unmake-ui
 ```
 
-### One-time local tooling setup
+### Local dependencies
 
-Install the Node runtime dependencies for the skill scripts (Node.js >= 20.9):
+Node.js >= 20.9 is required. Run this once after installing the skill:
 
 ```bash
 SCRIPTS="$HOME/.agents/skills/unmake-ui/scripts"
 npm ci --prefix "$SCRIPTS"
-npx --prefix "$SCRIPTS" playwright-core install chromium   # skip if Chrome/Chromium is installed
+npx --prefix "$SCRIPTS" playwright-core install chromium # skip if Chrome or Chromium is already installed
 node "$SCRIPTS/doctor.mjs" --url-only
 ```
 
-For **video and GIF** inputs, install FFmpeg and the Python analysis packages:
+If you also want to reverse-engineer from video or GIF recordings, install FFmpeg and the Python dependencies:
 
 ```bash
 python3 -m venv "$SCRIPTS/.venv"
@@ -56,90 +65,31 @@ pip install -r "$SCRIPTS/requirements.txt"
 node "$SCRIPTS/doctor.mjs"
 ```
 
----
-
-## Usage
-
-Just point your coding agent at a URL or local recording:
-
-```text
-$unmake-ui Recreate the liquid metal button on https://example.com
-```
-
-```text
-$unmake-ui Recreate the spring tab bar from ./recording.mp4
-```
-
-```text
-$unmake-ui Recreate this glass card and drop it into my Next.js project
-```
-
-Once the preview is open, iterate in plain English:
-
-```text
-Make the spring snappier, swap the accent to amber, and export clean React code.
-```
-
----
-
 ## How it works
 
-1. **Extract (~2s)**
-   - **Live URL:** A warm local Chromium daemon locks onto the target element and captures computed styles, 0ms `:hover` / `:active` / `:focus-visible` diffs, local `.woff2` fonts, SVG filters, and multi-pass WebGL/WebGPU shaders with uniform causality.
-   - **Video / GIF:** FFmpeg + NumPy/SciPy extract semantic motion beats (`Rest → Onset → Peak → Settle`), fit spring/cubic-bezier physics, and save 1:1 native detail crops so fine borders and typography stay sharp.
-
-2. **Preview and tweak live**
-   - Instead of dumping walls of code into chat, the skill launches a full-bleed local studio (`http://127.0.0.1:4173`) built from the actual component file.
-   - Toggle **Side-by-Side**, **Onion-Skin**, or **Split-Wipe** comparison against the reference, adjust props live in the auto-generated **Tweaks** drawer (parsed from TypeScript AST), and watch edits hot-reload in ~40ms.
-
-3. **Export on demand**
-   - Ask to export when the component feels right. `export.mjs` runs `tsc --noEmit --strict`, strips all studio chrome, and outputs standalone `Component.tsx` + `Component.css` (plus an optional `component.zip`).
-
----
-
-## What it can reverse-engineer
-
-Not just basic buttons and toggles — `unmake-ui` is built for the high-craft interactions and visual effects that normal prompts flatten into static CSS:
-
-- **Shaders & optical effects:** Multi-pass WebGL/GLSL shaders, liquid metal, chrome, liquid glass (SVG `feDisplacementMap` & WebGL refraction), holographic foil, fluid/aurora canvases, and heavy shader footers.
-- **Motion & spring physics:** Spring animations, morphing pills, sliding tab indicators, staggered reveals, elastic loaders, and pointer-driven choreography.
-- **Micro-interactions:** Hover/press physics, magnetic buttons, 3D hover tilt cards, custom cursors, floating docks, and interactive bento cards.
-- **Interactive UI components:** Segmented controls, dropdown menus, command palettes, navbars, tooltips, toggles, cards, and pricing controls.
-- **Export targets:** React + TypeScript (default) and plain HTML/CSS/ESM, with translation references for Vue, Svelte, Framer, SwiftUI + Metal, React Native Skia, and Flutter.
-
-### Design principles
-
-- **Real interaction, not a dead scrubber.** Even when reconstructing from a video, components wire real hover, press, drag, toggle, and keyboard handlers.
-- **60fps and retina-sharp.** GPU components default to integer DPR scaling, offscreen `IntersectionObserver` auto-pause, compile-once shaders, and crisp DOM/SVG text over optical canvases.
-- **Zero external hotlinks.** Captured fonts and textures are vendored locally so previews and exports never break or phone home.
-
----
-
-## Repository structure
+Give your agent a link or a clip:
 
 ```text
-.claude-plugin/
-└── marketplace.json          # Claude Code plugin manifest
-skills/
-└── unmake-ui/
-    ├── SKILL.md              # Skill entry point (<120 lines)
-    ├── agents/
-    │   └── openai.yaml       # Agent UI metadata
-    ├── references/           # On-demand craft guides (glass, metal, physics, GPU, export)
-    └── scripts/              # Warm Chromium daemon, capture, video forensics, studio, verify, export
+$unmake-ui Recreate the liquid metal shader button on https://example.com
 ```
 
----
+```text
+$unmake-ui Recreate this spring tab bar from ./recording.mp4
+```
 
-## Honest limitations
+From there, the workflow stays out of your way:
 
-- **Unseen states:** A video or static capture cannot invent hidden error states, backend API calls, or proprietary business logic.
-- **Licensed web fonts:** External paid fonts are never hotlinked; if a font cannot be captured locally, a clean fallback is disclosed.
-- **No bypasses:** Does not bypass logins, paywalls, CAPTCHAs, or DRM. Only inspect public pages or assets you own or have permission to analyze. See [SECURITY.md](SECURITY.md).
+1. **Capture.** On a live URL, a local Chromium daemon grabs styles, `:hover` / `:active` / `:focus-visible` state diffs, local `.woff2` fonts, SVG filters, and captured WebGL shaders. On a video or GIF, FFmpeg and SciPy pull key motion beats, fit spring or bezier curves, and crop 1:1 reference tiles so small text and borders stay crisp.
+2. **Live studio.** Instead of dumping hundreds of lines into chat right away, it starts a local preview at `http://127.0.0.1:4173`. You can test real hover, click, and drag interactions, switch between side-by-side, onion-skin, and split-wipe compare modes, and adjust component props from a live tweaks panel. Any edit you ask for reloads in ~40ms.
+3. **Export.** When it looks right, ask to export. It runs `tsc --noEmit --strict`, strips the preview wrapper, and writes clean standalone React + TypeScript (or HTML/CSS/ESM, plus an optional ZIP). Translation guides for Vue, Svelte, Framer, SwiftUI, React Native Skia, and Flutter are included under `references/`.
 
----
+## Caveats
 
-## Development
+- Video recordings can only show what's visible in the clip; unseen states or backend logic still need to be added by hand.
+- Paid remote web fonts aren't hotlinked. If a font can't be captured locally, it falls back cleanly and tells you.
+- Doesn't bypass logins, paywalls, CAPTCHAs, or DRM. Only use it on public pages or assets you have permission to inspect. See [SECURITY.md](SECURITY.md).
+
+## Developing locally
 
 ```bash
 git clone https://github.com/pranavk429/unmake-ui.git
@@ -149,8 +99,8 @@ npm run doctor
 npm test
 ```
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-[MIT](LICENSE) — built by [Pranav](https://github.com/pranavk429).
+MIT
