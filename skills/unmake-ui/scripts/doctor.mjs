@@ -234,7 +234,7 @@ if (values.json) {
   process.exit(allOk ? 0 : 1);
 }
 
-console.log('unmake-ui v3.0 doctor — by Pranav (@pranavk429)');
+console.log('unmake-ui v4.0 doctor — by Pranav (@pranavk429)');
 console.log('\n[URL & Verification Pipeline]');
 for (const c of checks.filter((x) => x.group === 'url')) {
   const status = c.ok ? 'ok' : c.required ? 'FAIL' : 'WARN';

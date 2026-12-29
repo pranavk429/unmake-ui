@@ -1,132 +1,116 @@
 ---
 name: unmake-ui
 description: >
-  Reverse-engineer UI components, interactions, animations, and visual effects from a live public URL
-  or a screen recording / video / GIF into clean, customizable component code (React + TypeScript +
-  CSS and plain HTML/CSS/JS production-verified in Chromium, plus experimental source-generated
-  scaffolds for Vue, Svelte, Framer, SwiftUI + Metal, React Native + Skia, and Flutter). Use whenever
-  the user shares a URL or UI recording and asks to recreate, clone, extract, inspect, match, or
-  integrate a component—buttons, toggles, tabs, menus, cards, springs, bezier transitions, SVG
-  filters, CSS backdrops, WebGL shaders, Liquid Glass, Liquid Metal/chrome/foil, or follow-up
-  customization. Runs locally with Playwright/CDP, Chromium WebGL2, and FFmpeg/NumPy/SciPy; no
-  external API keys or ML weights. Do NOT use to bypass logins, paywalls, or CAPTCHAs, or for routine
-  refactoring of local codebases you already own.
+  Reverse-engineer any UI component, interaction, micro-animation, or optical/WebGL shader effect
+  from a live public URL or a video/GIF recording into a fast, 60fps, truly interactive component
+  with an instant full-bleed live preview studio and clean plug-and-play code export on demand. Use
+  whenever the user shares a website URL or UI recording (.mp4, .mov, .webm, .gif) and asks to
+  recreate, clone, extract, inspect, match, or customize a button, toggle, tab bar, menu, card,
+  footer, spring animation, SVG glass filter, Liquid Glass, Liquid Metal, chrome, foil, or shader.
+  Runs locally via warm Chromium CDP, esbuild, and FFmpeg/NumPy/SciPy with zero external API keys.
+  Do NOT use to bypass logins, paywalls, or CAPTCHAs, or for routine refactoring of local codebases.
 metadata:
   author: Pranav (@pranavk429)
   repository: https://github.com/pranavk429/unmake-ui
-  version: "3.0.0"
+  version: "4.0.0"
   license: MIT
 ---
 
-# unmake-ui v3.0 — UI Component Forensics & Reconstruction
+# unmake-ui v4.0 — Surgical Forensics + AI Craft + Live Studio
 
-Reverse-engineer UI components, motion, and optical effects from a **live URL** or a **video/GIF recording** into clean, customizable code backed by local measurements and Chromium verification (no external API keys or ML weights).
+Reverse-engineer any UI component from a **live URL** or **video/GIF** into a smooth, 60fps, genuinely interactive component — delivering an **instant full-bleed live preview first**, live tweaking second, and clean plug-and-play code on demand.
+
+## Core Laws
+
+1. **Measure first, craft directly — never use rigid templates.** Extract exact browser/video truth in ~2s, then author clean, bespoke, readable component code (`<=400` lines).
+2. **Interaction-first, never a dead video scrubber.** Every component must respond naturally to real pointer hover, press, drag, toggle, and keyboard events. Even for video inputs, infer the real user trigger and wire physical state/spring response. Keep `time?: number` strictly as a passive override for verification.
+3. **60fps guaranteed on every shader/canvas.** Bake adaptive DPR scaling, `IntersectionObserver` + `visibilitychange` auto-pause, zero per-frame React re-renders, and compile-once shaders into every GPU component (read `references/gpu-performance.md` when building WebGL/Canvas effects).
+4. **Preview-First UX — zero code dumps upfront.** Show the live interactive studio link first in 4 crisp plain-English lines. Hand over clean standalone code only when the user asks to export or integrate.
 
 ## Setup
 
-`SCRIPTS` is the `scripts/` folder next to this `SKILL.md`. If dependencies are missing, install once and check the environment:
+`SCRIPTS` is `scripts/` next to this `SKILL.md`. Install once if `node_modules` is missing:
 
 ```bash
-npm install --prefix "$SCRIPTS"
+npm ci --prefix "$SCRIPTS"
 node "$SCRIPTS/doctor.mjs"
 ```
 
 Run commands from the target workspace root so artifacts stay organized in `.uui/`.
 
-## Step 0 — Understand Intent & Project Context
+## Phase 1 — Extract (~2s), Craft, Polish & Show Live Preview
 
-Before extracting, clarify what the user wants to recreate (which element or clip segment, desired framework, and any planned customizations). If you are working inside an existing project, detect its stack first so your output matches its framework, TypeScript config, Tailwind version, and component directory:
-
-```bash
-node "$SCRIPTS/detect-project.mjs"
-```
-
-## Step 1 — Run Safe Local Extraction
-
-Capture concrete measurements before writing code—guessing layout spacing, spring stiffness, SVG displacement scales, or shader uniforms wastes turns and drifts from the reference.
+### Step 1: Fast Surgical Extraction
 
 | Input | Command | Notes |
 |---|---|---|
-| **Live URL** | `node "$SCRIPTS/capture-url.mjs" "<url>" --selector "<css>"` | Add `--passive` (alias `--no-interact`) on unfamiliar or sensitive sites so extraction does not click controls. Add `--allow-local` only when targeting a local dev server (`localhost` / private IP). |
-| **Video / GIF** | `python3 "$SCRIPTS/analyze-video.py" "<path/to/clip.mp4\|gif>"` | Prefer short, trimmed clips (1–5s) focused on the component. Foreground tracking is automatic; pass `--roi x,y,w,h`, `--color r,g,b`, or `--warp-frames <clean>,<lens>` only if tracking needs a hint. |
+| **Live URL** | `node "$SCRIPTS/capture-url.mjs" "<url>" --hint "<plain description>"` | Pass `--selector "<css>"` if known, or `--allow-local` only for local dev servers. If `NEEDS_TARGET` is printed, view `.uui/url/scout.png` and either lock onto `#N` immediately or ask the user which `#N` they want. |
+| **Video / GIF** | `python3 "$SCRIPTS/analyze-video.py" "<path/to/clip.mp4\|gif>"` | Extracts semantic state beats (`Rest -> Onset -> Peak -> Apex -> Settle`), annotated `contact-sheet.png`, 2x magnified `detail-crops.png`, and motion/color math. |
 
-Only capture pages and recordings you have permission to inspect, and keep raw `.uui/` captures out of public commits because they can contain captured page text, URLs, and textures.
+Never capture pages behind logins, paywalls, or CAPTCHAs.
 
-## Step 2 — Inspect IR v3 & Route by Strategy
+### Step 2: Inspect Compact Slices & Visual Reference
 
-Inspect compact `<=80`-line slices instead of dumping raw HTML, JSON, or minified JS into context:
+Pull compact `<=80`-line slices instead of raw JSON/HTML:
 
 ```bash
-node "$SCRIPTS/inspect.mjs" ir
 node "$SCRIPTS/inspect.mjs" summary
 ```
 
-Pull additional slices only when relevant: `structure`, `style`, `layers`, `motion`, `shaders`, `graph`, `svg-filters`, `handlers`, `material`, `curves`, `warp`.
+Pull only what matches the component: `styles`, `states` (0ms `:hover`/`:active`/`:focus-visible` diffs), `shaders` (multi-pass DAG + uniform causality), or `motion` (video beats + fitted spring/bezier curve). View `.uui/url/component.png` (or `.uui/video/contact-sheet.png` + `detail-crops.png`).
 
-Match the reconstruction strategy to what the component actually is—forcing an ordinary DOM control into a WebGL canvas destroys accessibility and typography, while replacing real refraction or chrome with flat CSS loses the material:
+Load a specialist craft guide ONLY when relevant:
+- Liquid Glass (SDF refraction, RGB dispersion, SVG `feDisplacementMap`): [references/liquid-glass.md](references/liquid-glass.md)
+- Liquid Metal, Chrome & Holographic Foil: [references/liquid-metal.md](references/liquid-metal.md)
+- Springs, Bezier Curves, Pointer Physics & Reduced Motion: [references/motion-and-physics.md](references/motion-and-physics.md)
+- 60fps Adaptive DPR & GPU Budgets: [references/gpu-performance.md](references/gpu-performance.md)
+- Other export targets (HTML, Framer, Vue, Svelte, SwiftUI, RN-Skia, Flutter): [references/export-formats.md](references/export-formats.md)
 
-| IR Strategy / Archetype | Reconstruction Path | Autotuner? |
-|---|---|---|
-| `interactive-dom`, `css-backdrop` (buttons, tabs, toggles, menus, cards) | Semantic HTML/React DOM + CSS states, ARIA roles, and keyboard navigation | Skip `autotune.mjs` |
-| `kinetic-dom` (video/UI spring, bezier, or multi-object motion) | Programmatic DOM animation driven by measured springs, beziers, or trajectory keyframes | Skip `autotune.mjs` |
-| `svg-glass` (DOM refraction over HTML content) | Scoped `<svg><filter><feImage><feDisplacementMap>` normal map with unique per-instance IDs | Skip `autotune.mjs` |
-| `captured-shader` (site's own captured WebGL GLSL) | Preserve measured GLSL and constant uniforms verbatim | Skip stock `autotune.mjs`; tune only explicit unknowns via `--serve --tune` |
-| Built-in shader archetype (`liquid-glass`, `liquid-metal`, `fluid-sim`, `aurora-mesh`, `holo-card-3d`) | WebGL2 shader compiled from IR v3 + Uniform Schema Manifest | Run `node "$SCRIPTS/autotune.mjs"` (~1–3s on local GPU; keeps result only if strictly improved) |
-| Unfamiliar, hybrid, or custom component | Read [references/universal-reconstruction.md](references/universal-reconstruction.md), decompose by layer, and author clean custom code | Optional `--serve --tune` only for custom shader floats |
+### Step 3: Craft the Real Component
 
-Load only the reference files that match the component:
-- Unfamiliar / hybrid / project integration playbook: [references/universal-reconstruction.md](references/universal-reconstruction.md)
-- Liquid Glass (SDF WebGL2, SVG `feDisplacementMap`, Metal): [references/liquid-glass.md](references/liquid-glass.md)
-- Liquid Metal, Chrome & Foil: [references/liquid-metal.md](references/liquid-metal.md)
-- Shader Archetypes, IR v3 & Uniform Manifest: [references/shader-archetypes.md](references/shader-archetypes.md)
-- Motion, Springs, Trajectories & Reduced Motion: [references/motion-and-physics.md](references/motion-and-physics.md)
-- Target Support Matrix & Export Contract: [references/export-formats.md](references/export-formats.md)
-- Verification Checks, `improve.mjs` & Verdicts: [references/verification.md](references/verification.md)
+Write `./output/<Name>.tsx` + `./output/<Name>.css` (or plain HTML/CSS/JS if requested):
+- Put `data-uui-target` on the component root.
+- Export a clean `export interface <Name>Props` with JSDoc comments and destructured defaults — `preview.mjs` parses these live from TypeScript AST to power the Studio's Tweaks drawer automatically.
+- Use captured `.clean.glsl` shaders and uniform causality verbatim when URL GPU passes exist; never fake real refraction or liquid metal with flat CSS gradients.
+- Respect `prefers-reduced-motion: reduce` and avoid external hotlinks (serve captured fonts/textures locally).
 
-## Step 3 — Emit & Finish the Real Component
+### Step 4: Optional 1.5s GPU Parameter Lock & Fast Reality-Check
 
-Compile the IR into the requested target (`react` and `html` are production-verified; `framer`, `vue`, `svelte`, `swiftui`, `rn-skia`, and `flutter` are experimental source-generated targets—see [references/export-formats.md](references/export-formats.md)):
-
-```bash
-node "$SCRIPTS/emit.mjs" --ir .uui/component.ir.json --target react --out ./output
-```
-
-Add `--package` when the user wants a shareable `component.zip` bundle inside `./output`.
-
-**Preview equals delivered code:** for `react`, `emit.mjs` bundles the exact delivered `Component.tsx` and `Component.css` locally via `esbuild` (zero external CDNs); for `html`, `preview.html` imports `./Component.js` and `./Component.css` directly. Whenever you edit `Component.tsx` or `Component.css`, `verify.mjs --serve` automatically rebuilds the preview bundle so verification always tests your real deliverable.
-
-Do not stop at raw emission when the component needs hand-finishing. Refine `Component.tsx` / `Component.css` to match the measured blueprint: accurate layout, typography, icons, hover/focus/active/selected states, keyboard accessibility, `prefers-reduced-motion: reduce` pausing, and clean customization props. Keep components readable and concise (generally `<=450` lines).
-
-## Step 4 — Verify & Iterate (Max 3 Iterations)
-
-Run the built-in ephemeral server via `--serve` rather than writing throwaway snap scripts or spawning manual `http.server` processes—`--serve` auto-rebuilds edited React files, isolates the component with `?bare=1`, and shuts down cleanly:
-
-```bash
-# Live URL reference:
-node "$SCRIPTS/verify.mjs" --serve ./output --ref-url .uui/url
-
-# Video / GIF reference:
-node "$SCRIPTS/verify.mjs" --serve ./output --ref-video .uui/video
-
-# Compact diagnostics (<=80 lines):
-node "$SCRIPTS/inspect.mjs" diff
-```
-
-- Always pass an explicit `--ref-url`, `--ref-video`, or `--ref-image` when reusing a workspace so you never compare against stale artifacts. Without a reference, `verify.mjs` reports `UNVERIFIED` (preview health only). `--skip-typecheck` marks compilation `SKIPPED` and caps React `.tsx` results at `UNVERIFIED` (plain HTML compilation is `NOT_APPLICABLE`); see [references/verification.md](references/verification.md).
-- For bounded automated fixes (geometry/alignment/token/shader refinement), run `improve.mjs` with explicit arguments matching Step 3—it validates references upfront, verifies existing builds before touching them, stages candidates in isolated temp dirs, preserves user edits, rejects stale reports, and promotes/rolls back atomically:
+- **For custom WebGL/Canvas optical effects**, lock exact numeric constants in ~1.5s (0 LLM tokens) instead of eyeballing:
   ```bash
-  node "$SCRIPTS/improve.mjs" --out ./output --target react --ref-url .uui/url
-  # or: --ref-video .uui/video
+  node "$SCRIPTS/autotune.mjs" --dir ./output --ref .uui/video --tune "bevelWidth:0.05:0.25:0.12,exposure:0.7:1.5:1.0"
   ```
-- For bespoke custom shaders, expose tunable floats through `window.renderAt(t, params)` and run `node "$SCRIPTS/autotune.mjs" --serve ./output --tune key:lo:hi,...` instead of hand-guessing numbers.
-- Follow the ranked fixes in `inspect.mjs diff` (silhouette/sizing first, then layout/surface/bands, then rim/detail, then timing). Cap verification loops at **3 iterations** and report the real verdict honestly (`READY`, `READY WITH SUBSTITUTIONS`, `NOT READY`, or `UNVERIFIED`).
+- **Run fast ~2s verification** (checks 0 errors, live 60fps, real interaction, reduced motion, and perceptual zone match):
+  ```bash
+  node "$SCRIPTS/verify.mjs" --dir ./output --ref .uui/url    # or --ref .uui/video
+  node "$SCRIPTS/inspect.mjs" diff
+  ```
+  Cap visual polish loops at **2 iterations**.
 
-## Step 5 — Deliver in Plain English
+### Step 5: Launch Full-Bleed Live Studio & Reply Concisely
 
-Present results clearly for both technical and non-technical users using this concise structure:
+Start the live hot-reloading Studio server in the background:
 
-- **What was recreated**: plain-English summary of the component, its mechanism (DOM, motion, SVG filter, or shader), and target format.
-- **Files**: clickable links to the component source, `preview.html`, comparison strip (`.uui/verify/contact-sheet.png`), and `component.zip` if packaged.
-- **Customization options**: key props or CSS tokens the user can tweak immediately.
-- **Verification**: verdict (`READY` / `READY WITH SUBSTITUTIONS` / `NOT READY` / `UNVERIFIED`), key numbers (`meanMAE`, `meanMismatchPercent`, TypeScript compile check, interaction and reduced-motion results).
-- **Honest differences & limits**: call out any font substitutions, states not visible in a video clip (e.g., unseen hover/press states), multi-pass shader simplifications, or experimental non-web targets not runtime-tested on native devices.
+```bash
+node "$SCRIPTS/preview.mjs" ./output --ref .uui/url --port 4173
+```
+
+Reply in **4 short plain-English lines** (do NOT dump component source code unless the user asks):
+1. **Live Preview:** clickable `http://127.0.0.1:4173/` link (mention the floating bottom pill for Fit/100%/Compare/Tweaks).
+2. **How to Play With It:** 1 sentence describing the real interactions (hover, click, drag, keyboard).
+3. **Quality Check:** perceptual match %, live FPS, and any honest difference (e.g. font fallback or unseen states in a video).
+4. **Next Step:** *"Play with it and tell me anything to tweak — or say 'export' whenever you want clean plug-and-play code."*
+
+## Phase 2 — Live Co-Creation
+
+When the user asks for changes (*"make the hover snappier"*, *"change accent to gold"*), edit `./output/<Name>.tsx` / `<Name>.css` directly — `preview.mjs` rebuilds in ~40ms and hot-reloads their open tab live.
+
+## Phase 3 — Clean Plug-and-Play Export (On Demand)
+
+When the user asks for the code or wants to integrate it into their project:
+1. If inside an existing repo, run `node "$SCRIPTS/detect-project.mjs"` so exported code matches their stack.
+2. Run the clean exporter (enforces strict `tsc --noEmit --strict`, strips all preview/studio chrome, optional `--zip`):
+   ```bash
+   node "$SCRIPTS/export.mjs" --dir ./output --out ./export --zip
+   ```
+3. Deliver clickable links to the clean files (and `component.zip` if requested). For non-React targets, cleanly translate the verified component using [references/export-formats.md](references/export-formats.md).
