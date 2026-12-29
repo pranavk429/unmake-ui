@@ -1,6 +1,6 @@
 # unmake-ui
 
-Reverse-engineer any UI component, micro-interaction, or WebGL shader from a live URL or short video into 60fps interactive code, with a local live preview studio.
+Reverse-engineer **WebGL shaders, liquid metal, liquid glass, spring animations, micro-interactions, and interactive UI sections** from any live URL or short video into 60fps interactive code, with a local live preview studio.
 
 [![CI](https://github.com/pranavk429/unmake-ui/actions/workflows/ci.yml/badge.svg)](https://github.com/pranavk429/unmake-ui/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-black.svg)](LICENSE)
@@ -97,11 +97,14 @@ Make the spring snappier, swap the accent to amber, and export clean React code.
 
 ---
 
-## What it handles
+## What it can reverse-engineer
 
-- **Interactive UI:** buttons, toggles, segmented controls, tabs, menus, cards, navbars, tooltips, magnetic/tilt cards, custom cursors.
-- **Motion & physics:** spring animations, cubic-bezier transitions, multi-element choreography, reduced-motion fallbacks.
-- **Optical & GPU effects:** SVG `feDisplacementMap` glass, WebGL2 liquid glass, liquid metal, chrome, foil, fluid/aurora shaders, and captured multi-pass GLSL.
+Not just basic buttons and toggles — `unmake-ui` is built for the high-craft interactions and visual effects that normal prompts flatten into static CSS:
+
+- **Shaders & optical effects:** Multi-pass WebGL/GLSL shaders, liquid metal, chrome, liquid glass (SVG `feDisplacementMap` & WebGL refraction), holographic foil, fluid/aurora canvases, and heavy shader footers.
+- **Motion & spring physics:** Spring animations, morphing pills, sliding tab indicators, staggered reveals, elastic loaders, and pointer-driven choreography.
+- **Micro-interactions:** Hover/press physics, magnetic buttons, 3D hover tilt cards, custom cursors, floating docks, and interactive bento cards.
+- **Interactive UI components:** Segmented controls, dropdown menus, command palettes, navbars, tooltips, toggles, cards, and pricing controls.
 - **Export targets:** React + TypeScript (default) and plain HTML/CSS/ESM, with translation references for Vue, Svelte, Framer, SwiftUI + Metal, React Native Skia, and Flutter.
 
 ### Design principles
