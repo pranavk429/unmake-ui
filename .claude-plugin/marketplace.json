@@ -1,0 +1,23 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "unmake-ui",
+  "owner": {
+    "name": "Pranav",
+    "url": "https://github.com/pranavk429"
+  },
+  "metadata": {
+    "description": "Reverse-engineer any UI component, animation, or WebGL shader from a live URL or video/GIF into 60fps interactive code.",
+    "version": "4.1.0"
+  },
+  "plugins": [
+    {
+      "name": "unmake-ui",
+      "description": "Surgical UI forensics, AI-crafted 60fps interactive reconstruction, live preview studio, and clean code export on demand.",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/unmake-ui"
+      ]
+    }
+  ]
+}

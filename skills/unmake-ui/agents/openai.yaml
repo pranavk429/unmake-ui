@@ -1,4 +1,4 @@
 interface:
   display_name: "unmake-ui"
-  short_description: "Reverse-engineer UI components, motion, and visual effects from a live URL or video/GIF recording into customizable, Chromium-verified web code."
-  default_prompt: "Use $unmake-ui to extract measurements from this UI URL or recording, rebuild the component cleanly for my project, and verify it against the reference."
+  short_description: "Reverse-engineer any UI component, animation, or WebGL shader from a URL or video into 60fps interactive code with a live preview studio."
+  default_prompt: "Use $unmake-ui to inspect this UI URL or recording, craft a 60fps interactive component, and open the live preview studio."

@@ -1,110 +1,49 @@
 name: Bug Report
-description: Report a reproducible bug in unmake-ui.
+description: Report a reproducible bug in unmake-ui
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Please keep the reproduction minimal, permitted, and authorized.
-        **Do not attach private tokens, session cookies, API keys, or unauthorized third-party assets.**
-        Prefer a public URL or a short clip of a site/component you own or are explicitly authorized to test.
-  - type: input
-    id: version
+        Please share a minimal, public or authorized reproduction. Do not attach private tokens, cookies, or unauthorized third-party assets.
+  - type: dropdown
+    id: area
     attributes:
-      label: unmake-ui version / commit
-      placeholder: v3.0.0 or commit SHA
+      label: Area
+      options:
+        - Live URL capture (capture-url.mjs)
+        - Video / GIF analysis (analyze-video.py)
+        - Live preview studio (preview.mjs)
+        - Verification / autotune (verify.mjs / autotune.mjs)
+        - Export / packaging (export.mjs)
+        - Skill installation / setup
     validations:
       required: true
   - type: input
     id: environment
     attributes:
       label: Environment
-      description: OS, Node.js version, Python version, and Chromium/browser version.
-      placeholder: macOS 15, Node 22.12.0, Python 3.12, Chromium 131
-    validations:
-      required: true
-  - type: dropdown
-    id: pipeline
-    attributes:
-      label: Pipeline
-      options:
-        - Live URL (capture-url / emit / verify)
-        - Video or GIF (analyze-video / autotune / emit / verify)
-        - Static server / preview workbench
-        - Packaging / ZIP / independent app import
-        - Automatic improvement (improve.mjs)
-        - Other / unsure
-    validations:
-      required: true
-  - type: input
-    id: fixture
-    attributes:
-      label: Minimal permitted/authorized reproduction fixture (URL or short clip)
-      description: Provide a public URL or attach a short clip you own or have explicit permission to share. Do not attach unauthorized third-party assets.
-      placeholder: https://example.com/authorized-demo or attached short clip
-    validations:
-      required: true
-  - type: dropdown
-    id: framework
-    attributes:
-      label: Target framework
-      description: The framework passed to `emit.mjs --target`.
-      options:
-        - react
-        - html
-        - framer
-        - vue
-        - svelte
-        - swiftui
-        - rn-skia
-        - flutter
-        - not applicable
+      placeholder: macOS 15, Node 22, Python 3.12, Claude Code / Cursor
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Minimal commands or steps, including the component selector/URL and exact flags.
-      render: shell
+      description: Public URL or short clip details, prompt/command used, and what happened.
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
+      label: Expected vs actual behavior
     validations:
       required: true
   - type: textarea
-    id: actual
+    id: logs
     attributes:
-      label: Actual behavior
-      description: Include the error message or observed output. Redact tokens, cookies, private hostnames, and machine-local paths.
-    validations:
-      required: true
-  - type: textarea
-    id: doctor
-    attributes:
-      label: "`npm run doctor -- --json` output"
-      description: Paste redacted JSON output. Remove tokens, cookies, private hostnames, and machine-local paths.
-      render: json
-    validations:
-      required: true
-  - type: textarea
-    id: verification
-    attributes:
-      label: Verification report
-      description: Paste the relevant `verify.mjs` report / `inspect.mjs diff` output (verdict, explicit check states PASS/FAIL/SKIPPED/NOT_APPLICABLE/UNVERIFIED, zone metrics, nextFixes) if applicable. Redact sensitive content.
-      render: json
+      label: Error output or `doctor.mjs` output (optional)
+      render: shell
     validations:
       required: false
-  - type: checkboxes
-    id: acknowledgements
-    attributes:
-      label: Acknowledgements
-      options:
-        - label: I have permission to share the reproduction fixture and have not attached private tokens, cookies, or unauthorized third-party assets.
-          required: true
-        - label: I have read CONTRIBUTING.md and SECURITY.md; security vulnerabilities are reported privately via GitHub Security Advisories.
-          required: true
