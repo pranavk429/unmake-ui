@@ -330,9 +330,11 @@ export function buildDaemonArgs(execPath, port, profileDir, { platform = process
   const isHeadlessShell = /headless[_-]shell/i.test(String(execPath || ''));
   const args = DAEMON_BASE_ARGS.map((flag) => (flag === '--headless=new' && isHeadlessShell ? '--headless' : flag));
   if (platform === 'linux') {
-    args.push('--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage');
-  }
-  if (swiftshader) {
+    args.push('--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--enable-unsafe-swiftshader');
+    if (swiftshader || process.env.CI || !existsSync('/dev/dri')) {
+      args.push('--use-angle=swiftshader');
+    }
+  } else if (swiftshader) {
     args.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
   }
   args.push(`--remote-debugging-port=${port}`, `--user-data-dir=${profileDir}`, 'about:blank');
