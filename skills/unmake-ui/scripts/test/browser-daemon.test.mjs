@@ -2,14 +2,25 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   acquireBrowserContext,
+  buildDaemonArgs,
   DAEMON_BASE_ARGS,
   getDaemonStatus,
   shutdownDaemon,
 } from '../lib/browser.mjs';
 
-test('daemon launch args disable macOS Keychain prompts', () => {
+test('daemon launch args disable macOS Keychain prompts and support Linux/headless-shell', () => {
   assert.ok(DAEMON_BASE_ARGS.includes('--use-mock-keychain'), 'must pass --use-mock-keychain');
   assert.ok(DAEMON_BASE_ARGS.includes('--password-store=basic'), 'must pass --password-store=basic');
+
+  const linuxArgs = buildDaemonArgs('/opt/chrome-headless-shell/chrome-headless-shell', 9222, '/tmp/p', {
+    platform: 'linux',
+    swiftshader: true,
+  });
+  assert.ok(linuxArgs.includes('--headless'), 'headless-shell must use --headless');
+  assert.ok(!linuxArgs.includes('--headless=new'), 'headless-shell must not use --headless=new');
+  assert.ok(linuxArgs.includes('--no-sandbox'), 'linux daemon must pass --no-sandbox for CI/AppArmor');
+  assert.ok(linuxArgs.includes('--disable-dev-shm-usage'), 'linux daemon must pass --disable-dev-shm-usage');
+  assert.ok(linuxArgs.includes('--use-angle=swiftshader'));
 });
 
 test('warm browser daemon launches, reconnects fast, isolates contexts, and shuts down cleanly', async () => {

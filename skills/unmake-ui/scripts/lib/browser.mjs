@@ -326,6 +326,48 @@ export const DAEMON_BASE_ARGS = [
   '--ignore-gpu-blocklist',
 ];
 
+export function buildDaemonArgs(execPath, port, profileDir, { platform = process.platform, swiftshader = false } = {}) {
+  const isHeadlessShell = /headless[_-]shell/i.test(String(execPath || ''));
+  const args = DAEMON_BASE_ARGS.map((flag) => (flag === '--headless=new' && isHeadlessShell ? '--headless' : flag));
+  if (platform === 'linux') {
+    args.push('--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage');
+  }
+  if (swiftshader) {
+    args.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
+  }
+  args.push(`--remote-debugging-port=${port}`, `--user-data-dir=${profileDir}`, 'about:blank');
+  return args;
+}
+
+async function spawnAndProbeDaemon(execPath, port, profileDir, swiftshader) {
+  const args = buildDaemonArgs(execPath, port, profileDir, { swiftshader });
+  const child = spawn(execPath, args, {
+    detached: true,
+    stdio: 'ignore',
+  });
+  let exited = false;
+  child.once('exit', () => {
+    exited = true;
+  });
+  child.unref();
+
+  const deadline = Date.now() + 8000;
+  let probe = null;
+  while (Date.now() < deadline) {
+    if (exited) break;
+    probe = await probeCdpPort(port, 250);
+    if (probe) break;
+    await sleep(60);
+  }
+  if (!probe) {
+    try {
+      process.kill(child.pid, 'SIGKILL');
+    } catch {}
+    return null;
+  }
+  return { child, probe };
+}
+
 async function startDaemon() {
   const execPath = findExecutablePath();
   if (!execPath) return null;
@@ -334,35 +376,17 @@ async function startDaemon() {
   const profileDir = join(tmpdir(), `unmake-ui-profile-${UID}-${process.pid}-${Date.now()}`);
   await mkdir(profileDir, { recursive: true });
 
-  const args = [
-    ...DAEMON_BASE_ARGS,
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profileDir}`,
-    'about:blank',
-  ];
-
-  const child = spawn(execPath, args, {
-    detached: true,
-    stdio: 'ignore',
-  });
-  child.unref();
-
-  const deadline = Date.now() + 8000;
-  let probe = null;
-  while (Date.now() < deadline) {
-    probe = await probeCdpPort(port, 250);
-    if (probe) break;
-    await sleep(60);
+  let launched = await spawnAndProbeDaemon(execPath, port, profileDir, false);
+  if (!launched) {
+    launched = await spawnAndProbeDaemon(execPath, port, profileDir, true);
   }
 
-  if (!probe) {
-    try {
-      process.kill(child.pid, 'SIGKILL');
-    } catch {}
+  if (!launched) {
     rmSync(profileDir, { recursive: true, force: true });
     return null;
   }
 
+  const { child, probe } = launched;
   const watchdogPid = spawnIdleWatchdog(child.pid, port, profileDir, DAEMON_STATE_PATH, DAEMON_IDLE_MS);
   const state = {
     pid: child.pid,
